@@ -82,6 +82,9 @@ pub struct Config {
     pub encoder: String,
     /// "low" | "medium" | "high" | "ultra"
     pub quality: String,
+    /// True when the user picked the "Custom" quality preset. The custom
+    /// resolution, frame rate, bitrate and encoder are kept in the fields below.
+    pub quality_custom: bool,
     /// "source" | "1080p" | "720p" | "480p" | "360p" (oder jede andere Hoehe in p)
     pub resolution: String,
     /// Target frame rate (15..120). Frames that arrive faster are dropped.
@@ -151,6 +154,7 @@ impl Default for Config {
             microphone: "default".to_string(),
             encoder: "auto".to_string(),
             quality: "medium".to_string(),
+            quality_custom: false,
             resolution: "720p".to_string(),
             fps: 30,
             hotkey: "F9".to_string(),
@@ -417,6 +421,9 @@ impl Config {
 
     /// Active quality preset: "low" | "standard" | "high" | "ultra" | "custom".
     pub fn quality_preset(&self) -> &'static str {
+        if self.quality_custom {
+            return "custom";
+        }
         match (self.quality.as_str(), self.resolution.as_str()) {
             ("low", "360p") => "low",
             ("medium", "720p") => "standard",
@@ -428,6 +435,9 @@ impl Config {
 
     /// Applies one of the quality presets ("low" | "standard" | "high" | "ultra").
     pub fn apply_quality_preset(&mut self, preset: &str) {
+        if matches!(preset, "low" | "standard" | "high" | "ultra") {
+            self.quality_custom = false;
+        }
         match preset {
             "low" => {
                 self.quality = "low".to_string();
@@ -858,6 +868,13 @@ mod tests {
         }
         c.resolution = "480p".into();
         assert_eq!(c.quality_preset(), "custom");
+        // Picking "Custom" keeps the current values but stays on custom.
+        c.apply_quality_preset("ultra");
+        c.quality_custom = true;
+        assert_eq!(c.quality_preset(), "custom");
+        assert_eq!(c.resolution, "1440p");
+        c.apply_quality_preset("high");
+        assert_eq!(c.quality_preset(), "high");
         c.custom_games = vec![
             GameSetting { name: " cs2.exe ".into(), mode: "session".into(), quality: "low".into() },
             GameSetting { name: "".into(), mode: "clips".into(), quality: "default".into() },

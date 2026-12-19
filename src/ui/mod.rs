@@ -1546,7 +1546,12 @@ impl App {
             Some(CtxAct::Rename) => {
                 self.rename = Some(RenameState {
                     path: clip.path.clone(),
-                    buffer: clip.file_name.clone(),
+                    buffer: clip
+                        .path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&clip.file_name)
+                        .to_string(),
                 });
             }
             Some(CtxAct::Delete) => self.delete_clip(index),
@@ -1576,32 +1581,38 @@ impl App {
         let Some(state) = self.rename.take() else {
             return;
         };
+        // The dialog shows and edits only the name without the extension.
         let raw = state.buffer.trim().to_string();
         let invalid = |c: char| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
         let mut name: String = raw.chars().filter(|c| !invalid(*c)).collect();
         name = name.trim_matches(['.', ' ']).to_string();
-        if name.is_empty() {
-            self.rename = Some(state);
-            self.set_notice("The name must not be empty.");
-            return;
-        }
         let old_ext = state
             .path
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_string();
-        let has_ext = Path::new(&name)
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| !e.is_empty());
-        if !has_ext && !old_ext.is_empty() {
-            name = format!("{name}.{old_ext}");
+        // If the user typed the extension again, strip it so it is not added twice.
+        if !old_ext.is_empty() {
+            let suffix = format!(".{old_ext}");
+            if name.len() > suffix.len() && name.to_ascii_lowercase().ends_with(&suffix.to_ascii_lowercase()) {
+                name = name[..name.len() - suffix.len()].trim_end_matches(['.', ' ']).to_string();
+            }
         }
+        if name.is_empty() {
+            self.rename = Some(state);
+            self.set_notice("The name must not be empty.");
+            return;
+        }
+        let file_name = if old_ext.is_empty() {
+            name
+        } else {
+            format!("{name}.{old_ext}")
+        };
         let Some(parent) = state.path.parent() else {
             return;
         };
-        let target = parent.join(&name);
+        let target = parent.join(&file_name);
         if target == state.path {
             self.invalidate();
             return;
@@ -2032,14 +2043,8 @@ impl App {
             "game_mode" => self.apply_full(|c| c.game_mode = value.to_string()),
             "quality_preset" => {
                 if value == "custom" {
-                    // Switch to custom: keep values, show the custom controls.
-                    self.apply_full(|c| {
-                        if c.quality_preset() != "custom" {
-                            if c.resolution == "360p" {
-                                c.resolution = "480p".to_string();
-                            }
-                        }
-                    });
+                    // Switch to custom: keep the current values and show the custom controls.
+                    self.apply_full(|c| c.quality_custom = true);
                 } else {
                     self.apply_full(|c| c.apply_quality_preset(value));
                 }
