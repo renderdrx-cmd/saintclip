@@ -33,7 +33,7 @@ impl WaveOut {
             CALLBACK_NULL,
         );
         if res != 0 {
-            return Err(anyhow!("waveOutOpen fehlgeschlagen: {res}"));
+            return Err(anyhow!("waveOutOpen failed: {res}"));
         }
         let chunk = pcm.chunk_bytes.max(block_align as usize);
         let total = pcm.bytes.len();
@@ -57,7 +57,7 @@ impl WaveOut {
             let r = waveOutPrepareHeader(handle, &mut *hdr, size_of::<WAVEHDR>() as u32);
             if r != 0 {
                 let _ = waveOutClose(handle);
-                return Err(anyhow!("waveOutPrepareHeader fehlgeschlagen: {r}"));
+                return Err(anyhow!("waveOutPrepareHeader failed: {r}"));
             }
             headers.push(hdr);
         }

@@ -158,7 +158,7 @@ Result: `dist\saintclip-0.1.0-setup.exe`. With `-SkipBuild` the existing `target
 
 - **Location:** per-user installation without admin rights into `%LOCALAPPDATA%\Programs\saintclip`. Installer language: English.
 - **Shortcuts:** Start menu entry `saintclip` (with icon, so it appears in Windows search); desktop shortcut optional.
-- **Startup:** checkbox "Start in the tray when Windows starts" (on by default) writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\saintclip` with `"<path>\saintclip.exe" --tray`. No service, no admin rights. The "Start with Windows" switch in Settings -> App changes the same entry.
+- **Startup:** checkbox "Start in the tray when Windows starts" (off by default) writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\saintclip` with `"<path>\saintclip.exe" --tray`. No service, no admin rights. The "Start with Windows" switch in Settings -> App changes the same entry.
 - **Start with `--tray`:** no window, only tray icon, hotkeys and capture run. Double-clicking the app shows the window. "Start minimized to tray" in Settings does the same on every start.
 - **Single instance:** a second start creates no second tray icon and no second capture; it brings the existing window to the front (`SW_RESTORE` when minimized); with `--tray` the second start exits silently.
 - **Uninstall:** removes the program, shortcuts and the autostart entry. `%APPDATA%\saintclip` (configuration, favorites, logs, thumbnails) and the clips in `%USERPROFILE%\Videos\saintclip` are kept.

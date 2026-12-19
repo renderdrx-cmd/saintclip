@@ -36,9 +36,9 @@ impl Capturer {
             );
             match res {
                 Ok(()) => {
-                    let device = device.ok_or_else(|| anyhow!("D3D11Device fehlt"))?;
-                    let context = context.ok_or_else(|| anyhow!("D3D11DeviceContext fehlt"))?;
-                    log::info(&format!("D3D11-Geraet erstellt: {name}"));
+                    let device = device.ok_or_else(|| anyhow!("D3D11 device missing"))?;
+                    let context = context.ok_or_else(|| anyhow!("D3D11 device context missing"))?;
+                    log::info(&format!("D3D11 device created: {name}"));
                     return Ok((device, context));
                 }
                 Err(e) => {

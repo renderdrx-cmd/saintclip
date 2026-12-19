@@ -181,7 +181,7 @@ impl Tray {
     pub fn show_menu(&self, hotkey: &str) -> Option<u32> {
         unsafe {
             let menu = CreatePopupMenu().ok()?;
-            let save_label: Vec<u16> = format!("Clip speichern ({hotkey})")
+            let save_label: Vec<u16> = format!("Save clip ({hotkey})")
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();
@@ -191,7 +191,7 @@ impl Tray {
             let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_FOLDER as usize, w!("Open clips folder"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG as usize, w!("Settings (config.json)"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT as usize, w!("Beenden"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT as usize, w!("Exit"));
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             // Wichtig: Fenster in den Vordergrund holen, sonst schliesst das Menue

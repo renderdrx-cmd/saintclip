@@ -38,9 +38,9 @@ impl Worker {
                 Err(e) => {
                     // Fallback: Reader neu aufbauen und bis zur Zielzeit lesen.
                     self.rebuild_reader()
-                        .with_context(|| format!("Springen im Video fehlgeschlagen ({e})"))?;
+                        .with_context(|| format!("seeking in the video failed ({e})"))?;
                     log::warn(
-                        "Player: SetCurrentPosition nicht verfuegbar; Reader neu aufgebaut und bis zur Zielzeit gelesen.",
+                        "Player: SetCurrentPosition not available; reader rebuilt and read up to the target position.",
                     );
                 }
             }

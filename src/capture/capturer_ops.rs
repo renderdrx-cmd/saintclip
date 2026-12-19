@@ -32,7 +32,19 @@ impl Capturer {
                         bottom: out_h as i32,
                     }
                 } else {
-                    // Optional centered crop to the configured aspect ratio.
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: out_w as i32,
+                        bottom: out_h as i32,
+                    }
+                };
+                // Single monitor: optional centered crop to the configured
+                // aspect ratio. The crop is applied to the SOURCE rect only;
+                // the dest rect always covers the full output texture.
+                let src_rect = if self.all_monitors {
+                    src_rect
+                } else {
                     let mut cw = sw;
                     let mut ch = sh;
                     if let Some((aw, ah)) = self.aspect {
@@ -42,8 +54,10 @@ impl Capturer {
                             ch = (((cw as i64) * ah as i64) / aw as i64).max(2) as i32;
                         }
                     }
-                    let left = (sw - cw) / 2;
-                    let top = (sh - ch) / 2;
+                    cw = (cw & !1).clamp(2, sw);
+                    ch = (ch & !1).clamp(2, sh);
+                    let left = ((sw - cw) / 2) & !1;
+                    let top = ((sh - ch) / 2) & !1;
                     RECT {
                         left,
                         top,
@@ -126,7 +140,7 @@ impl Capturer {
                 .CreateTexture2D(&st_desc, None, Some(&mut staging))
                 .context("NV12 staging texture could not be created")?;
 
-            let nv12 = nv12.ok_or_else(|| anyhow!("NV12-Textur fehlt"))?;
+            let nv12 = nv12.ok_or_else(|| anyhow!("NV12 texture missing"))?;
             // Ausgabe-View einmal erzeugen und fuer alle Frames wiederverwenden.
             let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
@@ -140,7 +154,7 @@ impl Capturer {
                 .context("video processor output view failed")?;
             self.nv12_texture = nv12;
             self.out_view = out_view;
-            self.staging = staging.ok_or_else(|| anyhow!("Staging-Textur fehlt"))?;
+            self.staging = staging.ok_or_else(|| anyhow!("staging texture missing"))?;
             self.processor = processor;
             self.processor_enum = processor_enum;
             self.width = width;

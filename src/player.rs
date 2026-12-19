@@ -65,7 +65,7 @@ impl Player {
                 let notify_hwnd = HWND(notify_raw as *mut core::ffi::c_void);
                 worker_main(path_buf, notify_hwnd, muted, shared_thread, rx, init_tx);
             })
-            .context("Player-Thread konnte nicht gestartet werden")?;
+            .context("Player thread could not be started")?;
         match init_rx.recv() {
             Ok(Ok((duration, has_audio, hw_decode, w, h, first))) => {
                 if let Ok(mut s) = shared.lock() {

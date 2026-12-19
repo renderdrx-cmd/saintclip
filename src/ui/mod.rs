@@ -680,11 +680,13 @@ impl App {
         if self.hotkey_target.is_some() {
             return;
         }
-        // F11 is the fullscreen key while our own window has focus; do not take
-        // a screenshot then unless the user configured a different screenshot key.
+        // Plain F11 means fullscreen toggle while our own window has focus;
+        // it takes a screenshot only when another window/game is focused.
         if id == HKID_SCREENSHOT {
+            let hk = self.config.screenshot_combo();
             let own_focus = unsafe { GetForegroundWindow() } == self.hwnd;
-            if own_focus && self.config.screenshot_combo().vk == 0x7A {
+            if own_focus && hk.vk == 0x7A && hk.modifiers == 0 {
+                self.toggle_fullscreen();
                 return;
             }
         }
@@ -1078,11 +1080,9 @@ impl App {
                         "Hotkey {} could not be registered (already in use?): {e}",
                         hk.display()
                     );
+                    // A key already held by another process is only logged;
+                    // it must not hide the real capture/encoder status.
                     log::warn(&msg);
-                    self.notice = Some(match self.notice.take() {
-                        Some(prev) => format!("{prev} {msg}"),
-                        None => msg,
-                    });
                 }
             }
         }

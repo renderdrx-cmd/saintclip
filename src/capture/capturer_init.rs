@@ -90,7 +90,7 @@ impl Capturer {
                 even(sources[0].pool_w as u32)
             };
             label = if all_monitors {
-                format!("Alle Monitore ({})", sources.len())
+                format!("All monitors ({})", sources.len())
             } else {
                 format!("Monitor {}", chosen[0] + 1)
             };
@@ -151,9 +151,9 @@ impl Capturer {
             video_context,
             processor,
             processor_enum,
-            nv12_texture: nv12_texture.ok_or_else(|| anyhow!("NV12-Textur fehlt"))?,
+            nv12_texture: nv12_texture.ok_or_else(|| anyhow!("NV12 texture missing"))?,
             out_view: None,
-            staging: staging_opt.ok_or_else(|| anyhow!("Staging-Textur fehlt"))?,
+            staging: staging_opt.ok_or_else(|| anyhow!("staging texture missing"))?,
             width: composite_w,
             height: composite_h,
             source_width: composite_w,

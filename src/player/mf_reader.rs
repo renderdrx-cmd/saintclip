@@ -10,7 +10,7 @@ pub(super) fn wide(s: &str) -> Vec<u16> {
 /// Meldet einen gescheiterten Media-Foundation-Schritt mit HRESULT ins Log.
 pub(super) fn step_fail(step: &str, e: windows::core::Error) -> anyhow::Error {
     log::warn(&format!(
-        "Player: Schritt '{step}' fehlgeschlagen: {e} (HRESULT 0x{:08X})",
+        "Player: step '{step}' failed: {e} (HRESULT 0x{:08X})",
         e.code().0 as u32
     ));
     anyhow!("{step}: {e}")
@@ -36,20 +36,20 @@ pub(super) unsafe fn create_d3d_device() -> Result<ID3D11Device> {
         None,
     )
     .map_err(|e| step_fail("D3D11CreateDevice (VIDEO_SUPPORT)", e))?;
-    let device = device.ok_or_else(|| anyhow!("D3D11Device fehlt"))?;
+    let device = device.ok_or_else(|| anyhow!("D3D11 device missing"))?;
     // Media-Foundation-Decoder laufen multithreaded: D3D11-Geraet muss
     // gegen gleichzeitige Zugriffe geschuetzt sein (Doku zu DXVA/D3D11).
     match device.cast::<ID3D11Multithread>() {
         Ok(mt) => {
             let prev = mt.SetMultithreadProtected(BOOL(1));
             log::info(&format!(
-                "Player: HW-Decode: D3D11-Geraet erstellt (Feature-Level 0x{:X}), SetMultithreadProtected(TRUE) ok (vorher {}).",
+                "Player: HW decode: D3D11 device created (feature level 0x{:X}), SetMultithreadProtected(TRUE) ok (was {}).",
                 level.0,
                 prev.as_bool()
             ));
         }
         Err(e) => log::warn(&format!(
-            "Player: HW-Decode: ID3D11Multithread nicht verfuegbar: {e} (HRESULT 0x{:08X})",
+            "Player: HW decode: ID3D11Multithread not available: {e} (HRESULT 0x{:08X})",
             e.code().0 as u32
         )),
     }
@@ -73,7 +73,7 @@ pub(super) unsafe fn create_video_reader(
     let url = wide(&path.to_string_lossy());
     let mut attrs_opt: Option<IMFAttributes> = None;
     MFCreateAttributes(&mut attrs_opt, 4)?;
-    let attrs = attrs_opt.ok_or_else(|| anyhow!("Attribute fehlen"))?;
+    let attrs = attrs_opt.ok_or_else(|| anyhow!("attributes missing"))?;
     // Nur EIN Flag setzen: ENABLE_VIDEO_PROCESSING und
     // ENABLE_ADVANCED_VIDEO_PROCESSING zusammen lassen
     // MFCreateSourceReaderFromURL mit 0x80070057 scheitern. Das Advanced-Flag
@@ -88,7 +88,7 @@ pub(super) unsafe fn create_video_reader(
         let mut manager: Option<IMFDXGIDeviceManager> = None;
         MFCreateDXGIDeviceManager(&mut token, &mut manager)
             .map_err(|e| step_fail("MFCreateDXGIDeviceManager", e))?;
-        let manager = manager.ok_or_else(|| anyhow!("DXGI-Geraetemanager fehlt"))?;
+        let manager = manager.ok_or_else(|| anyhow!("DXGI device manager missing"))?;
         manager
             .ResetDevice(&device, token)
             .map_err(|e| step_fail("IMFDXGIDeviceManager::ResetDevice", e))?;
@@ -104,7 +104,7 @@ pub(super) unsafe fn create_video_reader(
         let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
         let _ = attrs.SetUINT32(&MF_SOURCE_READER_DISABLE_DXVA, 0);
         log::info(
-            "Player: HW-Decode: DXGI-Geraetemanager bereit, ResetDevice ok, MF_SOURCE_READER_D3D_MANAGER gesetzt.",
+            "Player: HW decode: DXGI device manager ready, ResetDevice ok, MF_SOURCE_READER_D3D_MANAGER set.",
         );
         hw = true;
         _device_keep = Some(device);
@@ -141,7 +141,7 @@ pub(super) unsafe fn video_dimensions(reader: &IMFSourceReader) -> Result<(u32, 
     let w = (size >> 32) as u32;
     let h = (size & 0xffff_ffff) as u32;
     if w == 0 || h == 0 {
-        return Err(anyhow!("Bildgroesse unbekannt"));
+        return Err(anyhow!("frame size unknown"));
     }
     Ok((w, h))
 }

@@ -26,7 +26,7 @@ struct Session {
 unsafe fn open_session(path: &Path, with_d3d: bool) -> Result<Session> {
     let (reader, hw, keep) = create_video_reader(path, with_d3d)?;
     let (vw, vh) = video_dimensions(&reader)
-        .with_context(|| format!("Bildgroesse lesen (with_d3d={with_d3d})"))?;
+        .with_context(|| format!("read frame size (with_d3d={with_d3d})"))?;
     let duration = match reader.GetPresentationAttribute(u32::MAX, &MF_PD_DURATION) {
         Ok(pv) => {
             let raw = *pv.as_raw();
@@ -37,7 +37,7 @@ unsafe fn open_session(path: &Path, with_d3d: bool) -> Result<Session> {
     };
     let pcm = load_audio(path);
     let first = match read_video_frame(&reader, vw, vh)
-        .with_context(|| format!("Erstes Bild lesen (with_d3d={with_d3d})"))?
+        .with_context(|| format!("read first frame (with_d3d={with_d3d})"))?
     {
         Some((_, bgra)) => Some(PlayerFrame {
             seq: 0,
@@ -74,7 +74,7 @@ pub fn worker_main(
         );
     }
     if let Err(e) = unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) } {
-        let _ = init_tx.send(Err(anyhow!("Media Foundation konnte nicht gestartet werden: {e}")));
+        let _ = init_tx.send(Err(anyhow!("Media Foundation could not be started: {e}")));
         return;
     }
 
@@ -84,7 +84,7 @@ pub fn worker_main(
         Ok(s) => Ok(s),
         Err(e) => {
             log::warn(&format!(
-                "Player: Hardware-Decode nicht verfuegbar ({e:#}); Fallback Software."
+                "Player: hardware decode not available ({e:#}); falling back to software."
             ));
             unsafe { open_session(&path, false) }
         }
@@ -115,7 +115,7 @@ pub fn worker_main(
         Some(p) => match unsafe { WaveOut::new(p) } {
             Ok(w) => Some(w),
             Err(e) => {
-                log::warn(&format!("Player: Ton nicht verfuegbar ({e:#})."));
+                log::warn(&format!("Player: audio not available ({e:#})."));
                 None
             }
         },
@@ -158,7 +158,7 @@ pub fn worker_main(
 
     // Alles freigeben: Wellenausgabe, Decoder, Pipeline.
     drop(worker);
-    log::info("Player: Wiedergabe geschlossen, Decoder und Ressourcen freigegeben.");
+    log::info("Player: playback closed, decoder and resources released.");
     unsafe {
         let _ = MFShutdown();
         windows::Win32::System::Com::CoUninitialize();

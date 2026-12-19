@@ -43,7 +43,7 @@ pub(super) unsafe fn load_audio(path: &Path) -> Option<PcmInfo> {
         }
     }
     if !configured {
-        log::warn("Player: PCM-Audioformat konnte nicht gesetzt werden; Ton aus.");
+        log::warn("Player: PCM audio format could not be set; audio off.");
         return None;
     }
     let cur = reader.GetCurrentMediaType(AUDIO_STREAM).ok()?;
@@ -52,7 +52,7 @@ pub(super) unsafe fn load_audio(path: &Path) -> Option<PcmInfo> {
     let bits = cur.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE).unwrap_or(16);
     if bits != 16 || (channels != 1 && channels != 2) {
         log::warn(&format!(
-            "Player: Audioformat {bits} Bit, {channels} Kanaele wird nicht unterstuetzt; Ton aus."
+            "Player: audio format {bits} bit, {channels} channel(s) not supported; audio off."
         ));
         return None;
     }

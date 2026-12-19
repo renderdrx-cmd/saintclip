@@ -76,7 +76,7 @@ impl Capturer {
                     self.video_device
                         .CreateVideoProcessorInputView(&tex, &self.processor_enum, &iv_desc, Some(&mut in_view))
                         .context("video processor input view failed")?;
-                    views.push(in_view.ok_or_else(|| anyhow!("Eingabe-View fehlt"))?);
+                    views.push(in_view.ok_or_else(|| anyhow!("input view missing"))?);
                 }
 
                 let mut streams: Vec<D3D11_VIDEO_PROCESSOR_STREAM> = views
