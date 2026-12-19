@@ -1,0 +1,800 @@
+//! Minimaler MP4-Muxer (ISO BMFF) fuer H.264 + AAC.
+//!
+//! Es wird nur zusammengesetzt, nie neu kodiert. Der Muxer ist absichtlich
+//! ohne Windows-Abhaengigkeiten, damit er separat getestet werden kann.
+//!
+//! Struktur: ftyp + mdat + moov. Jedes Sample ist ein eigener Chunk
+//! (stsc: 1 Sample pro Chunk), die Chunk-Offsets zeigen in die mdat.
+
+use crate::buffer::EncodedSample;
+use anyhow::{ensure, Result};
+
+pub const VIDEO_TIMESCALE: u32 = 90_000;
+pub const AUDIO_TIMESCALE: u32 = 48_000;
+pub const AAC_SAMPLES_PER_FRAME: u32 = 1024;
+/// AudioSpecificConfig fuer AAC-LC, 48 kHz, Stereo: 00010 0011 0010 000.
+pub const AAC_LC_48K_STEREO_ASC: [u8; 2] = [0x11, 0x90];
+
+/// Ergebnis einer Annex-B-/AVCC-Normalisierung eines Videopakets.
+#[derive(Debug, Clone, Default)]
+pub struct AvccPacket {
+    /// Laengenpraefixte NAL-Units (4-Byte-Big-Endian-Laenge), ohne SPS/PPS.
+    pub data: Vec<u8>,
+    /// Enthaelt eine IDR-Slice (NAL-Typ 5).
+    pub keyframe: bool,
+    /// Gefundene SPS (falls im Paket enthalten).
+    pub sps: Option<Vec<u8>>,
+    /// Gefundene PPS (falls im Paket enthalten).
+    pub pps: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Mp4VideoInput {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub sps: Vec<u8>,
+    pub pps: Vec<u8>,
+    /// AVCC-Pakete (Laengenpraefixe), erstes Paket muss ein Keyframe sein.
+    pub samples: Vec<EncodedSample>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Mp4AudioInput {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub asc: Vec<u8>,
+    pub bitrate_bps: u32,
+    /// Rohe AAC-Frames (ohne ADTS-Header), je 1024 Samples.
+    pub samples: Vec<EncodedSample>,
+}
+
+// ---------------------------------------------------------------------------
+// NAL / Annex B
+// ---------------------------------------------------------------------------
+
+fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
+    let mut i = from;
+    while i + 2 < data.len() {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 1 {
+                return Some((i, 3));
+            }
+            if i + 3 < data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
+                return Some((i, 4));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Zerlegt einen H.264-Byte-Strom in NAL-Units.
+/// Erkennt Annex B (Startcodes) und bereits laengenpraefixierte Daten (AVCC).
+pub fn split_nals(data: &[u8]) -> Result<Vec<&[u8]>> {
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some((first_pos, _)) = find_start_code(data, 0) {
+        let mut nals = Vec::new();
+        let mut cur = first_pos;
+        loop {
+            let Some((pos, sc_len)) = find_start_code(data, cur) else {
+                break;
+            };
+            let start = pos + sc_len;
+            let end = match find_start_code(data, start) {
+                Some((next_pos, _)) => next_pos,
+                None => data.len(),
+            };
+            if end > start {
+                nals.push(&data[start..end]);
+            }
+            cur = start;
+        }
+        return Ok(nals);
+    }
+
+    // Kein Startcode: als 4-Byte-Laengenpraefixe interpretieren.
+    let mut nals = Vec::new();
+    let mut pos = 0usize;
+    while pos + 4 <= data.len() {
+        let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        pos += 4;
+        ensure!(len > 0, "AVCC-NAL mit Laenge 0");
+        ensure!(pos + len <= data.len(), "AVCC-NAL-Laenge ausserhalb der Daten");
+        nals.push(&data[pos..pos + len]);
+        pos += len;
+    }
+    ensure!(pos == data.len(), "unvollstaendiger AVCC-Header");
+    Ok(nals)
+}
+
+/// Wandelt ein codiertes Videopaket in AVCC um, entfernt SPS/PPS aus den
+/// Nutzdaten und meldet Keyframes sowie gefundene Parameter-Sets.
+pub fn annexb_to_avcc(data: &[u8]) -> Result<AvccPacket> {
+    let nals = split_nals(data)?;
+    let mut out = AvccPacket::default();
+    for nal in nals {
+        if nal.is_empty() {
+            continue;
+        }
+        let nal_type = nal[0] & 0x1F;
+        match nal_type {
+            7 => {
+                if out.sps.is_none() {
+                    out.sps = Some(nal.to_vec());
+                }
+            }
+            8 => {
+                if out.pps.is_none() {
+                    out.pps = Some(nal.to_vec());
+                }
+            }
+            1..=6 => {
+                if nal_type == 5 {
+                    out.keyframe = true;
+                }
+                out.data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                out.data.extend_from_slice(nal);
+            }
+            _ => {
+                // AUD, Filler, End-of-Sequence usw. nicht in MP4-Samples schreiben.
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Liest SPS und PPS aus einem Sequence-Header-Blob (Annex B oder AVCC).
+pub fn parse_parameter_sets(blob: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let mut sps = None;
+    let mut pps = None;
+    if let Ok(nals) = split_nals(blob) {
+        for nal in nals {
+            if nal.is_empty() {
+                continue;
+            }
+            match nal[0] & 0x1F {
+                7 if sps.is_none() => sps = Some(nal.to_vec()),
+                8 if pps.is_none() => pps = Some(nal.to_vec()),
+                _ => {}
+            }
+        }
+    }
+    (sps, pps)
+}
+
+// ---------------------------------------------------------------------------
+// Box-Helfer
+// ---------------------------------------------------------------------------
+
+fn be16(v: u16) -> [u8; 2] {
+    v.to_be_bytes()
+}
+fn be32(v: u32) -> [u8; 4] {
+    v.to_be_bytes()
+}
+
+fn make_box(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let size = 8u32.saturating_add(payload.len() as u32);
+    let mut out = Vec::with_capacity(size as usize);
+    out.extend_from_slice(&be32(size));
+    out.extend_from_slice(tag);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn make_full_box(tag: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + payload.len());
+    body.push(version);
+    body.extend_from_slice(&flags.to_be_bytes()[1..4]);
+    body.extend_from_slice(payload);
+    make_box(tag, &body)
+}
+
+fn concat(parts: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(parts.iter().map(|p| p.len()).sum());
+    for p in parts {
+        out.extend_from_slice(p);
+    }
+    out
+}
+
+const MATRIX: [u32; 9] = [
+    0x0001_0000, 0, 0, // unabhaengig
+    0, 0x0001_0000, 0, // unabhaengig
+    0, 0, 0x4000_0000, // 1.0 in 2.30
+];
+
+// ---------------------------------------------------------------------------
+// Sample Tables
+// ---------------------------------------------------------------------------
+
+fn build_stts(durations: &[u32]) -> Vec<u8> {
+    let mut entries: Vec<(u32, u32)> = Vec::new();
+    for d in durations {
+        if let Some(last) = entries.last_mut() {
+            if last.1 == *d {
+                last.0 += 1;
+                continue;
+            }
+        }
+        entries.push((1, *d));
+    }
+    let mut p = Vec::with_capacity(4 + entries.len() * 8);
+    p.extend_from_slice(&be32(entries.len() as u32));
+    for (count, delta) in entries {
+        p.extend_from_slice(&be32(count));
+        p.extend_from_slice(&be32(delta));
+    }
+    make_full_box(b"stts", 0, 0, &p)
+}
+
+fn build_stss(keyframes: &[u32]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(4 + keyframes.len() * 4);
+    p.extend_from_slice(&be32(keyframes.len() as u32));
+    for n in keyframes {
+        p.extend_from_slice(&be32(*n));
+    }
+    make_full_box(b"stss", 0, 0, &p)
+}
+
+fn build_stsc() -> Vec<u8> {
+    // 1 Sample pro Chunk, ein Eintrag genuegt fuer alle Chunks.
+    let mut p = Vec::with_capacity(16);
+    p.extend_from_slice(&be32(1));
+    p.extend_from_slice(&be32(1)); // first_chunk
+    p.extend_from_slice(&be32(1)); // samples_per_chunk
+    p.extend_from_slice(&be32(1)); // sample_description_index
+    make_full_box(b"stsc", 0, 0, &p)
+}
+
+fn build_stsz(sizes: &[u32]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(8 + sizes.len() * 4);
+    p.extend_from_slice(&be32(0)); // fester Sample-Size nicht benutzt
+    p.extend_from_slice(&be32(sizes.len() as u32));
+    for s in sizes {
+        p.extend_from_slice(&be32(*s));
+    }
+    make_full_box(b"stsz", 0, 0, &p)
+}
+
+fn build_stco(offsets: &[u32]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(4 + offsets.len() * 4);
+    p.extend_from_slice(&be32(offsets.len() as u32));
+    for o in offsets {
+        p.extend_from_slice(&be32(*o));
+    }
+    make_full_box(b"stco", 0, 0, &p)
+}
+
+fn build_dinf() -> Vec<u8> {
+    // dref mit einem "url " Eintrag, flags=1 (self-contained).
+    let url = make_full_box(b"url ", 0, 1, &[]);
+    let mut dref_payload = Vec::with_capacity(4 + url.len());
+    dref_payload.extend_from_slice(&be32(1));
+    dref_payload.extend_from_slice(&url);
+    let dref = make_full_box(b"dref", 0, 0, &dref_payload);
+    make_box(b"dinf", &dref)
+}
+
+fn build_stbl(children: &[Vec<u8>]) -> Vec<u8> {
+    make_box(b"stbl", &concat(children))
+}
+
+fn build_minf(vmhd: Vec<u8>, stbl: Vec<u8>) -> Vec<u8> {
+    let dinf = build_dinf();
+    let mut body = Vec::new();
+    body.extend_from_slice(&vmhd);
+    body.extend_from_slice(&dinf);
+    body.extend_from_slice(&stbl);
+    make_box(b"minf", &body)
+}
+
+fn build_mdhd(timescale: u32, duration: u32) -> Vec<u8> {
+    let mut p = Vec::with_capacity(20);
+    p.extend_from_slice(&be32(0)); // creation_time
+    p.extend_from_slice(&be32(0)); // modification_time
+    p.extend_from_slice(&be32(timescale));
+    p.extend_from_slice(&be32(duration));
+    p.extend_from_slice(&be16(0x55C4)); // language "und"
+    p.extend_from_slice(&be16(0)); // pre_defined
+    make_full_box(b"mdhd", 0, 0, &p)
+}
+
+fn build_hdlr(handler: &[u8; 4], name: &str) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&be32(0)); // pre_defined
+    p.extend_from_slice(handler);
+    p.extend_from_slice(&[0u8; 12]); // reserved
+    p.extend_from_slice(name.as_bytes());
+    p.push(0);
+    make_full_box(b"hdlr", 0, 0, &p)
+}
+
+fn build_tkhd(track_id: u32, duration_ms: u32, is_audio: bool, width: u16, height: u16) -> Vec<u8> {
+    let mut p = Vec::with_capacity(80);
+    p.extend_from_slice(&be32(0)); // creation
+    p.extend_from_slice(&be32(0)); // modification
+    p.extend_from_slice(&be32(track_id));
+    p.extend_from_slice(&be32(0)); // reserved
+    p.extend_from_slice(&be32(duration_ms));
+    p.extend_from_slice(&[0u8; 8]); // reserved
+    p.extend_from_slice(&be16(0)); // layer
+    p.extend_from_slice(&be16(0)); // alternate_group
+    p.extend_from_slice(&be16(if is_audio { 0x0100 } else { 0 })); // volume
+    p.extend_from_slice(&be16(0)); // reserved
+    for m in MATRIX {
+        p.extend_from_slice(&be32(m));
+    }
+    p.extend_from_slice(&be32((width as u32) << 16));
+    p.extend_from_slice(&be32((height as u32) << 16));
+    make_full_box(b"tkhd", 0, 0x0000_0003, &p)
+}
+
+fn build_mvhd(duration_ms: u32, next_track_id: u32) -> Vec<u8> {
+    let mut p = Vec::with_capacity(96);
+    p.extend_from_slice(&be32(0)); // creation
+    p.extend_from_slice(&be32(0)); // modification
+    p.extend_from_slice(&be32(1000)); // timescale
+    p.extend_from_slice(&be32(duration_ms));
+    p.extend_from_slice(&be32(0x0001_0000)); // rate 1.0
+    p.extend_from_slice(&be16(0x0100)); // volume 1.0
+    p.extend_from_slice(&[0u8; 10]); // reserved
+    for m in MATRIX {
+        p.extend_from_slice(&be32(m));
+    }
+    p.extend_from_slice(&[0u8; 24]); // pre_defined
+    p.extend_from_slice(&be32(next_track_id));
+    make_full_box(b"mvhd", 0, 0, &p)
+}
+
+fn build_avcc(sps: &[u8], pps: &[u8]) -> Result<Vec<u8>> {
+    ensure!(sps.len() >= 4, "SPS zu kurz");
+    ensure!(pps.len() >= 1, "PPS fehlt");
+    ensure!(sps.len() <= u16::MAX as usize && pps.len() <= u16::MAX as usize, "SPS/PPS zu gross");
+    let mut p = Vec::new();
+    p.push(1); // configurationVersion
+    p.extend_from_slice(&sps[1..4]); // AVCProfileIndication, profile_compatibility, AVCLevelIndication
+    p.push(0xFF); // reserved(6) | lengthSizeMinusOne(2) = 3
+    p.push(0xE1); // reserved(3) | numOfSequenceParameterSets(5) = 1
+    p.extend_from_slice(&be16(sps.len() as u16));
+    p.extend_from_slice(sps);
+    p.push(1); // numOfPictureParameterSets
+    p.extend_from_slice(&be16(pps.len() as u16));
+    p.extend_from_slice(pps);
+    // High-Profile-Erweiterung fuer avcC (chroma_format_idc usw.).
+    if matches!(sps[1], 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135) {
+        p.extend_from_slice(&[0xFD, 0xF8, 0xF8, 0x00]); // 4:2:0, 8 Bit, keine SPS-Ext
+    }
+    Ok(p)
+}
+
+fn build_avc1(video: &Mp4VideoInput) -> Result<Vec<u8>> {
+    let avcc = build_avcc(&video.sps, &video.pps)?;
+    let mut p = Vec::with_capacity(78 + avcc.len());
+    p.extend_from_slice(&[0u8; 6]); // reserved
+    p.extend_from_slice(&be16(1)); // data_reference_index
+    p.extend_from_slice(&be16(0)); // pre_defined
+    p.extend_from_slice(&be16(0)); // reserved
+    p.extend_from_slice(&[0u8; 12]); // pre_defined[3]
+    p.extend_from_slice(&be16(video.width as u16));
+    p.extend_from_slice(&be16(video.height as u16));
+    p.extend_from_slice(&be32(0x0048_0000)); // horizresolution 72 dpi
+    p.extend_from_slice(&be32(0x0048_0000)); // vertresolution
+    p.extend_from_slice(&be32(0)); // reserved
+    p.extend_from_slice(&be16(1)); // frame_count
+    p.extend_from_slice(&[0u8; 32]); // compressorname
+    p.extend_from_slice(&be16(0x0018)); // depth
+    p.extend_from_slice(&be16(0xFFFF)); // pre_defined = -1
+    let mut entry = Vec::new();
+    entry.extend_from_slice(&p);
+    entry.extend_from_slice(&make_box(b"avcC", &avcc));
+    Ok(make_box(b"avc1", &entry))
+}
+
+fn build_esds(audio: &Mp4AudioInput) -> Vec<u8> {
+    let asc = &audio.asc;
+    // DecoderSpecificInfo
+    let mut dsi = Vec::new();
+    dsi.push(0x05);
+    dsi.push(asc.len() as u8);
+    dsi.extend_from_slice(asc);
+
+    // DecoderConfigDescriptor
+    let mut dcd = Vec::new();
+    dcd.push(0x40); // objectTypeIndication: MPEG-4 Audio
+    dcd.push(0x15); // streamType (Audio) << 2 | upStream(0) | reserved(1)
+    dcd.extend_from_slice(&[0, 0, 0]); // bufferSizeDB
+    dcd.extend_from_slice(&be32(audio.bitrate_bps.max(1))); // maxBitrate
+    dcd.extend_from_slice(&be32(audio.bitrate_bps.max(1))); // avgBitrate
+
+    // SLConfigDescriptor (vorkonfiguriert)
+    let sl = [0x06u8, 0x01, 0x02];
+
+    let mut es_content = Vec::new();
+    es_content.extend_from_slice(&be16(0)); // ES_ID
+    es_content.push(0x00); // flags
+    es_content.push(0x04);
+    es_content.push((dcd.len() + dsi.len()) as u8);
+    es_content.extend_from_slice(&dcd);
+    es_content.extend_from_slice(&dsi);
+    es_content.extend_from_slice(&sl);
+
+    let mut p = Vec::new();
+    p.push(0x03); // ES_Descriptor
+    p.push(es_content.len() as u8);
+    p.extend_from_slice(&es_content);
+    make_full_box(b"esds", 0, 0, &p)
+}
+
+fn build_mp4a(audio: &Mp4AudioInput) -> Vec<u8> {
+    let mut p = Vec::with_capacity(28);
+    p.extend_from_slice(&[0u8; 6]); // reserved
+    p.extend_from_slice(&be16(1)); // data_reference_index
+    p.extend_from_slice(&[0u8; 8]); // version, revision, vendor
+    p.extend_from_slice(&be16(audio.channels));
+    p.extend_from_slice(&be16(16)); // sample size
+    p.extend_from_slice(&be16(0)); // pre_defined
+    p.extend_from_slice(&be16(0)); // reserved
+    p.extend_from_slice(&be32(audio.sample_rate << 16)); // 16.16 fix
+    let mut entry = Vec::new();
+    entry.extend_from_slice(&p);
+    entry.extend_from_slice(&build_esds(audio));
+    make_box(b"mp4a", &entry)
+}
+
+// ---------------------------------------------------------------------------
+// Oeffentliche API
+// ---------------------------------------------------------------------------
+
+/// Baut eine vollstaendige MP4-Datei im Speicher.
+pub fn build_mp4(video: &Mp4VideoInput, audio: Option<&Mp4AudioInput>) -> Result<Vec<u8>> {
+    ensure!(video.width >= 2 && video.height >= 2, "ungueltige Videogroesse");
+    ensure!(video.fps >= 1, "ungueltige Bildrate");
+    ensure!(!video.samples.is_empty(), "keine Videosamples");
+    ensure!(video.samples[0].keyframe, "erster Videosample ist kein Keyframe");
+    ensure!(!video.sps.is_empty() && !video.pps.is_empty(), "SPS/PPS fehlen");
+
+    let audio = audio.filter(|a| !a.samples.is_empty());
+
+    // Standarddauer fuer den letzten Video-Frame.
+    let default_vdur = ((VIDEO_TIMESCALE as f64) / (video.fps.max(1) as f64)).round().max(1.0) as u32;
+
+    let mut v_durs: Vec<u32> = Vec::with_capacity(video.samples.len());
+    for i in 0..video.samples.len() {
+        let d = if i + 1 < video.samples.len() {
+            let delta_100ns = video.samples[i + 1].pts - video.samples[i].pts;
+            if delta_100ns > 0 {
+                let scaled = ((delta_100ns as i128 * VIDEO_TIMESCALE as i128 + 5_000_000) / 10_000_000) as i64;
+                scaled.clamp(1, u32::MAX as i64) as u32
+            } else {
+                default_vdur
+            }
+        } else {
+            default_vdur
+        };
+        v_durs.push(d.max(1));
+    }
+    let v_total_90k: u64 = v_durs.iter().map(|d| *d as u64).sum();
+
+    let a_rate = audio.map(|a| a.sample_rate.max(1)).unwrap_or(AUDIO_TIMESCALE);
+    let a_frame_dur = audio
+        .map(|_| ((AAC_SAMPLES_PER_FRAME as u64 * a_rate as u64) / AUDIO_TIMESCALE as u64).max(1) as u32)
+        .unwrap_or(AAC_SAMPLES_PER_FRAME);
+    let a_count = audio.map(|a| a.samples.len()).unwrap_or(0);
+    let a_total = a_count as u64 * a_frame_dur as u64;
+
+    // ftyp
+    let mut ftyp_payload = Vec::new();
+    ftyp_payload.extend_from_slice(b"isom");
+    ftyp_payload.extend_from_slice(&be32(0x0000_0200));
+    ftyp_payload.extend_from_slice(b"isom");
+    ftyp_payload.extend_from_slice(b"iso2");
+    ftyp_payload.extend_from_slice(b"avc1");
+    ftyp_payload.extend_from_slice(b"mp41");
+    let ftyp = make_box(b"ftyp", &ftyp_payload);
+
+    let mut out = Vec::with_capacity(ftyp.len() + 8 + 1024 * 1024);
+    out.extend_from_slice(&ftyp);
+    let mdat_start = out.len();
+    out.extend_from_slice(&[0u8; 8]); // Platzhalter mdat-Header
+
+    // Interleaving: Videotrack (90 kHz) und Audiotrack (Samplerate) nach
+    // normierter Zeit mischen.
+    let mut v_offsets: Vec<u32> = Vec::with_capacity(video.samples.len());
+    let mut a_offsets: Vec<u32> = Vec::with_capacity(a_count);
+    let mut a_sizes: Vec<u32> = Vec::with_capacity(a_count);
+    let mut v_sizes: Vec<u32> = Vec::with_capacity(video.samples.len());
+    let mut vi = 0usize;
+    let mut ai = 0usize;
+    let mut v_cum: u64 = 0;
+    let mut a_cum: u64 = 0;
+
+    loop {
+        let take_video = if vi >= video.samples.len() {
+            false
+        } else if audio.is_none() || ai >= a_count {
+            true
+        } else {
+            // v_cum/90000 <= a_cum/a_rate  <=>  v_cum * a_rate <= a_cum * 90000
+            (v_cum as u128) * (a_rate as u128) <= (a_cum as u128) * (VIDEO_TIMESCALE as u128)
+        };
+
+        if take_video {
+            let s = &video.samples[vi];
+            let offset = u32::try_from(out.len()).map_err(|_| anyhow::anyhow!("MP4 groesser als 4 GB"))?;
+            v_offsets.push(offset);
+            v_sizes.push(u32::try_from(s.data.len()).unwrap_or(u32::MAX));
+            out.extend_from_slice(&s.data);
+            v_cum += v_durs[vi] as u64;
+            vi += 1;
+        } else if let Some(a) = audio {
+            if ai < a_count {
+                let s = &a.samples[ai];
+                let offset = u32::try_from(out.len()).map_err(|_| anyhow::anyhow!("MP4 groesser als 4 GB"))?;
+                a_offsets.push(offset);
+                a_sizes.push(u32::try_from(s.data.len()).unwrap_or(u32::MAX));
+                out.extend_from_slice(&s.data);
+                a_cum += a_frame_dur as u64;
+                ai += 1;
+            }
+        }
+
+        if vi >= video.samples.len() && (audio.is_none() || ai >= a_count) {
+            break;
+        }
+    }
+
+    let mdat_size = out.len() - mdat_start;
+    ensure!(mdat_size <= u32::MAX as usize, "mdat zu gross fuer 32-Bit-MP4");
+    out[mdat_start..mdat_start + 4].copy_from_slice(&be32(mdat_size as u32));
+    out[mdat_start + 4..mdat_start + 8].copy_from_slice(b"mdat");
+
+    // Zeiten fuer moov (Movie-Timescale = 1000).
+    let v_dur_ms = ((v_total_90k as u128 * 1000) / VIDEO_TIMESCALE as u128) as u32;
+    let a_dur_ms = if let Some(a) = audio {
+        ((a_total as u128 * 1000) / a.sample_rate.max(1) as u128) as u32
+    } else {
+        0
+    };
+    let movie_dur_ms = v_dur_ms.max(a_dur_ms);
+
+    // --- Videotrack ---
+    let ftyp_plus_mdat_hdr = (mdat_start + 8) as u64;
+    let _ = ftyp_plus_mdat_hdr; // Offsets sind bereits absolut.
+
+    let keyframes: Vec<u32> = video
+        .samples
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.keyframe)
+        .map(|(i, _)| (i + 1) as u32)
+        .collect();
+
+    let avc1 = build_avc1(video)?;
+    let stsd_v = {
+        let mut p = Vec::new();
+        p.extend_from_slice(&be32(1));
+        p.extend_from_slice(&avc1);
+        make_full_box(b"stsd", 0, 0, &p)
+    };
+    let vmhd = make_full_box(b"vmhd", 0, 1, &[0u8; 8]);
+    let stbl_v = build_stbl(&[
+        stsd_v,
+        build_stts(&v_durs),
+        build_stss(&keyframes),
+        build_stsc(),
+        build_stsz(&v_sizes),
+        build_stco(&v_offsets),
+    ]);
+    let minf_v = build_minf(vmhd, stbl_v);
+    let mdia_v = make_box(
+        b"mdia",
+        &concat(&[
+            build_mdhd(VIDEO_TIMESCALE, v_total_90k.min(u32::MAX as u64) as u32),
+            build_hdlr(b"vide", "VideoHandler"),
+            minf_v,
+        ]),
+    );
+    let tkhd_v = build_tkhd(1, v_dur_ms, false, video.width as u16, video.height as u16);
+    let trak_v = make_box(b"trak", &concat(&[tkhd_v, mdia_v]));
+
+    let mut moov_children = Vec::new();
+    moov_children.push(trak_v);
+
+    // --- Audiotrack (optional) ---
+    if let Some(a) = audio {
+        let mp4a = build_mp4a(a);
+        let stsd_a = {
+            let mut p = Vec::new();
+            p.extend_from_slice(&be32(1));
+            p.extend_from_slice(&mp4a);
+            make_full_box(b"stsd", 0, 0, &p)
+        };
+        let smhd = make_full_box(b"smhd", 0, 0, &[0u8; 4]);
+        let a_sizes_all = vec![a_frame_dur; a_count];
+        let stbl_a = build_stbl(&[
+            stsd_a,
+            build_stts(&a_sizes_all),
+            build_stsc(),
+            build_stsz(&a_sizes),
+            build_stco(&a_offsets),
+        ]);
+        let minf_a = build_minf(smhd, stbl_a);
+        let mdia_a = make_box(
+            b"mdia",
+            &concat(&[
+                build_mdhd(a.sample_rate.max(1), a_total.min(u32::MAX as u64) as u32),
+                build_hdlr(b"soun", "SoundHandler"),
+                minf_a,
+            ]),
+        );
+        let tkhd_a = build_tkhd(2, a_dur_ms, true, 0, 0);
+        let trak_a = make_box(b"trak", &concat(&[tkhd_a, mdia_a]));
+        moov_children.push(trak_a);
+    }
+
+    moov_children.insert(0, build_mvhd(movie_dur_ms, 3));
+    let moov = make_box(b"moov", &concat(&moov_children));
+    out.extend_from_slice(&moov);
+
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(pts: i64, data: Vec<u8>, key: bool) -> EncodedSample {
+        EncodedSample {
+            pts,
+            duration: 1,
+            data,
+            keyframe: key,
+        }
+    }
+
+    fn box_types(data: &[u8]) -> Vec<String> {
+        fn walk(data: &[u8], out: &mut Vec<String>) {
+            let mut i = 0;
+            while i + 8 <= data.len() {
+                let size = u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
+                let tag = String::from_utf8_lossy(&data[i + 4..i + 8]).to_string();
+                if size < 8 || i + size > data.len() {
+                    break;
+                }
+                out.push(tag.clone());
+                if matches!(tag.as_str(), "moov" | "trak" | "mdia" | "minf" | "stbl" | "dinf") {
+                    walk(&data[i + 8..i + size], out);
+                } else if tag == "stsd" {
+                    // FullBox (4) + entry_count (4), danach Sample-Entries.
+                    walk(&data[i + 16..i + size], out);
+                }
+                i += size;
+            }
+        }
+        let mut out = Vec::new();
+        walk(data, &mut out);
+        out
+    }
+
+    #[test]
+    fn splitted_annexb_and_sps_pps() {
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1F]); // SPS (High)
+        pkt.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80]); // PPS
+        pkt.extend_from_slice(&[0, 0, 1, 0x65, 0x88, 0x84, 0x21]); // IDR
+        pkt.extend_from_slice(&[0, 0, 0, 1, 0x06, 0x05, 0x01]); // SEI
+        let avcc = annexb_to_avcc(&pkt).unwrap();
+        assert!(avcc.keyframe);
+        assert_eq!(avcc.sps.unwrap(), vec![0x67, 0x64, 0x00, 0x1F]);
+        assert_eq!(avcc.pps.unwrap(), vec![0x68, 0xEE, 0x3C, 0x80]);
+        // IDR (4 Bytes) + SEI (3 Bytes), je mit 4-Byte-Laengenfeld
+        let mut expect = Vec::new();
+        expect.extend_from_slice(&4u32.to_be_bytes());
+        expect.extend_from_slice(&[0x65, 0x88, 0x84, 0x21]);
+        expect.extend_from_slice(&3u32.to_be_bytes());
+        expect.extend_from_slice(&[0x06, 0x05, 0x01]);
+        assert_eq!(avcc.data, expect);
+        // Zweiter Durchlauf: bereits AVCC -> identisch
+        let again = annexb_to_avcc(&avcc.data).unwrap();
+        assert_eq!(again.data, expect);
+        assert!(again.keyframe);
+    }
+
+    #[test]
+    fn avcc_and_sequence_header() {
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E]);
+        blob.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80]);
+        let (sps, pps) = parse_parameter_sets(&blob);
+        assert_eq!(sps.unwrap(), vec![0x67, 0x42, 0x00, 0x1E]);
+        assert_eq!(pps.unwrap(), vec![0x68, 0xCE, 0x3C, 0x80]);
+        let avcc = build_avcc(&[0x67, 0x42, 0x00, 0x1E], &[0x68, 0xCE, 0x3C, 0x80]).unwrap();
+        assert_eq!(avcc[0], 1);
+        assert_eq!(&avcc[1..4], &[0x42, 0x00, 0x1E]);
+        assert_eq!(avcc[4], 0xFF);
+        assert_eq!(avcc[5], 0xE1);
+        // Main Profile: keine High-Erweiterung
+        assert_eq!(avcc.len(), 6 + 2 + 4 + 1 + 2 + 4);
+    }
+
+    #[test]
+    fn mp4_has_expected_boxes() {
+        let video = Mp4VideoInput {
+            width: 1280,
+            height: 720,
+            fps: 30,
+            sps: vec![0x67, 0x42, 0x00, 0x1E],
+            pps: vec![0x68, 0xCE, 0x3C, 0x80],
+            samples: vec![
+                sample(0, vec![0, 0, 0, 2, 0x65, 0x01], true),
+                sample(333_333, vec![0, 0, 0, 2, 0x41, 0x02], false),
+                sample(666_667, vec![0, 0, 0, 2, 0x41, 0x03], false),
+            ],
+        };
+        let audio = Mp4AudioInput {
+            sample_rate: 48_000,
+            channels: 2,
+            asc: AAC_LC_48K_STEREO_ASC.to_vec(),
+            bitrate_bps: 192_000,
+            samples: vec![sample(0, vec![0x21, 0x10, 0x04], false); 4],
+        };
+        let mp4 = build_mp4(&video, Some(&audio)).unwrap();
+        assert_eq!(&mp4[4..8], b"ftyp");
+        let types = box_types(&mp4);
+        for want in [
+            "moov", "mvhd", "trak", "tkhd", "mdia", "mdhd", "hdlr", "minf", "vmhd", "smhd", "stbl",
+            "stsd", "avc1", "mp4a", "stts", "stss", "stsc", "stsz", "stco",
+        ] {
+            assert!(types.iter().any(|t| t == want), "Box {want} fehlt: {types:?}");
+        }
+        // avcC und esds stecken in den Sample-Entries.
+        assert!(mp4.windows(4).any(|w| w == b"avcC"));
+        assert!(mp4.windows(4).any(|w| w == b"esds"));
+        // Genau zwei traks
+        assert_eq!(types.iter().filter(|t| *t == "trak").count(), 2);
+        // mdat-Groesse passt
+        let mdat_pos = mp4.windows(4).position(|w| w == b"mdat").unwrap() - 4;
+        let mdat_size = u32::from_be_bytes(mp4[mdat_pos..mdat_pos + 4].try_into().unwrap()) as usize;
+        assert!(mdat_pos + mdat_size <= mp4.len());
+        // Nutzdaten: 3 Video (je 6) + 4 Audio (je 3) = 30 Bytes
+        assert_eq!(mdat_size, 8 + 3 * 6 + 4 * 3);
+    }
+
+    #[test]
+    fn video_only_mp4() {
+        let video = Mp4VideoInput {
+            width: 640,
+            height: 360,
+            fps: 30,
+            sps: vec![0x67, 0x64, 0x00, 0x1F],
+            pps: vec![0x68, 0xEE, 0x3C, 0x80],
+            samples: vec![sample(1000, vec![0, 0, 0, 2, 0x65, 0x01], true)],
+        };
+        let mp4 = build_mp4(&video, None).unwrap();
+        let types = box_types(&mp4);
+        assert!(!types.iter().any(|t| t == "mp4a"));
+        assert!(types.iter().any(|t| t == "stss"));
+        assert!(mp4.windows(4).any(|w| w == b"avcC"));
+        // High Profile -> avcC mit 4 Ext-Bytes
+        let pos = mp4.windows(4).position(|w| w == b"avcC").unwrap();
+        let avcc_len = u32::from_be_bytes(mp4[pos - 4..pos].try_into().unwrap()) as usize;
+        assert_eq!(avcc_len, 8 + 6 + 2 + 4 + 1 + 2 + 4 + 4);
+    }
+
+    #[test]
+    fn first_sample_must_be_keyframe() {
+        let video = Mp4VideoInput {
+            width: 640,
+            height: 360,
+            fps: 30,
+            sps: vec![0x67, 0x42, 0x00, 0x1E],
+            pps: vec![0x68, 0xCE, 0x3C, 0x80],
+            samples: vec![sample(0, vec![0, 0, 0, 2, 0x41, 0x01], false)],
+        };
+        assert!(build_mp4(&video, None).is_err());
+    }
+}

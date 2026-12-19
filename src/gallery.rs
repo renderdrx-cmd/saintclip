@@ -1,0 +1,253 @@
+//! Clip-Galerie: Dateien im Speicherordner auflisten, MP4-Dauer lesen und
+//! Datum/Dauer fuer die Anzeige formatieren. Nur Standardbibliothek (plus
+//! Windows-API fuer die lokale Zeitzone), damit es testbar bleibt.
+
+use crate::util::utc_parts;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone)]
+pub struct ClipEntry {
+    pub path: PathBuf,
+    pub file_name: String,
+    pub modified: SystemTime,
+    pub duration_secs: Option<f64>,
+    pub size_bytes: u64,
+}
+
+/// Listet alle MP4-Dateien im Ordner, neueste zuerst.
+pub fn list_clips(dir: &Path) -> Vec<ClipEntry> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_mp4 = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+        if !is_mp4 {
+            continue;
+        }
+        let meta = entry.metadata().ok();
+        let modified = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(UNIX_EPOCH);
+        let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "clip.mp4".to_string());
+        let duration_secs = mp4_duration_secs(&path);
+        out.push(ClipEntry {
+            path,
+            file_name,
+            modified,
+            duration_secs,
+            size_bytes,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| b.file_name.cmp(&a.file_name))
+    });
+    out
+}
+
+/// Liest die Dauer aus dem `mvhd`-Box der MP4-Datei, ohne die Datei komplett
+/// zu laden (`mdat` wird uebersprungen).
+pub fn mp4_duration_secs(path: &Path) -> Option<f64> {
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut pos = 0u64;
+    while pos + 8 <= len {
+        f.seek(SeekFrom::Start(pos)).ok()?;
+        let mut head = [0u8; 8];
+        f.read_exact(&mut head).ok()?;
+        let size32 = u32::from_be_bytes(head[0..4].try_into().ok()?) as u64;
+        let tag = &head[4..8];
+        let (header_size, box_size) = if size32 == 1 {
+            let mut ext = [0u8; 8];
+            f.read_exact(&mut ext).ok()?;
+            (16u64, u64::from_be_bytes(ext))
+        } else if size32 == 0 {
+            (8u64, len.saturating_sub(pos))
+        } else {
+            (8u64, size32)
+        };
+        if box_size < header_size || pos.saturating_add(box_size) > len {
+            break;
+        }
+        if tag == b"moov" {
+            let payload = box_size - header_size;
+            if payload > 16 * 1024 * 1024 {
+                return None;
+            }
+            let mut buf = vec![0u8; payload as usize];
+            f.read_exact(&mut buf).ok()?;
+            return parse_moov_duration(&buf);
+        }
+        pos = pos.saturating_add(box_size);
+    }
+    None
+}
+
+/// Sucht `mvhd` unter den direkten Kindern einer `moov`-Box.
+fn parse_moov_duration(moov: &[u8]) -> Option<f64> {
+    let mut i = 0usize;
+    while i + 8 <= moov.len() {
+        let size = u32::from_be_bytes(moov[i..i + 4].try_into().ok()?) as usize;
+        let tag = &moov[i + 4..i + 8];
+        let (header, total) = if size == 1 {
+            if i + 16 > moov.len() {
+                return None;
+            }
+            let big = u64::from_be_bytes(moov[i + 8..i + 16].try_into().ok()?);
+            (16usize, big as usize)
+        } else if size == 0 {
+            (8usize, moov.len() - i)
+        } else {
+            (8usize, size)
+        };
+        if total < header || i.checked_add(total)? > moov.len() {
+            return None;
+        }
+        if tag == b"mvhd" {
+            let p = &moov[i + header..i + total];
+            if p.len() < 20 {
+                return None;
+            }
+            let version = p[0];
+            let (timescale, duration) = if version == 1 {
+                if p.len() < 32 {
+                    return None;
+                }
+                (
+                    u32::from_be_bytes(p[20..24].try_into().ok()?) as u64,
+                    u64::from_be_bytes(p[24..32].try_into().ok()?),
+                )
+            } else {
+                (
+                    u32::from_be_bytes(p[12..16].try_into().ok()?) as u64,
+                    u32::from_be_bytes(p[16..20].try_into().ok()?) as u64,
+                )
+            };
+            if timescale == 0 || duration == 0 || duration == u32::MAX as u64 {
+                return None;
+            }
+            return Some(duration as f64 / timescale as f64);
+        }
+        i += total;
+    }
+    None
+}
+
+/// "0:20" oder "1:05" (ab 1 Stunde "1:02:03").
+pub fn format_duration(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// "19.12.2026, 14:32" in lokaler Zeit (auf Windows); sonst UTC.
+pub fn format_date_time(t: SystemTime) -> String {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::SYSTEMTIME;
+        use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
+        let (y, mo, d, h, mi, _) = utc_parts(crate::util::unix_secs(t));
+        let utc = SYSTEMTIME {
+            wYear: y as u16,
+            wMonth: mo as u16,
+            wDayOfWeek: 0,
+            wDay: d as u16,
+            wHour: h as u16,
+            wMinute: mi as u16,
+            wSecond: 0,
+            wMilliseconds: 0,
+        };
+        let mut local = SYSTEMTIME::default();
+        let ok = unsafe { SystemTimeToTzSpecificLocalTime(None, &utc, &mut local) }.is_ok();
+        if ok {
+            return format!(
+                "{:02}.{:02}.{:04}, {:02}:{:02}",
+                local.wDay, local.wMonth, local.wYear, local.wHour, local.wMinute
+            );
+        }
+    }
+    let (y, mo, d, h, mi, _) = utc_parts(crate::util::unix_secs(t));
+    format!("{d:02}.{mo:02}.{y:04}, {h:02}:{mi:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::buffer::EncodedSample;
+    use crate::mp4::{build_mp4, Mp4VideoInput};
+
+    #[test]
+    fn duration_from_generated_mp4() {
+        let dir = std::env::temp_dir().join(format!("saintclip_gallery_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // 6 s Video: 60 Frames a 0,1 s.
+        let samples: Vec<EncodedSample> = (0..60)
+            .map(|i| EncodedSample {
+                pts: i * 1_000_000,
+                duration: 1_000_000,
+                data: vec![0, 0, 0, 2, 0x65, 0x01],
+                keyframe: i % 10 == 0,
+            })
+            .collect();
+        let mp4 = build_mp4(
+            &Mp4VideoInput {
+                width: 640,
+                height: 360,
+                fps: 10,
+                sps: vec![0x67, 0x42, 0x00, 0x1E],
+                pps: vec![0x68, 0xCE, 0x3C, 0x80],
+                samples,
+            },
+            None,
+        )
+        .unwrap();
+        let path = dir.join("saintclip_test.mp4");
+        fs::write(&path, &mp4).unwrap();
+        fs::write(dir.join("notiz.txt"), b"x").unwrap();
+        let dur = mp4_duration_secs(&path).unwrap();
+        assert!((dur - 6.0).abs() < 0.05, "duration {dur}");
+        let clips = list_clips(&dir);
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].file_name, "saintclip_test.mp4");
+        assert!((clips[0].duration_secs.unwrap() - 6.0).abs() < 0.05);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duration_format() {
+        assert_eq!(format_duration(0.0), "0:00");
+        assert_eq!(format_duration(20.4), "0:20");
+        assert_eq!(format_duration(65.0), "1:05");
+        assert_eq!(format_duration(3723.0), "1:02:03");
+    }
+
+    #[test]
+    fn missing_dir_is_empty() {
+        let clips = list_clips(Path::new("Z:\\gibt_es_nicht_saintclip"));
+        assert!(clips.is_empty());
+    }
+}

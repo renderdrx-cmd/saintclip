@@ -1,0 +1,561 @@
+//! Konfiguration (`%APPDATA%\saintclip\config.json`).
+//!
+//! Alle Felder haben Standardwerte. Unbekannte Felder werden ignoriert,
+//! fehlende Felder mit dem Standardwert ergaenzt.
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const APP_NAME: &str = "saintclip";
+
+/// Standardmaessige Clip-Laenge in Sekunden.
+pub const DEFAULT_CLIP_SECONDS: u32 = 20;
+pub const MIN_CLIP_SECONDS: u32 = 5;
+pub const MAX_CLIP_SECONDS: u32 = 120;
+
+pub const DEFAULT_AUDIO_BITRATE_KBPS: u32 = 192;
+pub const MIN_AUDIO_BITRATE_KBPS: u32 = 64;
+pub const MAX_AUDIO_BITRATE_KBPS: u32 = 320;
+
+pub const DEFAULT_BUFFER_MB: u32 = 256;
+pub const MIN_BUFFER_MB: u32 = 64;
+pub const MAX_BUFFER_MB: u32 = 1024;
+
+/// Modifikator-Bits fuer Hotkeys (identisch zu den Win32-MOD_*-Werten).
+pub const HK_MOD_ALT: u32 = 0x0001;
+pub const HK_MOD_CONTROL: u32 = 0x0002;
+pub const HK_MOD_SHIFT: u32 = 0x0004;
+pub const HK_MOD_WIN: u32 = 0x0008;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Config {
+    /// Laenge des Clips in Sekunden (5..120).
+    pub clip_seconds: u32,
+    /// Zielordner. Leer = `%USERPROFILE%\Videos\saintclip`.
+    pub save_dir: String,
+    /// Mikrofon: "" oder "off" = aus, "default" = Standardgeraet,
+    /// sonst der Anzeigename des Aufnahmegeraets.
+    pub microphone: String,
+    /// "auto" | "hardware" | "nvidia" | "amd" | "intel" | "software"
+    pub encoder: String,
+    /// "low" | "medium" | "high" | "ultra"
+    pub quality: String,
+    /// "source" | "1080p" | "720p" | "480p" | "360p" (oder jede andere Hoehe in p)
+    pub resolution: String,
+    /// Ziel-Bildrate (15..60). Frames, die schneller ankommen, werden verworfen.
+    pub fps: u32,
+    /// Globaler Hotkey, z. B. "F9" oder "Ctrl+Shift+F9".
+    pub hotkey: String,
+    /// Optionale feste Bitrate in Mbit/s. None = aus Qualitaet/Aufloesung berechnen.
+    pub bitrate_mbps: Option<u32>,
+    /// Mauszeiger mit aufnehmen.
+    pub capture_cursor: bool,
+    /// Lautstaerke Systemton (0.0..2.0).
+    pub system_volume: f32,
+    /// Lautstaerke Mikrofon (0.0..2.0).
+    pub microphone_volume: f32,
+    /// AAC-Bitrate in kbit/s (64..320).
+    pub audio_bitrate_kbps: u32,
+    /// RAM-Limit fuer die Ringpuffer (Video + Audio) in MB (64..1024).
+    pub buffer_mb: u32,
+    /// Index des aufgenommenen Monitors (0 = erster Monitor).
+    pub monitor: u32,
+    /// Kleiner Hinweis unten rechts, wenn ein Clip gespeichert wurde.
+    pub toast: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            clip_seconds: DEFAULT_CLIP_SECONDS,
+            save_dir: String::new(),
+            microphone: String::new(),
+            encoder: "auto".to_string(),
+            quality: "high".to_string(),
+            resolution: "720p".to_string(),
+            fps: 30,
+            hotkey: "F9".to_string(),
+            bitrate_mbps: None,
+            capture_cursor: true,
+            system_volume: 1.0,
+            microphone_volume: 1.0,
+            audio_bitrate_kbps: DEFAULT_AUDIO_BITRATE_KBPS,
+            buffer_mb: DEFAULT_BUFFER_MB,
+            monitor: 0,
+            toast: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TargetDimensions {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Config {
+    /// Ordner mit Konfiguration und Log: `%APPDATA%\saintclip`.
+    pub fn app_data_dir() -> PathBuf {
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir());
+        base.join(APP_NAME)
+    }
+
+    pub fn config_path() -> PathBuf {
+        Self::app_data_dir().join("config.json")
+    }
+
+    pub fn log_path() -> PathBuf {
+        Self::app_data_dir().join("saintclip.log")
+    }
+
+    /// Laedt die Konfiguration. Fehlt die Datei, wird sie mit Standardwerten angelegt.
+    /// Ist die Datei ungueltig, werden Standardwerte benutzt (Datei bleibt unangetastet).
+    pub fn load_or_create() -> (Self, Option<String>) {
+        let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if !path.exists() {
+            let cfg = Self::default();
+            let mut warning = None;
+            if let Err(e) = cfg.save_to(&path) {
+                warning = Some(format!("Konfiguration konnte nicht angelegt werden: {e}"));
+            }
+            return (cfg, warning);
+        }
+        match fs::read_to_string(&path)
+            .with_context(|| format!("lesen von {}", path.display()))
+            .and_then(|text| serde_json::from_str::<Config>(&text).context("JSON ungueltig"))
+        {
+            Ok(mut cfg) => {
+                cfg.sanitize();
+                cfg.save_to(&path).ok();
+                (cfg, None)
+            }
+            Err(e) => (
+                Self::default(),
+                Some(format!(
+                    "config.json konnte nicht gelesen werden ({e}). Standardwerte aktiv."
+                )),
+            ),
+        }
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let text = serde_json::to_string_pretty(self)? + "\n";
+        fs::write(path, text)?;
+        Ok(())
+    }
+
+    /// Setzt Werte in gueltige Bereiche und normalisiert Textfelder.
+    pub fn sanitize(&mut self) {
+        self.clip_seconds = self.clip_seconds.clamp(MIN_CLIP_SECONDS, MAX_CLIP_SECONDS);
+        self.fps = self.fps.clamp(15, 60);
+        self.encoder = self.encoder.trim().to_ascii_lowercase();
+        if !matches!(
+            self.encoder.as_str(),
+            "auto" | "hardware" | "nvidia" | "amd" | "intel" | "software"
+        ) {
+            self.encoder = "auto".to_string();
+        }
+        self.quality = self.quality.trim().to_ascii_lowercase();
+        if !matches!(self.quality.as_str(), "low" | "medium" | "high" | "ultra") {
+            self.quality = "high".to_string();
+        }
+        self.resolution = self.resolution.trim().to_ascii_lowercase();
+        if self.resolution.is_empty() {
+            self.resolution = "720p".to_string();
+        }
+        match parse_hotkey_combo(&self.hotkey) {
+            Some(hk) => self.hotkey = hk.display(),
+            None => self.hotkey = "F9".to_string(),
+        }
+        self.system_volume = self.system_volume.clamp(0.0, 2.0);
+        self.microphone_volume = self.microphone_volume.clamp(0.0, 2.0);
+        self.microphone = self.microphone.trim().to_string();
+        self.audio_bitrate_kbps = self
+            .audio_bitrate_kbps
+            .clamp(MIN_AUDIO_BITRATE_KBPS, MAX_AUDIO_BITRATE_KBPS);
+        self.buffer_mb = self.buffer_mb.clamp(MIN_BUFFER_MB, MAX_BUFFER_MB);
+        if self.monitor > 15 {
+            self.monitor = 0;
+        }
+        if let Some(mbps) = self.bitrate_mbps {
+            if !(1..=100).contains(&mbps) {
+                self.bitrate_mbps = Some(mbps.clamp(1, 100));
+            }
+        }
+    }
+
+    /// Aufgeloester Speicherordner.
+    pub fn resolved_save_dir(&self) -> PathBuf {
+        if self.save_dir.trim().is_empty() {
+            let home = std::env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            home.join("Videos").join(APP_NAME)
+        } else {
+            PathBuf::from(expand_env_vars(self.save_dir.trim()))
+        }
+    }
+
+    pub fn clip_seconds_100ns(&self) -> i64 {
+        self.clip_seconds as i64 * 10_000_000
+    }
+
+    pub fn frame_duration_100ns(&self) -> i64 {
+        10_000_000 / self.fps.max(1) as i64
+    }
+
+    /// Aufbewahrungsdauer des Videorings: Clip + 2 GOPs + 2 s Reserve.
+    pub fn video_retention_100ns(&self) -> i64 {
+        self.clip_seconds_100ns()
+            + 2 * self.fps.max(1) as i64 * self.frame_duration_100ns()
+            + 20_000_000
+    }
+
+    /// Aufbewahrungsdauer des Audiorings: Clip + 5 s Reserve.
+    pub fn audio_retention_100ns(&self) -> i64 {
+        self.clip_seconds_100ns() + 50_000_000
+    }
+
+    /// RAM-Limit des Ringpuffers in Bytes.
+    pub fn buffer_limit_bytes(&self) -> usize {
+        self.buffer_mb as usize * 1024 * 1024
+    }
+
+    pub fn audio_bitrate_bps(&self) -> u32 {
+        self.audio_bitrate_kbps * 1000
+    }
+
+    pub fn hotkey_combo(&self) -> Hotkey {
+        parse_hotkey_combo(&self.hotkey).unwrap_or(Hotkey {
+            modifiers: 0,
+            vk: 0x78,
+        })
+    }
+
+    /// Bitrate in Bit/s aus Qualitaet, Aufloesung, Bildrate oder fester Vorgabe.
+    pub fn bitrate_bps(&self, width: u32, height: u32) -> u32 {
+        if let Some(mbps) = self.bitrate_mbps {
+            return (mbps.clamp(1, 100) as u64 * 1_000_000) as u32;
+        }
+        let bpp = match self.quality.as_str() {
+            "low" => 0.055,
+            "medium" => 0.085,
+            "high" => 0.125,
+            "ultra" => 0.180,
+            _ => 0.125,
+        };
+        let raw = width as f64 * height as f64 * self.fps as f64 * bpp;
+        raw.clamp(600_000.0, 50_000_000.0) as u32
+    }
+
+    /// Rechnet die Quellgroesse auf die gewuenschte Aufnahmeaufloesung um.
+    /// Es wird nie hochskaliert; Breite und Hoehe sind immer gerade (NV12).
+    pub fn target_dimensions(&self, src_w: u32, src_h: u32) -> TargetDimensions {
+        let src_w = (src_w & !1).max(2);
+        let src_h = (src_h & !1).max(2);
+        let cap_h = if matches!(self.resolution.as_str(), "source" | "native" | "original") {
+            src_h
+        } else {
+            let digits: String = self
+                .resolution
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            digits
+                .parse::<u32>()
+                .ok()
+                .filter(|h| *h >= 120)
+                .unwrap_or(src_h)
+                .min(src_h)
+        };
+        let mut h = cap_h & !1;
+        let mut w = ((src_w as u64 * h as u64) / src_h as u64) as u32;
+        w &= !1;
+        if w < 2 {
+            w = 2;
+        }
+        if h < 2 {
+            h = 2;
+        }
+        TargetDimensions {
+            width: w,
+            height: h,
+        }
+    }
+}
+
+/// Ersetzt `%VAR%` durch Umgebungsvariablen. Unbekannte Variablen bleiben stehen.
+pub fn expand_env_vars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '%' {
+            if let Some(end) = chars[i + 1..].iter().position(|c| *c == '%') {
+                let name: String = chars[i + 1..i + 1 + end].iter().collect();
+                if !name.is_empty() {
+                    if let Some(val) = std::env::var_os(&name) {
+                        out.push_str(&val.to_string_lossy());
+                        i += end + 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Virtueller Tasten-Code fuer "F1".."F12".
+pub fn parse_hotkey(name: &str) -> Option<u32> {
+    let upper = name.trim().to_ascii_uppercase();
+    let n: u32 = upper.strip_prefix('F')?.parse().ok()?;
+    if (1..=12).contains(&n) {
+        Some(0x70 + n - 1) // VK_F1 = 0x70
+    } else {
+        None
+    }
+}
+
+/// Hotkey mit Modifikatoren und virtueller Taste.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hotkey {
+    pub modifiers: u32,
+    pub vk: u32,
+}
+
+impl Hotkey {
+    /// Normalisierte Schreibweise, z. B. "F9" oder "Ctrl+Shift+F9".
+    pub fn display(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.modifiers & HK_MOD_CONTROL != 0 {
+            parts.push("Ctrl");
+        }
+        if self.modifiers & HK_MOD_ALT != 0 {
+            parts.push("Alt");
+        }
+        if self.modifiers & HK_MOD_SHIFT != 0 {
+            parts.push("Shift");
+        }
+        if self.modifiers & HK_MOD_WIN != 0 {
+            parts.push("Win");
+        }
+        let key = key_name(self.vk);
+        if parts.is_empty() {
+            key
+        } else {
+            format!("{}+{}", parts.join("+"), key)
+        }
+    }
+}
+
+/// Anzeigename einer unterstuetzten Hotkey-Taste.
+pub fn key_name(vk: u32) -> String {
+    if (0x70..=0x7B).contains(&vk) {
+        return format!("F{}", vk - 0x70 + 1);
+    }
+    if (0x41..=0x5A).contains(&vk) {
+        return ((vk as u8) as char).to_string();
+    }
+    if (0x30..=0x39).contains(&vk) {
+        return ((vk as u8) as char).to_string();
+    }
+    match vk {
+        0x20 => "Space".to_string(),
+        0x2C => "Print".to_string(),
+        0x13 => "Pause".to_string(),
+        0x91 => "Scroll".to_string(),
+        0x2D => "Insert".to_string(),
+        0x2E => "Delete".to_string(),
+        0x24 => "Home".to_string(),
+        0x23 => "End".to_string(),
+        0x21 => "PageUp".to_string(),
+        0x22 => "PageDown".to_string(),
+        _ => format!("0x{vk:02X}"),
+    }
+}
+
+fn key_vk(token: &str) -> Option<u32> {
+    let up = token.trim().to_ascii_uppercase();
+    if let Some(n) = parse_hotkey(&up) {
+        return Some(n);
+    }
+    if up.len() == 1 {
+        let c = up.as_bytes()[0];
+        if c.is_ascii_uppercase() || c.is_ascii_digit() {
+            return Some(c as u32);
+        }
+    }
+    match up.as_str() {
+        "SPACE" | "LEERTASTE" => Some(0x20),
+        "PRINT" | "PRINTSCREEN" | "DRUCK" => Some(0x2C),
+        "PAUSE" => Some(0x13),
+        "SCROLL" | "SCROLLLOCK" => Some(0x91),
+        "INSERT" | "EINFG" => Some(0x2D),
+        "DELETE" | "ENTF" => Some(0x2E),
+        "HOME" | "POS1" => Some(0x24),
+        "END" | "ENDE" => Some(0x23),
+        "PAGEUP" | "BILD" => Some(0x21),
+        "PAGEDOWN" | "BILDUNTEN" => Some(0x22),
+        _ => None,
+    }
+}
+
+/// Baut einen Hotkey aus Modifikator-Bits und virtuellem Tastencode (fuer die
+/// Tastenerkennung in der UI). Nicht unterstuetzte Tasten ergeben None.
+pub fn hotkey_from_parts(modifiers: u32, vk: u32) -> Option<Hotkey> {
+    let supported = (0x70..=0x7B).contains(&vk)
+        || (0x41..=0x5A).contains(&vk)
+        || (0x30..=0x39).contains(&vk)
+        || matches!(
+            vk,
+            0x20 | 0x2C | 0x13 | 0x91 | 0x2D | 0x2E | 0x24 | 0x23 | 0x21 | 0x22
+        );
+    if !supported {
+        return None;
+    }
+    let modifiers = modifiers & (HK_MOD_ALT | HK_MOD_CONTROL | HK_MOD_SHIFT | HK_MOD_WIN);
+    let is_fkey = (0x70..=0x7B).contains(&vk);
+    if !is_fkey && modifiers == 0 {
+        return None;
+    }
+    Some(Hotkey { modifiers, vk })
+}
+
+/// Parst "F9", "Ctrl+Shift+F9", "Alt+A" usw. Einzelne Buchstaben/Ziffern sind
+/// nur mit Modifikator erlaubt, damit sie nicht weltweit Tippen abfangen.
+pub fn parse_hotkey_combo(name: &str) -> Option<Hotkey> {
+    let tokens: Vec<&str> = name
+        .split('+')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut modifiers = 0u32;
+    for token in &tokens[..tokens.len() - 1] {
+        match token.to_ascii_uppercase().as_str() {
+            "CTRL" | "CONTROL" | "STRG" => modifiers |= HK_MOD_CONTROL,
+            "ALT" => modifiers |= HK_MOD_ALT,
+            "SHIFT" | "UMSCHALT" => modifiers |= HK_MOD_SHIFT,
+            "WIN" | "WINDOWS" | "SUPER" => modifiers |= HK_MOD_WIN,
+            _ => return None,
+        }
+    }
+    let vk = key_vk(tokens[tokens.len() - 1])?;
+    let is_fkey = (0x70..=0x7B).contains(&vk);
+    if !is_fkey && modifiers == 0 {
+        return None;
+    }
+    Some(Hotkey { modifiers, vk })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_sane() {
+        let c = Config::default();
+        assert_eq!(c.clip_seconds, 20);
+        assert_eq!(c.fps, 30);
+        assert_eq!(c.encoder, "auto");
+        assert_eq!(c.audio_bitrate_kbps, 192);
+        assert_eq!(c.buffer_mb, 256);
+        assert_eq!(c.monitor, 0);
+        assert!(c.toast);
+        assert_eq!(parse_hotkey("F9"), Some(0x78));
+        assert_eq!(parse_hotkey("f1"), Some(0x70));
+        assert!(parse_hotkey("F13").is_none());
+    }
+
+    #[test]
+    fn dimensions_never_upscale_and_stay_even() {
+        let c = Config::default(); // 720p
+        let d = c.target_dimensions(1920, 1080);
+        assert_eq!((d.width, d.height), (1280, 720));
+        let d = c.target_dimensions(1024, 768);
+        assert_eq!((d.width, d.height), (960, 720));
+        let d = c.target_dimensions(1280, 720);
+        assert_eq!((d.width, d.height), (1280, 720));
+        let d = c.target_dimensions(3840, 2160);
+        assert_eq!((d.width, d.height), (1280, 720));
+        let mut src = Config::default();
+        src.resolution = "source".into();
+        let d = src.target_dimensions(1366, 768);
+        assert_eq!((d.width, d.height), (1366, 768));
+    }
+
+    #[test]
+    fn bitrate_scales_with_quality() {
+        let mut c = Config::default();
+        c.fps = 30;
+        c.quality = "low".into();
+        let low = c.bitrate_bps(1280, 720);
+        c.quality = "ultra".into();
+        let ultra = c.bitrate_bps(1280, 720);
+        assert!(ultra > low * 2);
+        c.bitrate_mbps = Some(12);
+        assert_eq!(c.bitrate_bps(1280, 720), 12_000_000);
+    }
+
+    #[test]
+    fn env_expansion() {
+        std::env::set_var("SAINTCLIP_TEST_VAR", "C:\\Temp");
+        assert_eq!(expand_env_vars("%SAINTCLIP_TEST_VAR%\\clips"), "C:\\Temp\\clips");
+        assert_eq!(expand_env_vars("%UNKNOWN_XYZ%\\a"), "%UNKNOWN_XYZ%\\a");
+    }
+
+    #[test]
+    fn hotkey_combos() {
+        let f9 = parse_hotkey_combo("f9").unwrap();
+        assert_eq!(f9, Hotkey { modifiers: 0, vk: 0x78 });
+        assert_eq!(f9.display(), "F9");
+        let combo = parse_hotkey_combo("shift + ctrl + s").unwrap();
+        assert_eq!(combo.modifiers, HK_MOD_CONTROL | HK_MOD_SHIFT);
+        assert_eq!(combo.vk, 0x53);
+        assert_eq!(combo.display(), "Ctrl+Shift+S");
+        assert!(parse_hotkey_combo("S").is_none());
+        assert!(parse_hotkey_combo("Ctrl+S").is_some());
+        assert!(parse_hotkey_combo("Hyper+F9").is_none());
+    }
+
+    #[test]
+    fn sanitize_clamps_new_fields_and_normalizes_hotkey() {
+        let mut c = Config::default();
+        c.audio_bitrate_kbps = 9999;
+        c.buffer_mb = 1;
+        c.monitor = 99;
+        c.hotkey = "ctrl+shift+f8".into();
+        c.sanitize();
+        assert_eq!(c.audio_bitrate_kbps, MAX_AUDIO_BITRATE_KBPS);
+        assert_eq!(c.buffer_mb, MIN_BUFFER_MB);
+        assert_eq!(c.monitor, 0);
+        assert_eq!(c.hotkey, "Ctrl+Shift+F8");
+    }
+
+    #[test]
+    fn retention_and_buffer_limits() {
+        let c = Config::default();
+        // 20 s Clip + 2 GOPs (2 s) + 2 s Reserve (durch ganzzahlige
+        // Frame-Dauer minimal weniger als exakt 24 s).
+        let expected = 24 * 10_000_000i64;
+        assert!((c.video_retention_100ns() - expected).abs() <= 100);
+        assert_eq!(c.audio_retention_100ns(), 25 * 10_000_000);
+        assert_eq!(c.buffer_limit_bytes(), 256 * 1024 * 1024);
+    }
+}
