@@ -8,24 +8,29 @@
 //! gegeben. Der Systemton liefert die Zeitbasis; bei Stille erzeugt der
 //! Loopback-Thread selbst Silence-Pakete, damit die Audiospur durchgehend bleibt.
 
-use crate::config::Config;
+use crate::config::{AppVolume, Config};
 use crate::encoder::RawAudioBlock;
 use crate::log;
 use anyhow::{anyhow, bail, Context, Result};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::Arc;
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use windows::core::{imp as wimp, Interface, GUID, HRESULT, IUnknown, IUnknown_Vtbl, PROPVARIANT};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
-    STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoTaskMemAlloc, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::System::Variant::VT_BLOB;
 
 const OUT_RATE: u32 = 48_000;
 const BLOCK_FRAMES: usize = 1024;
@@ -204,6 +209,9 @@ fn device_name(device: &IMMDevice) -> String {
 pub struct VolumeControl {
     system: AtomicU32,
     microphone: AtomicU32,
+    /// Lautstaerke pro App (Prozessname klein, ohne ".exe"). Wird einmal pro
+    /// Audioblock gelesen, keine eigenen Threads.
+    app_volumes: Mutex<Vec<(String, f32)>>,
 }
 
 impl VolumeControl {
@@ -211,6 +219,7 @@ impl VolumeControl {
         Arc::new(Self {
             system: AtomicU32::new(system.to_bits()),
             microphone: AtomicU32::new(microphone.to_bits()),
+            app_volumes: Mutex::new(Vec::new()),
         })
     }
 
@@ -226,6 +235,40 @@ impl VolumeControl {
     pub fn microphone(&self) -> f32 {
         f32::from_bits(self.microphone.load(Ordering::Relaxed))
     }
+
+    pub fn set_app_volumes(&self, volumes: &[AppVolume]) {
+        let list: Vec<(String, f32)> = volumes
+            .iter()
+            .map(|a| (normalize_app_name(&a.name), a.volume.clamp(0.0, 2.0)))
+            .filter(|(n, _)| !n.is_empty())
+            .collect();
+        if let Ok(mut guard) = self.app_volumes.lock() {
+            *guard = list;
+        }
+    }
+
+    fn app_volumes_snapshot(&self) -> Vec<(String, f32)> {
+        self.app_volumes
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// Prozessname fuer Vergleiche: klein, ohne Pfad und ohne ".exe".
+fn normalize_app_name(name: &str) -> String {
+    let trimmed = name.trim();
+    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    let stem = base.strip_suffix(".exe").or_else(|| base.strip_suffix(".EXE")).unwrap_or(base);
+    stem.trim().to_lowercase()
+}
+
+fn app_gain(list: &[(String, f32)], name: &str) -> f32 {
+    let key = normalize_app_name(name);
+    list.iter()
+        .find(|(n, _)| *n == key)
+        .map(|(_, v)| *v)
+        .unwrap_or(1.0)
 }
 
 /// Messwerte fuer die Diagnose: laufen Audio-Bloecke, und ist Signal darin?
@@ -289,6 +332,10 @@ struct CaptureClient {
 impl CaptureClient {
     fn open(device: &IMMDevice, loopback: bool) -> Result<Self> {
         let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None)? };
+        Self::from_client(client, loopback)
+    }
+
+    fn from_client(client: IAudioClient, loopback: bool) -> Result<Self> {
         let mix_ptr = unsafe { client.GetMixFormat()? };
         let format_res = unsafe { SampleFormat::from_waveformat(mix_ptr) };
         let flags = if loopback { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 };
@@ -345,6 +392,228 @@ pub fn list_microphones() -> Vec<String> {
         }
     }
     names
+}
+
+/// Bildet den Prozessnamen (ohne Pfad und ohne ".exe") zu einer PID.
+fn process_exe_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let res = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        res.ok()?;
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let base = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+        let stem = base
+            .strip_suffix(".exe")
+            .or_else(|| base.strip_suffix(".EXE"))
+            .unwrap_or(base)
+            .trim();
+        if stem.is_empty() {
+            None
+        } else {
+            Some(stem.to_string())
+        }
+    }
+}
+
+/// Aktive Audio-Sessions auf dem Standard-Wiedergabegeraet als (App-Name, PID).
+fn enumerate_active_apps() -> Vec<(String, u32)> {
+    let mut out: Vec<(String, u32)> = Vec::new();
+    unsafe {
+        let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(
+            &MMDeviceEnumerator,
+            None,
+            CLSCTX_ALL,
+        ) else {
+            return out;
+        };
+        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
+            return out;
+        };
+        let Ok(mgr) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+            return out;
+        };
+        let Ok(sessions) = mgr.GetSessionEnumerator() else {
+            return out;
+        };
+        let count = sessions.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctrl) = sessions.GetSession(i) else {
+                continue;
+            };
+            if ctrl.GetState().map(|s| s != AudioSessionStateActive).unwrap_or(true) {
+                continue;
+            }
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                continue;
+            };
+            let Ok(pid) = ctrl2.GetProcessId() else {
+                continue;
+            };
+            let Some(name) = process_exe_name(pid) else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case("audiodg") || name.eq_ignore_ascii_case("saintclip") {
+                continue;
+            }
+            if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+                out.push((name, pid));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    out
+}
+
+/// Listet Apps mit aktiver Audio-Wiedergabe (Prozessname ohne ".exe").
+/// Wird nur aus der UI beim Oeffnen der App-Liste aufgerufen, kein Timer.
+pub fn list_audio_apps() -> Vec<String> {
+    enumerate_active_apps().into_iter().map(|(n, _)| n).collect()
+}
+
+/// Abschluss-Handler fuer ActivateAudioInterfaceAsync (Prozess-Loopback).
+/// Handgeschriebenes COM-Objekt, weil windows-core kein direktes Crate ist.
+#[repr(C)]
+struct ActivationHandler {
+    vtbl: *const IActivateAudioInterfaceCompletionHandler_Vtbl,
+    refcount: AtomicU32,
+    done: Mutex<Option<Sender<Option<IUnknown>>>>,
+}
+
+unsafe extern "system" fn handler_qi(
+    this: *mut c_void,
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if out.is_null() || iid.is_null() {
+        return HRESULT(-2147467261); // E_POINTER
+    }
+    let wanted = *iid;
+    if wanted == IUnknown::IID || wanted == IActivateAudioInterfaceCompletionHandler::IID {
+        handler_addref(this);
+        *out = this;
+        HRESULT(0)
+    } else {
+        *out = std::ptr::null_mut();
+        HRESULT(-2147467262) // E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn handler_addref(this: *mut c_void) -> u32 {
+    let handler = &*(this as *const ActivationHandler);
+    handler.refcount.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn handler_release(this: *mut c_void) -> u32 {
+    let handler = &*(this as *const ActivationHandler);
+    let prev = handler.refcount.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        drop(Box::from_raw(this as *mut ActivationHandler));
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe extern "system" fn handler_activate_completed(
+    this: *mut c_void,
+    activateoperation: *mut c_void,
+) -> HRESULT {
+    let handler = &*(this as *const ActivationHandler);
+    let op = IActivateAudioInterfaceAsyncOperation::from_raw(activateoperation);
+    let mut hr = HRESULT(0);
+    let mut unk: Option<IUnknown> = None;
+    let _ = op.GetActivateResult(&mut hr, &mut unk);
+    let result = if hr.0 >= 0 { unk } else { None };
+    if let Ok(mut guard) = handler.done.lock() {
+        if let Some(tx) = guard.take() {
+            let _ = tx.send(result);
+        }
+    }
+    drop(op);
+    HRESULT(0)
+}
+
+static HANDLER_VTBL: IActivateAudioInterfaceCompletionHandler_Vtbl =
+    IActivateAudioInterfaceCompletionHandler_Vtbl {
+        base__: IUnknown_Vtbl {
+            QueryInterface: handler_qi,
+            AddRef: handler_addref,
+            Release: handler_release,
+        },
+        ActivateCompleted: handler_activate_completed,
+    };
+
+/// Oeffnet einen Prozess-Loopback-Stream fuer eine PID (Windows 10 2004+).
+/// Aendert nie die Windows-Lautstaerke, sondern liefert den Ton der App separat.
+fn open_process_loopback(pid: u32) -> Result<CaptureClient> {
+    unsafe {
+        let size = std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>();
+        let blob = CoTaskMemAlloc(size) as *mut AUDIOCLIENT_ACTIVATION_PARAMS;
+        if blob.is_null() {
+            bail!("Speicher fuer Audio-Parameter fehlgeschlagen");
+        }
+        std::ptr::write(
+            blob,
+            AUDIOCLIENT_ACTIVATION_PARAMS {
+                ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+                Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                    ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                        TargetProcessId: pid,
+                        ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                    },
+                },
+            },
+        );
+        let mut raw: wimp::PROPVARIANT = std::mem::zeroed();
+        {
+            let inner = &mut raw.Anonymous.Anonymous;
+            inner.vt = VT_BLOB.0;
+            inner.Anonymous.blob = wimp::BLOB {
+                cbSize: size as u32,
+                pBlobData: blob as *mut u8,
+            };
+        }
+        // PROPVARIANT gibt den BLOB beim Drop per CoTaskMemFree frei.
+        let pv = PROPVARIANT::from_raw(raw);
+        let (tx, rx) = channel::<Option<IUnknown>>();
+        let raw_handler = Box::into_raw(Box::new(ActivationHandler {
+            vtbl: &HANDLER_VTBL,
+            refcount: AtomicU32::new(1),
+            done: Mutex::new(Some(tx)),
+        }));
+        let handler = IActivateAudioInterfaceCompletionHandler::from_raw(raw_handler as *mut c_void);
+        let activation = ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some(&pv),
+            &handler,
+        );
+        drop(handler);
+        let op = activation?;
+        let result = rx.recv_timeout(Duration::from_secs(3));
+        drop(op);
+        drop(pv);
+        match result {
+            Ok(Some(unk)) => {
+                let client: IAudioClient = unk.cast()?;
+                CaptureClient::from_client(client, true)
+            }
+            Ok(None) => bail!("Prozess-Loopback-Aktivierung fehlgeschlagen (PID {pid})"),
+            Err(_) => bail!("Prozess-Loopback-Aktivierung Zeitueberschreitung (PID {pid})"),
+        }
+    }
 }
 
 /// Oeffnet das Mikrofon laut Konfiguration. `Ok(None)` = absichtlich aus.
@@ -429,9 +698,10 @@ impl SendClient {
     }
 }
 
-/// Eingang des Mixers: Systemton (mit End-Zeitstempel) oder Mikrofon.
+/// Eingang des Mixers: Systemton, eine einzelne App oder Mikrofon.
 enum MixerInput {
     System { end_pts: i64, frames: Vec<f32> },
+    App { name: String, end_pts: i64, frames: Vec<f32> },
     Microphone { frames: Vec<f32> },
 }
 
@@ -548,6 +818,76 @@ fn microphone_thread(client: CaptureClient, tx: SyncSender<MixerInput>, stop: Ar
     unsafe { CoUninitialize() };
 }
 
+/// Prozess-Loopback-Thread fuer eine App: liest den Ton nur dieser App.
+fn app_loopback_thread(
+    name: String,
+    client: CaptureClient,
+    tx: SyncSender<MixerInput>,
+    stop: Arc<AtomicBool>,
+) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    if let Err(e) = client.start() {
+        log::warn(&format!("App-Audio '{name}' konnte nicht gestartet werden: {e}"));
+        return;
+    }
+    log::info(&format!(
+        "App-Audio aktiv: {name} ({} Kan., {} Hz, {} Bit{})",
+        client.format.channels,
+        client.format.rate,
+        client.format.bits,
+        if client.format.is_float { ", float" } else { "" }
+    ));
+    let silence = vec![0f32; SILENCE_FRAMES * 2];
+    let mut next_silence = Instant::now() + Duration::from_millis(10);
+    while !stop.load(Ordering::Relaxed) {
+        let mut got_data = false;
+        match get_available(&client) {
+            Ok((raw, frames)) if frames > 0 => {
+                let stereo = decode_to_stereo(&raw, &client.format);
+                let resampled = resample_to_48k(&stereo, client.format.rate);
+                if !resampled.is_empty() {
+                    let _ = tx.try_send(MixerInput::App {
+                        name: name.clone(),
+                        end_pts: qpc_now_100ns(),
+                        frames: resampled,
+                    });
+                }
+                got_data = true;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log::warn(&format!("App-Audio '{name}' Lesefehler: {e}"));
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let now = Instant::now();
+        if got_data {
+            next_silence = now + Duration::from_millis(10);
+        } else {
+            while now >= next_silence {
+                let _ = tx.try_send(MixerInput::App {
+                    name: name.clone(),
+                    end_pts: qpc_now_100ns(),
+                    frames: silence.clone(),
+                });
+                next_silence += Duration::from_millis(10);
+                if next_silence + Duration::from_millis(30) < now {
+                    next_silence = now + Duration::from_millis(10);
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(3));
+    }
+    unsafe {
+        let _ = client.client.Stop();
+    }
+    log::info(&format!("App-Audio beendet: {name}"));
+    unsafe { CoUninitialize() }
+}
+
 fn take_frames(buf: &mut VecDeque<f32>, frames: usize) -> Vec<f32> {
     let want = frames * 2;
     let take = want.min(buf.len());
@@ -560,6 +900,7 @@ fn push_mixer_input(
     input: MixerInput,
     sys_buf: &mut VecDeque<f32>,
     mic_buf: &mut VecDeque<f32>,
+    app_bufs: &mut HashMap<String, VecDeque<f32>>,
     sys_end_pts: &mut i64,
     have_sys: &mut bool,
 ) {
@@ -572,6 +913,20 @@ fn push_mixer_input(
             while sys_buf.len() > (OUT_RATE as usize) * 2 {
                 let _ = sys_buf.pop_front();
             }
+        }
+        MixerInput::App {
+            name,
+            end_pts,
+            frames,
+        } => {
+            let key = normalize_app_name(&name);
+            let buf = app_bufs.entry(key).or_default();
+            buf.extend(frames);
+            while buf.len() > (OUT_RATE as usize) * 2 {
+                let _ = buf.pop_front();
+            }
+            *sys_end_pts = end_pts;
+            *have_sys = true;
         }
         MixerInput::Microphone { frames } => {
             mic_buf.extend(frames);
@@ -592,6 +947,7 @@ fn mixer_thread(
 ) {
     let mut sys_buf: VecDeque<f32> = VecDeque::with_capacity(OUT_RATE as usize * 2);
     let mut mic_buf: VecDeque<f32> = VecDeque::new();
+    let mut app_bufs: HashMap<String, VecDeque<f32>> = HashMap::new();
     let mut sys_end_pts: i64 = 0;
     let mut have_sys = false;
     const BLOCK_100NS: i64 = (BLOCK_FRAMES as i64 * 10_000_000) / OUT_RATE as i64;
@@ -599,14 +955,48 @@ fn mixer_thread(
     loop {
         // Alle anstehenden Eingaenge einsammeln.
         while let Ok(input) = rx.try_recv() {
-            push_mixer_input(input, &mut sys_buf, &mut mic_buf, &mut sys_end_pts, &mut have_sys);
+            push_mixer_input(
+                input,
+                &mut sys_buf,
+                &mut mic_buf,
+                &mut app_bufs,
+                &mut sys_end_pts,
+                &mut have_sys,
+            );
         }
 
-        // Bloecke erzeugen, solange genug Systemton da ist.
-        while have_sys && sys_buf.len() >= BLOCK_FRAMES * 2 {
-            let sys = take_frames(&mut sys_buf, BLOCK_FRAMES);
+        // Bloecke erzeugen, solange genug Systemton da ist (bei App-Modus:
+        // sobald der erste App-Puffer einen Block voll hat).
+        while have_sys
+            && (sys_buf.len() >= BLOCK_FRAMES * 2
+                || app_bufs.values().any(|b| b.len() >= BLOCK_FRAMES * 2))
+        {
+            let sys = if app_bufs.is_empty() {
+                take_frames(&mut sys_buf, BLOCK_FRAMES)
+            } else {
+                // Pro App-Puffer einen Block nehmen (fehlende Frames = Stille),
+                // mit der App-Lautstaerke skalieren und aufsummieren.
+                let gains = volumes.app_volumes_snapshot();
+                let mut mix = vec![0f32; BLOCK_FRAMES * 2];
+                for (app, buf) in app_bufs.iter_mut() {
+                    let block = take_frames(buf, BLOCK_FRAMES);
+                    let gain = app_gain(&gains, app);
+                    for (m, s) in mix.iter_mut().zip(block.iter()) {
+                        *m += *s * gain;
+                    }
+                }
+                mix
+            };
             let mic = take_frames(&mut mic_buf, BLOCK_FRAMES);
-            let remaining_frames = (sys_buf.len() / 2) as i64;
+            let remaining_frames: i64 = if app_bufs.is_empty() {
+                (sys_buf.len() / 2) as i64
+            } else {
+                app_bufs
+                    .values()
+                    .map(|b| (b.len() / 2) as i64)
+                    .min()
+                    .unwrap_or(0)
+            };
             let end_pts = sys_end_pts.saturating_sub(remaining_frames * 10_000_000 / OUT_RATE as i64);
             let pts = end_pts.saturating_sub(BLOCK_100NS);
             let sys_vol = volumes.system();
@@ -643,7 +1033,14 @@ fn mixer_thread(
 
         match rx.recv_timeout(Duration::from_millis(15)) {
             Ok(input) => {
-                push_mixer_input(input, &mut sys_buf, &mut mic_buf, &mut sys_end_pts, &mut have_sys);
+                push_mixer_input(
+                    input,
+                    &mut sys_buf,
+                    &mut mic_buf,
+                    &mut app_bufs,
+                    &mut sys_end_pts,
+                    &mut have_sys,
+                );
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -681,8 +1078,7 @@ pub fn start_audio(
     volumes: Arc<VolumeControl>,
     stats: Arc<AudioStats>,
 ) -> Result<AudioPipeline> {
-    let loopback = open_loopback()?;
-    let system_label = loopback.name.clone();
+    volumes.set_app_volumes(&config.app_volumes);
 
     let (mic, microphone_label) = match open_microphone(&config.microphone) {
         Ok(Some(mic)) => {
@@ -703,7 +1099,78 @@ pub fn start_audio(
     let (mix_tx, mix_rx) = sync_channel::<MixerInput>(512);
 
     let mut handles = Vec::new();
-    {
+    let system_label: String;
+
+    // Pro-App-Lautstaerke: nur aktiv, wenn mindestens eine App von 100 %
+    // abweicht. Dann bekommt jede aktive Audio-App einen eigenen
+    // Prozess-Loopback-Thread; sonst bleibt es beim billigen Geraete-Loopback.
+    let app_mode = config
+        .app_volumes
+        .iter()
+        .any(|a| (a.volume - 1.0).abs() > 0.001 && !normalize_app_name(&a.name).is_empty());
+    let mut started_apps: Vec<String> = Vec::new();
+    let mut app_failed = false;
+    if app_mode {
+        let apps = enumerate_active_apps();
+        for (name, pid) in &apps {
+            match open_process_loopback(*pid) {
+                Ok(mut client) => {
+                    client.name = name.clone();
+                    let tx = mix_tx.clone();
+                    let stop = stop.clone();
+                    let app_name = name.clone();
+                    let send_client = SendClient(client);
+                    match thread::Builder::new()
+                        .name(format!("saintclip-audio-app-{name}"))
+                        .spawn(move || {
+                            app_loopback_thread(app_name, send_client.into_inner(), tx, stop)
+                        })
+                    {
+                        Ok(h) => {
+                            started_apps.push(name.clone());
+                            handles.push(h);
+                        }
+                        Err(e) => {
+                            log::warn(&format!("App-Audio-Thread '{name}' fehlgeschlagen: {e}"));
+                            app_failed = true;
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::warn(&format!("App-Audio '{name}' (PID {pid}) nicht verfuegbar: {e:#}"));
+                    app_failed = true;
+                }
+            }
+        }
+    }
+    if app_mode && !started_apps.is_empty() {
+        let gains: Vec<String> = config
+            .app_volumes
+            .iter()
+            .map(|a| format!("{} {}%", a.name, (a.volume * 100.0).round() as u32))
+            .collect();
+        let label = format!("Pro App ({})", started_apps.join(", "));
+        log::info(&format!(
+            "Audio pro App: {} Apps aktiv, Lautstaerken {}",
+            started_apps.len(),
+            if gains.is_empty() {
+                "Standard".to_string()
+            } else {
+                gains.join(", ")
+            }
+        ));
+        if app_failed {
+            log::warn("Audio pro App: mindestens eine aktive App war nicht aufnehmbar.");
+        }
+        system_label = label;
+    } else {
+        if app_mode {
+            log::warn(
+                "Audio pro App: keine App aufnehmbar, Fallback auf Geraete-Loopback (Lautstaerken pro App nicht aktiv).",
+            );
+        }
+        let loopback = open_loopback()?;
+        system_label = loopback.name.clone();
         let tx = mix_tx.clone();
         let stop = stop.clone();
         let client = SendClient(loopback);
