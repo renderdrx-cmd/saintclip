@@ -231,7 +231,11 @@ impl Config {
         }
         match fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))
-            .and_then(|text| serde_json::from_str::<Config>(&text).context("invalid JSON"))
+            .and_then(|text| {
+                // Tolerate a UTF-8 BOM at the start of the file.
+                let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+                serde_json::from_str::<Config>(text).context("invalid JSON")
+            })
         {
             Ok(mut cfg) => {
                 cfg.sanitize();
@@ -481,24 +485,29 @@ impl Config {
         }
     }
 
-    pub fn clip_seconds_100ns(&self) -> i64 {
-        self.clip_seconds as i64 * 10_000_000
-    }
-
     pub fn frame_duration_100ns(&self) -> i64 {
         10_000_000 / self.fps.max(1) as i64
     }
 
+    /// Longest clip length in seconds: the main clip or any extra hotkey clip.
+    pub fn max_clip_seconds(&self) -> u32 {
+        let mut max = self.clip_seconds;
+        for e in &self.extra_hotkeys {
+            max = max.max(e.seconds.clamp(MIN_CLIP_SECONDS, MAX_CLIP_SECONDS));
+        }
+        max
+    }
+
     /// Aufbewahrungsdauer des Videorings: Clip + 2 GOPs + 2 s Reserve.
     pub fn video_retention_100ns(&self) -> i64 {
-        self.clip_seconds_100ns()
+        self.max_clip_seconds() as i64 * 10_000_000
             + 2 * self.fps.max(1) as i64 * self.frame_duration_100ns()
             + 20_000_000
     }
 
     /// Aufbewahrungsdauer des Audiorings: Clip + 5 s Reserve.
     pub fn audio_retention_100ns(&self) -> i64 {
-        self.clip_seconds_100ns() + 50_000_000
+        self.max_clip_seconds() as i64 * 10_000_000 + 50_000_000
     }
 
     /// RAM-Limit des Ringpuffers in Bytes.
@@ -990,10 +999,22 @@ mod tests {
     #[test]
     fn retention_and_buffer_limits() {
         let c = Config::default();
-        // 30 s Clip + 2 GOPs (2 s) + 2 s Reserve.
-        let expected = 34 * 10_000_000i64;
+        // Default F10 = 60 s: 60 s + 2 GOPs (2 s) + 2 s Reserve.
+        assert_eq!(c.max_clip_seconds(), 60);
+        let expected = 64 * 10_000_000i64;
         assert!((c.video_retention_100ns() - expected).abs() <= 100);
-        assert_eq!(c.audio_retention_100ns(), 35 * 10_000_000);
+        assert_eq!(c.audio_retention_100ns(), 65 * 10_000_000);
         assert_eq!(c.buffer_limit_bytes(), 256 * 1024 * 1024);
+
+        let mut long = Config::default();
+        long.clip_seconds = 100;
+        assert_eq!(long.max_clip_seconds(), 100);
+        assert!((long.video_retention_100ns() - 104 * 10_000_000i64).abs() <= 100);
+        assert_eq!(long.audio_retention_100ns(), 105 * 10_000_000);
+
+        let mut short = Config::default();
+        short.clip_seconds = 30;
+        short.extra_hotkeys = vec![ExtraHotkey { key: "F10".into(), seconds: 999 }];
+        assert_eq!(short.max_clip_seconds(), 120);
     }
 }

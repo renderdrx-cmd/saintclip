@@ -86,8 +86,8 @@ impl Player {
                     w,
                     h,
                     duration,
-                    if hw_decode { "ja" } else { "nein" },
-                    if has_audio { "ja" } else { "nein" }
+                    if hw_decode { "yes" } else { "no" },
+                    if has_audio { "yes" } else { "no" }
                 ));
                 Ok(Player {
                     tx,

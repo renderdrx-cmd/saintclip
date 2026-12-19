@@ -19,11 +19,11 @@ pub(super) fn handle_shot(
         };
         match saved {
             Ok(()) => {
-                log::info(&format!("Screenshot saved: {}", path.display()));
+                // Logged once by the engine when it handles ScreenshotSaved.
                 let _ = events.send(EngineEvent::ScreenshotSaved { path });
             }
             Err(e) => {
-                log::error(&format!("Screenshot failed: {e:#}"));
+                // Logged once by the engine when it handles ScreenshotFailed.
                 let _ = events.send(EngineEvent::ScreenshotFailed {
                     message: format!("{e:#}"),
                 });

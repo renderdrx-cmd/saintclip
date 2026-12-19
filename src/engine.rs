@@ -356,7 +356,7 @@ fn start_audio_state(
                 "Audio sources: PC audio=yes ({}), microphone={}",
                 p.system_label,
                 match &p.microphone_label {
-                    Some(mic) => format!("ja ({mic})"),
+                    Some(mic) => format!("yes ({mic})"),
                     None => "no (off in the configuration or not available)".to_string(),
                 }
             ));
@@ -1092,6 +1092,7 @@ fn run_engine(
                 }
                 let video_changed = new.monitor != config.monitor
                     || new.resolution != config.resolution
+                    || new.aspect_ratio != config.aspect_ratio
                     || new.fps != config.fps
                     || new.encoder != config.encoder
                     || new.quality != config.quality
@@ -1110,10 +1111,11 @@ fn run_engine(
                     || new.toast != config.toast
                 {
                     log::info(&format!(
-                        "Configuration applied: clip {} s, {} fps, resolution '{}', encoder '{}', bitrate {:?} Mbit/s, buffer {} MB, audio {} kbit/s, hotkey {}",
+                        "Configuration applied: clip {} s, {} fps, resolution '{}', aspect '{}', encoder '{}', bitrate {:?} Mbit/s, buffer {} MB, audio {} kbit/s, hotkey {}",
                         new.clip_seconds,
                         new.fps,
                         new.resolution,
+                        new.aspect_ratio,
                         new.encoder,
                         new.bitrate_mbps,
                         new.buffer_mb,
