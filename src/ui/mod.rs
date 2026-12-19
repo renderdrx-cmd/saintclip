@@ -5,16 +5,18 @@
 mod draw;
 mod layout;
 
-use crate::audio::list_microphones;
+use crate::audio::{list_audio_apps, list_microphones};
 use crate::autostart;
 use crate::autotune;
 use crate::capture::{self, MonitorInfo};
 use crate::config::{
-    hotkey_from_parts, key_name, Config, Hotkey, HK_MOD_ALT, HK_MOD_CONTROL, HK_MOD_SHIFT,
-    HK_MOD_WIN, MAX_AUDIO_BITRATE_KBPS, MAX_BUFFER_MB, MIN_AUDIO_BITRATE_KBPS, MIN_BUFFER_MB,
+    hotkey_from_parts, key_name, parse_hotkey_combo, AppVolume, Config, Hotkey, HK_MOD_ALT,
+    HK_MOD_CONTROL, HK_MOD_SHIFT, HK_MOD_WIN, MAX_AUDIO_BITRATE_KBPS, MAX_BUFFER_MB,
+    MIN_AUDIO_BITRATE_KBPS, MIN_BUFFER_MB,
 };
 use crate::engine::{start_engine, EngineHandle, SharedStatus, Status};
-use crate::gallery::{self, ClipEntry};
+use crate::favorites::Favorites;
+use crate::gallery::{self, ClipEntry, MediaKind, SortOrder};
 use crate::log;
 use crate::player::{Player, PlayerFrame, WM_PLAYER_FRAME};
 use crate::theme::Theme;
@@ -51,6 +53,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const HOTKEY_ID: i32 = 1;
+const HKID_EXTRA_BASE: i32 = 2;
+const HKID_SCREENSHOT: i32 = 10;
+const HKID_LONG: i32 = 11;
+const HKID_BOOKMARK: i32 = 12;
+const HKID_GAME_TOGGLE: i32 = 13;
 const TIMER_ID: usize = 1;
 /// Nachricht an die laufende Instanz: Fenster nach vorn holen.
 pub const WM_SHOW_FROM_SECOND: u32 = WM_APP + 2;
@@ -72,6 +79,34 @@ pub enum PopupKind {
     Monitor,
     Toast,
     Quality,
+    Hotkeys,
+    ClipLengths,
+    GameMode,
+    AudioApps,
+    Sort,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyTarget {
+    Main,
+    Extra(usize),
+    Screenshot,
+    Long,
+    Bookmark,
+    GameToggle,
+}
+
+impl HotkeyTarget {
+    fn label(&self) -> String {
+        match self {
+            HotkeyTarget::Main => "Clip 1".to_string(),
+            HotkeyTarget::Extra(i) => format!("Clip {}", i + 2),
+            HotkeyTarget::Screenshot => "Screenshot".to_string(),
+            HotkeyTarget::Long => "Lange Aufnahme".to_string(),
+            HotkeyTarget::Bookmark => "Bookmark".to_string(),
+            HotkeyTarget::GameToggle => "Spiel an/aus".to_string(),
+        }
+    }
 }
 
 pub struct PopupItem {
@@ -132,9 +167,10 @@ pub struct App {
     pending_delete: Option<(PathBuf, Instant)>,
     auto_summary: Option<String>,
     notice: Option<String>,
-    hotkey: Hotkey,
-    hotkey_ok: bool,
-    hotkey_capture: bool,
+    hotkeys: Vec<(i32, Hotkey)>,
+    hotkey_target: Option<HotkeyTarget>,
+    favorites: Favorites,
+    sort_order: SortOrder,
     autostart: bool,
     settings_open: bool,
     player: Option<Player>,
@@ -159,6 +195,40 @@ fn key_down(vk: u16) -> bool {
     (unsafe { GetKeyState(vk as i32) } as u16 & 0x8000) != 0
 }
 
+/// Gewuenschte globale Hotkeys laut Konfiguration: (ID, Kombination).
+fn desired_hotkeys(cfg: &Config) -> Vec<(i32, Hotkey)> {
+    let mut out = vec![(HOTKEY_ID, cfg.hotkey_combo())];
+    for (i, e) in cfg.extra_hotkeys.iter().enumerate().take(3) {
+        if let Some(hk) = parse_hotkey_combo(&e.key) {
+            out.push((HKID_EXTRA_BASE + i as i32, hk));
+        }
+    }
+    out.push((HKID_SCREENSHOT, cfg.screenshot_combo()));
+    out.push((HKID_LONG, cfg.long_combo()));
+    out.push((HKID_BOOKMARK, cfg.bookmark_combo()));
+    out.push((HKID_GAME_TOGGLE, cfg.game_toggle_combo()));
+    out
+}
+
+fn next_clip_preset(cur: u32) -> u32 {
+    const PRESETS: [u32; 5] = [15, 30, 60, 90, 120];
+    PRESETS
+        .iter()
+        .copied()
+        .find(|p| *p > cur)
+        .unwrap_or(PRESETS[0])
+}
+
+fn next_volume_preset(cur: f32) -> f32 {
+    const PRESETS: [f32; 6] = [1.0, 0.70, 0.50, 0.35, 0.0, 1.50];
+    let idx = PRESETS
+        .iter()
+        .position(|p| (p - cur).abs() < 0.01)
+        .map(|i| (i + 1) % PRESETS.len())
+        .unwrap_or(0);
+    PRESETS[idx]
+}
+
 impl App {
     fn invalidate(&self) {
         unsafe {
@@ -181,6 +251,35 @@ impl App {
         self.invalidate();
     }
 
+    pub(crate) fn hotkey_capture(&self) -> bool {
+        self.hotkey_target.is_some()
+    }
+
+    pub(crate) fn hotkeys_short(&self) -> String {
+        let mut keys = vec![self.config.hotkey.clone()];
+        for e in &self.config.extra_hotkeys {
+            keys.push(e.key.clone());
+        }
+        keys.join(" · ")
+    }
+
+    pub(crate) fn clip_lengths_short(&self) -> String {
+        let mut parts = vec![format!("{} s", self.config.clip_seconds)];
+        for e in &self.config.extra_hotkeys {
+            parts.push(format!("{} s", e.seconds));
+        }
+        parts.join("/")
+    }
+
+    pub(crate) fn audio_apps_short(&self) -> String {
+        let n = self.config.app_volumes.iter().filter(|a| (a.volume - 1.0).abs() > 0.001).count();
+        if n == 0 {
+            "Standard".to_string()
+        } else {
+            format!("{n} Apps")
+        }
+    }
+
     // ------------------------------------------------------------------
     // Konfiguration
     // ------------------------------------------------------------------
@@ -200,15 +299,21 @@ impl App {
     }
 
     fn update_tray_tip(&mut self) {
-        let state = if self.last_status.state == "Laeuft" {
-            "Läuft"
+        let tip = if self.last_status.long_recording {
+            "saintclip – Lange Aufnahme läuft".to_string()
         } else {
-            "Aufnahme aus"
+            let state = if self.last_status.state == "Laeuft" {
+                "Läuft"
+            } else if self.last_status.state == "Pausiert" {
+                "Pausiert"
+            } else {
+                "Aufnahme aus"
+            };
+            format!(
+                "saintclip – {} – {} speichert die letzten {} s",
+                state, self.config.hotkey, self.config.clip_seconds
+            )
         };
-        let tip = format!(
-            "saintclip – {} – {} speichert die letzten {} s",
-            state, self.config.hotkey, self.config.clip_seconds
-        );
         if tip != self.last_tip {
             if let Some(tray) = self.tray.as_mut() {
                 tray.update_tip(&tip);
@@ -275,6 +380,7 @@ impl App {
 
     fn reload_gallery(&mut self) {
         self.clips = gallery::list_clips(&self.config.resolved_save_dir());
+        gallery::sort_clips(&mut self.clips, self.sort_order);
         self.pending_delete = None;
         let max = compute(self).main.max_scroll;
         self.gallery_scroll = self.gallery_scroll.clamp(0.0, max);
@@ -288,6 +394,57 @@ impl App {
     fn request_save(&mut self) {
         if let Some(engine) = &self.engine {
             engine.request_save();
+        }
+    }
+
+    fn request_save_seconds(&mut self, seconds: u32) {
+        if let Some(engine) = &self.engine {
+            engine.request_save_seconds(seconds);
+        }
+    }
+
+    fn request_screenshot(&mut self) {
+        if let Some(engine) = &self.engine {
+            engine.request_screenshot();
+        }
+    }
+
+    fn request_long_toggle(&mut self) {
+        if let Some(engine) = &self.engine {
+            engine.request_long_toggle();
+        }
+    }
+
+    fn request_bookmark(&mut self) {
+        if let Some(engine) = &self.engine {
+            engine.request_bookmark();
+        }
+    }
+
+    fn request_game_toggle(&mut self) {
+        if let Some(engine) = &self.engine {
+            engine.request_game_toggle();
+        }
+    }
+
+    fn handle_hotkey(&mut self, id: i32) {
+        if self.hotkey_target.is_some() {
+            return;
+        }
+        match id {
+            HOTKEY_ID => self.request_save(),
+            HKID_SCREENSHOT => self.request_screenshot(),
+            HKID_LONG => self.request_long_toggle(),
+            HKID_BOOKMARK => self.request_bookmark(),
+            HKID_GAME_TOGGLE => self.request_game_toggle(),
+            i if (HKID_EXTRA_BASE..HKID_EXTRA_BASE + 3).contains(&i) => {
+                let idx = (i - HKID_EXTRA_BASE) as usize;
+                if let Some(e) = self.config.extra_hotkeys.get(idx) {
+                    let secs = e.seconds;
+                    self.request_save_seconds(secs);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -360,7 +517,11 @@ impl App {
 
     fn show_window(&mut self) {
         unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            if IsIconic(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+            }
             let _ = SetForegroundWindow(self.hwnd);
         }
     }
@@ -545,7 +706,7 @@ impl App {
         let available = (self.client_h - panel_y - 8.0 * s).max(item_h * 2.0);
         let max_items = (((available - 8.0 * s) / item_h).floor() as usize).max(1);
         let shown = options.len().min(max_items);
-        let panel_w = anchor.w.max(212.0 * s).min(self.client_w - 16.0 * s).max(120.0 * s);
+        let panel_w = anchor.w.max(236.0 * s).min(self.client_w - 16.0 * s).max(120.0 * s);
         let panel_h = shown as f32 * item_h + 8.0 * s;
         let panel_x = (anchor.right() - panel_w)
             .clamp(8.0 * s, (self.client_w - panel_w - 8.0 * s).max(8.0 * s));
@@ -651,110 +812,355 @@ impl App {
                     }
                 }
                 PopupKind::Quality => self.apply_full(|c| c.quality = value),
+                PopupKind::GameMode => self.apply_full(|c| c.game_mode = value),
+                PopupKind::Sort => {
+                    self.sort_order = match value.as_str() {
+                        "oldest" => SortOrder::Oldest,
+                        "largest" => SortOrder::Largest,
+                        "name" => SortOrder::Name,
+                        _ => SortOrder::Newest,
+                    };
+                    self.reload_gallery();
+                }
+                PopupKind::Hotkeys => {
+                    let target = if value == "main" {
+                        Some(HotkeyTarget::Main)
+                    } else if let Some(i) = value.strip_prefix("extra:") {
+                        i.parse::<usize>().ok().map(HotkeyTarget::Extra)
+                    } else {
+                        match value.as_str() {
+                            "screenshot" => Some(HotkeyTarget::Screenshot),
+                            "long" => Some(HotkeyTarget::Long),
+                            "bookmark" => Some(HotkeyTarget::Bookmark),
+                            "gametoggle" => Some(HotkeyTarget::GameToggle),
+                            _ => None,
+                        }
+                    };
+                    if let Some(t) = target {
+                        self.start_hotkey_capture(t);
+                    }
+                }
+                PopupKind::ClipLengths => {
+                    if value == "main" {
+                        let cur = self.config.clip_seconds;
+                        let next = next_clip_preset(cur);
+                        self.apply_full(|c| c.clip_seconds = next);
+                    } else if let Some(i) = value.strip_prefix("extra:") {
+                        if let Ok(i) = i.parse::<usize>() {
+                            let cur = self
+                                .config
+                                .extra_hotkeys
+                                .get(i)
+                                .map(|e| e.seconds)
+                                .unwrap_or(30);
+                            let next = next_clip_preset(cur);
+                            self.apply_full(|c| {
+                                if let Some(e) = c.extra_hotkeys.get_mut(i) {
+                                    e.seconds = next;
+                                }
+                            });
+                        }
+                    }
+                }
+                PopupKind::AudioApps => {
+                    let name = value;
+                    let cur = self
+                        .config
+                        .app_volumes
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case(&name))
+                        .map(|a| a.volume)
+                        .unwrap_or(1.0);
+                    let next = next_volume_preset(cur);
+                    self.apply_full(|c| {
+                        c.app_volumes
+                            .retain(|a| !a.name.eq_ignore_ascii_case(&name));
+                        if (next - 1.0).abs() > 0.001 {
+                            c.app_volumes.push(AppVolume {
+                                name: name.clone(),
+                                volume: next,
+                            });
+                        }
+                    });
+                }
             }
         }
         self.invalidate();
+    }
+
+    fn open_hotkeys_popup(&mut self, anchor: Rect) {
+        let cfg = &self.config;
+        let mut options = vec![(
+            "Clip 1".to_string(),
+            "main".to_string(),
+            false,
+        )];
+        for (i, e) in cfg.extra_hotkeys.iter().enumerate().take(3) {
+            options.push((format!("Clip {}", i + 2), format!("extra:{i}"), false));
+            let _ = e;
+        }
+        options.push(("Screenshot".to_string(), "screenshot".to_string(), false));
+        options.push(("Lange Aufnahme".to_string(), "long".to_string(), false));
+        options.push(("Bookmark".to_string(), "bookmark".to_string(), false));
+        options.push(("Spiel an/aus".to_string(), "gametoggle".to_string(), false));
+        // Werte sind die aktuellen Tasten.
+        let keys: Vec<String> = {
+            let mut k = vec![cfg.hotkey.clone()];
+            for e in cfg.extra_hotkeys.iter().take(3) {
+                k.push(e.key.clone());
+            }
+            k.push(cfg.screenshot_hotkey.clone());
+            k.push(cfg.long_hotkey.clone());
+            k.push(cfg.bookmark_hotkey.clone());
+            k.push(cfg.game_toggle_hotkey.clone());
+            k
+        };
+        for (opt, key) in options.iter_mut().zip(keys) {
+            opt.0 = format!("{}  ·  {}", opt.0, key);
+        }
+        self.build_popup(PopupKind::Hotkeys, anchor, options);
+    }
+
+    fn open_clip_lengths_popup(&mut self, anchor: Rect) {
+        let cfg = &self.config;
+        let mut options = vec![(
+            format!("Clip 1  ·  {} s", cfg.clip_seconds),
+            "main".to_string(),
+            false,
+        )];
+        for (i, e) in cfg.extra_hotkeys.iter().enumerate().take(3) {
+            options.push((
+                format!("Clip {}  ·  {} s", i + 2, e.seconds),
+                format!("extra:{i}"),
+                false,
+            ));
+        }
+        self.build_popup(PopupKind::ClipLengths, anchor, options);
+    }
+
+    fn open_game_mode_popup(&mut self, anchor: Rect) {
+        let m = self.config.game_mode.as_str();
+        let options = vec![
+            ("Immer".to_string(), "always".to_string(), m == "always"),
+            ("Nur in Spielen".to_string(), "games".to_string(), m == "games"),
+            ("Hotkey an/aus".to_string(), "toggle".to_string(), m == "toggle"),
+        ];
+        self.build_popup(PopupKind::GameMode, anchor, options);
+    }
+
+    fn open_sort_popup(&mut self, anchor: Rect) {
+        let o = self.sort_order;
+        let options = vec![
+            ("Neueste zuerst".to_string(), "newest".to_string(), o == SortOrder::Newest),
+            ("Älteste zuerst".to_string(), "oldest".to_string(), o == SortOrder::Oldest),
+            ("Größte zuerst".to_string(), "largest".to_string(), o == SortOrder::Largest),
+            ("Name (A–Z)".to_string(), "name".to_string(), o == SortOrder::Name),
+        ];
+        self.build_popup(PopupKind::Sort, anchor, options);
+    }
+
+    fn open_audio_apps_popup(&mut self, anchor: Rect) {
+        let apps = list_audio_apps();
+        if apps.is_empty() {
+            self.set_notice("Keine aktiven Audio-Apps gefunden.");
+            return;
+        }
+        let options = apps
+            .iter()
+            .map(|name| {
+                let v = self
+                    .config
+                    .app_volumes
+                    .iter()
+                    .find(|a| a.name.eq_ignore_ascii_case(name))
+                    .map(|a| a.volume)
+                    .unwrap_or(1.0);
+                (
+                    format!("{}  ·  {} %", name, (v * 100.0).round() as i32),
+                    name.clone(),
+                    (v - 1.0).abs() > 0.001,
+                )
+            })
+            .collect();
+        self.build_popup(PopupKind::AudioApps, anchor, options);
     }
 
     // ------------------------------------------------------------------
     // Hotkey
     // ------------------------------------------------------------------
 
-    fn try_register_hotkey(&mut self, hk: Hotkey) -> Result<()> {
-        if self.hotkey_ok && hk == self.hotkey {
-            return Ok(());
-        }
-        let old = self.hotkey;
-        let old_ok = self.hotkey_ok;
-        if old_ok {
+    fn unregister_all(&mut self) {
+        for (id, _) in self.hotkeys.drain(..) {
             unsafe {
-                let _ = UnregisterHotKey(self.hwnd, HOTKEY_ID);
-            }
-            self.hotkey_ok = false;
-        }
-        match unsafe {
-            RegisterHotKey(
-                self.hwnd,
-                HOTKEY_ID,
-                HOT_KEY_MODIFIERS(hk.modifiers | MOD_NOREPEAT.0),
-                hk.vk,
-            )
-        } {
-            Ok(()) => {
-                self.hotkey = hk;
-                self.hotkey_ok = true;
-                Ok(())
-            }
-            Err(e) => {
-                if old_ok {
-                    if unsafe {
-                        RegisterHotKey(
-                            self.hwnd,
-                            HOTKEY_ID,
-                            HOT_KEY_MODIFIERS(old.modifiers | MOD_NOREPEAT.0),
-                            old.vk,
-                        )
-                    }
-                    .is_ok()
-                    {
-                        self.hotkey_ok = true;
-                    }
-                }
-                Err(anyhow!(
-                    "Hotkey {} konnte nicht registriert werden (schon belegt?): {e}",
-                    hk.display()
-                ))
+                let _ = UnregisterHotKey(self.hwnd, id);
             }
         }
     }
 
-    fn start_hotkey_capture(&mut self) {
-        if self.hotkey_capture {
+    fn register_startup(&mut self) {
+        let desired = desired_hotkeys(&self.config);
+        for (id, hk) in desired {
+            match unsafe {
+                RegisterHotKey(
+                    self.hwnd,
+                    id,
+                    HOT_KEY_MODIFIERS(hk.modifiers | MOD_NOREPEAT.0),
+                    hk.vk,
+                )
+            } {
+                Ok(()) => {
+                    self.hotkeys.push((id, hk));
+                    log::info(&format!("Globaler Hotkey {} registriert.", hk.display()));
+                }
+                Err(e) => {
+                    let msg = format!(
+                        "Hotkey {} konnte nicht registriert werden (schon belegt?): {e}",
+                        hk.display()
+                    );
+                    log::warn(&msg);
+                    self.notice = Some(match self.notice.take() {
+                        Some(prev) => format!("{prev} {msg}"),
+                        None => msg,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Meldet alle alten Hotkeys ab und registriert den neuen Satz. Bei einem
+    /// Konflikt wird der alte Satz wiederhergestellt.
+    fn register_set(&mut self, new_set: &[(i32, Hotkey)]) -> Result<()> {
+        let old = std::mem::take(&mut self.hotkeys);
+        for (id, _) in &old {
+            unsafe {
+                let _ = UnregisterHotKey(self.hwnd, *id);
+            }
+        }
+        let mut registered: Vec<(i32, Hotkey)> = Vec::new();
+        let mut failure: Option<(Hotkey, windows::core::Error)> = None;
+        for (id, hk) in new_set {
+            match unsafe {
+                RegisterHotKey(
+                    self.hwnd,
+                    *id,
+                    HOT_KEY_MODIFIERS(hk.modifiers | MOD_NOREPEAT.0),
+                    hk.vk,
+                )
+            } {
+                Ok(()) => registered.push((*id, *hk)),
+                Err(e) => {
+                    failure = Some((*hk, e));
+                    break;
+                }
+            }
+        }
+        if let Some((hk, e)) = failure {
+            for (id, _) in registered {
+                unsafe {
+                    let _ = UnregisterHotKey(self.hwnd, id);
+                }
+            }
+            for (id, hk_old) in old {
+                if unsafe {
+                    RegisterHotKey(
+                        self.hwnd,
+                        id,
+                        HOT_KEY_MODIFIERS(hk_old.modifiers | MOD_NOREPEAT.0),
+                        hk_old.vk,
+                    )
+                }
+                .is_ok()
+                {
+                    self.hotkeys.push((id, hk_old));
+                }
+            }
+            return Err(anyhow!(
+                "Hotkey {} konnte nicht registriert werden (schon belegt?): {e}",
+                hk.display()
+            ));
+        }
+        self.hotkeys = registered;
+        Ok(())
+    }
+
+    fn start_hotkey_capture(&mut self, target: HotkeyTarget) {
+        if self.hotkey_target.is_some() {
             return;
         }
-        if self.hotkey_ok {
-            unsafe {
-                let _ = UnregisterHotKey(self.hwnd, HOTKEY_ID);
-            }
-            self.hotkey_ok = false;
-        }
-        self.hotkey_capture = true;
+        self.unregister_all();
+        self.hotkey_target = Some(target);
         self.notice = None;
         self.invalidate();
     }
 
     fn cancel_hotkey_capture(&mut self) {
-        if !self.hotkey_capture {
+        if self.hotkey_target.take().is_none() {
             return;
         }
-        self.hotkey_capture = false;
-        let old = self.config.hotkey_combo();
-        if !self.hotkey_ok {
-            match unsafe {
-                RegisterHotKey(
-                    self.hwnd,
-                    HOTKEY_ID,
-                    HOT_KEY_MODIFIERS(old.modifiers | MOD_NOREPEAT.0),
-                    old.vk,
-                )
-            } {
-                Ok(()) => {
-                    self.hotkey = old;
-                    self.hotkey_ok = true;
-                }
-                Err(e) => {
-                    self.set_notice(format!(
-                        "Hotkey {} konnte nicht registriert werden: {e}",
-                        old.display()
-                    ));
-                }
-            }
+        let old = desired_hotkeys(&self.config);
+        if let Err(e) = self.register_set(&old) {
+            self.set_notice(format!("{e}"));
         }
         self.invalidate();
     }
 
+    fn commit_hotkey(&mut self, combo: Hotkey) {
+        let Some(target) = self.hotkey_target else {
+            return;
+        };
+        let display = combo.display();
+        let mut cfg = self.config.clone();
+        match target {
+            HotkeyTarget::Main => cfg.hotkey = display.clone(),
+            HotkeyTarget::Extra(i) => {
+                if let Some(e) = cfg.extra_hotkeys.get_mut(i) {
+                    e.key = display.clone();
+                } else {
+                    self.cancel_hotkey_capture();
+                    return;
+                }
+            }
+            HotkeyTarget::Screenshot => cfg.screenshot_hotkey = display.clone(),
+            HotkeyTarget::Long => cfg.long_hotkey = display.clone(),
+            HotkeyTarget::Bookmark => cfg.bookmark_hotkey = display.clone(),
+            HotkeyTarget::GameToggle => cfg.game_toggle_hotkey = display.clone(),
+        }
+        cfg.sanitize();
+        let desired = desired_hotkeys(&cfg);
+        if desired.iter().filter(|(_, h)| *h == combo).count() > 1 {
+            self.cancel_hotkey_capture();
+            self.set_notice(format!("Hotkey {} ist schon belegt.", display));
+            return;
+        }
+        match self.register_set(&desired) {
+            Ok(()) => {
+                self.hotkey_target = None;
+                let old_dir = self.config.resolved_save_dir();
+                self.config = cfg;
+                self.save_config();
+                self.sync_engine_config();
+                if self.config.resolved_save_dir() != old_dir {
+                    self.popup = None;
+                    self.reload_gallery();
+                }
+                self.notice = None;
+                self.update_tray_tip();
+                log::info(&format!(
+                    "Hotkey {} für {} registriert.",
+                    display,
+                    target.label()
+                ));
+                self.invalidate();
+            }
+            Err(e) => {
+                self.hotkey_target = None;
+                self.set_notice(format!("{e}"));
+            }
+        }
+    }
+
     fn on_keydown(&mut self, vk: u32) {
-        if !self.hotkey_capture {
+        if self.hotkey_target.is_none() {
             if self.view == View::Player {
                 match vk {
                     0x1B => self.close_player(), // Esc: zurueck zur Galerie
@@ -798,22 +1204,7 @@ impl App {
             ));
             return;
         };
-        match self.try_register_hotkey(combo) {
-            Ok(()) => {
-                self.hotkey_capture = false;
-                self.notice = None;
-                self.apply_full(|c| c.hotkey = combo.display());
-                if self.config.hotkey == combo.display() {
-                    self.save_config();
-                }
-                log::info(&format!("Globaler Hotkey {} registriert.", combo.display()));
-                self.invalidate();
-            }
-            Err(e) => {
-                self.cancel_hotkey_capture();
-                self.set_notice(format!("{e}"));
-            }
-        }
+        self.commit_hotkey(combo);
     }
 
     // ------------------------------------------------------------------
@@ -886,6 +1277,22 @@ impl App {
             return;
         };
 
+        // Stern: Favorit umschalten, Player bleibt zu.
+        if row.star.contains(x, y) {
+            let fav = self.favorites.toggle(&clip.file_name);
+            if let Err(e) = self.favorites.save() {
+                self.set_notice(format!("Favoriten konnten nicht gespeichert werden: {e}"));
+            } else {
+                log::info(&format!(
+                    "Favorit {}: {}",
+                    if fav { "+" } else { "-" },
+                    clip.file_name
+                ));
+            }
+            self.invalidate();
+            return;
+        }
+
         if let Some((pending, _)) = &self.pending_delete {
             if pending == &clip.path {
                 if row.confirm_yes.contains(x, y) {
@@ -923,7 +1330,11 @@ impl App {
             self.invalidate();
             return;
         }
-        // Klick auf den Eintrag oder "Play": grosse Abspielansicht im Fenster.
+        // Bilder oeffnen den Standard-Viewer, Videos die grosse Abspielansicht.
+        if clip.kind == MediaKind::Photo {
+            self.shell_open(&clip.path);
+            return;
+        }
         self.open_player(&clip.path);
     }
 
@@ -1031,9 +1442,11 @@ impl App {
                 ];
                 self.build_popup(PopupKind::Toast, anchor, options);
             }
-            MenuAction::Hotkey => {
-                self.start_hotkey_capture();
-            }
+            MenuAction::Hotkeys => self.open_hotkeys_popup(anchor),
+            MenuAction::ClipLengths => self.open_clip_lengths_popup(anchor),
+            MenuAction::GameMode => self.open_game_mode_popup(anchor),
+            MenuAction::AudioApps => self.open_audio_apps_popup(anchor),
+            MenuAction::Sort => self.open_sort_popup(anchor),
             MenuAction::Quality => {
                 let q = self.config.quality.as_str();
                 let options = vec![
@@ -1046,7 +1459,9 @@ impl App {
             }
             MenuAction::Advanced => {
                 self.view = View::Advanced;
-                self.hotkey_capture = false;
+                if self.hotkey_target.is_some() {
+                    self.cancel_hotkey_capture();
+                }
                 self.pending_delete = None;
                 self.invalidate();
             }
@@ -1106,12 +1521,14 @@ impl App {
         // Shift+Klick auf das Logo oeffnet/schliesst den erweiterten Modus.
         if shift && self.view == View::Main && l.main.logo.contains(x, y) {
             self.view = View::Advanced;
-            self.hotkey_capture = false;
+            if self.hotkey_target.is_some() {
+                self.cancel_hotkey_capture();
+            }
             self.invalidate();
             return;
         }
 
-        if self.hotkey_capture {
+        if self.hotkey_target.is_some() {
             let hotkey_rect = if self.view == View::Advanced {
                 Some(l.adv.hotkey)
             } else {
@@ -1245,7 +1662,7 @@ impl App {
             }
         }
         if a.hotkey.contains(x, y) {
-            self.start_hotkey_capture();
+            self.start_hotkey_capture(HotkeyTarget::Main);
             return;
         }
         if a.monitor.contains(x, y) {
@@ -1359,11 +1776,13 @@ impl App {
             Ok(s) => s.clone(),
             Err(_) => return,
         };
+        let long_changed = st.long_recording != self.last_status.long_recording;
         let mut changed = st.state != self.last_status.state
             || st.encoder != self.last_status.encoder
             || st.message != self.last_status.message
             || st.error != self.last_status.error
-            || st.last_clip != self.last_status.last_clip;
+            || st.last_clip != self.last_status.last_clip
+            || long_changed;
         if st.clip_count > self.last_clip_count {
             self.last_clip_count = st.clip_count;
             changed = true;
@@ -1393,7 +1812,7 @@ impl App {
                 changed = true;
             }
         }
-        if self.tick % 7 == 0 {
+        if self.tick % 7 == 0 || long_changed {
             self.update_tray_tip();
         }
         if self.view == View::Player && self.player.is_some() {
@@ -1429,12 +1848,7 @@ impl App {
     }
 
     fn cleanup(&mut self) {
-        if self.hotkey_ok {
-            unsafe {
-                let _ = UnregisterHotKey(self.hwnd, HOTKEY_ID);
-            }
-            self.hotkey_ok = false;
-        }
+        self.unregister_all();
         self.popup = None;
         if let Some(tray) = self.tray.as_mut() {
             tray.remove();
@@ -1557,9 +1971,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_HOTKEY => {
-            if wparam.0 as i32 == HOTKEY_ID && !app.hotkey_capture {
-                app.request_save();
-            }
+            app.handle_hotkey(wparam.0 as i32);
             LRESULT(0)
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -1641,14 +2053,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_KILLFOCUS => {
-            if app.hotkey_capture {
+            if app.hotkey_target.is_some() {
                 app.cancel_hotkey_capture();
             }
             LRESULT(0)
         }
         WM_CLOSE => {
             // Nicht beenden: nur in den Tray ausblenden.
-            if app.hotkey_capture {
+            if app.hotkey_target.is_some() {
                 app.cancel_hotkey_capture();
             }
             app.popup = None;
@@ -1688,7 +2100,8 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
     let theme = Theme::detect();
     let monitors = capture::enumerate_monitors();
     let mic_devices = list_microphones();
-    let clips = gallery::list_clips(&config.resolved_save_dir());
+    let mut clips = gallery::list_clips(&config.resolved_save_dir());
+    gallery::sort_clips(&mut clips, SortOrder::Newest);
 
     let mut app = Box::new(App {
         hwnd: HWND::default(),
@@ -1715,9 +2128,10 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         pending_delete: None,
         auto_summary: None,
         notice: startup_warning.clone(),
-        hotkey: config.hotkey_combo(),
-        hotkey_ok: false,
-        hotkey_capture: false,
+        hotkeys: Vec::new(),
+        hotkey_target: None,
+        favorites: Favorites::load(),
+        sort_order: SortOrder::Newest,
         autostart: autostart::is_enabled(),
         settings_open: false,
         player: None,
@@ -1833,19 +2247,8 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         Err(e) => log::warn(&format!("Toast konnte nicht erstellt werden: {e:#}")),
     }
 
-    // Hotkey
-    let hk = config.hotkey_combo();
-    match app.try_register_hotkey(hk) {
-        Ok(()) => log::info(&format!("Globaler Hotkey {} registriert.", hk.display())),
-        Err(e) => {
-            let msg = format!("{e}");
-            log::warn(&msg);
-            app.notice = Some(match app.notice.take() {
-                Some(prev) => format!("{prev} {msg}"),
-                None => msg,
-            });
-        }
-    }
+    // Hotkeys (Clip, Extra, Screenshot, Lange Aufnahme, Bookmark, Spiel an/aus)
+    app.register_startup();
 
     unsafe {
         if tray_only {
