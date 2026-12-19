@@ -700,15 +700,19 @@ impl Renderer {
         // Quick buttons
         let clips_on = app.config.clips_enabled;
         for (rect, label, enabled) in [
-            (m.quick_clip, format!("Clip  {}", app.config.hotkey), clips_on),
+            (
+                m.quick_clip,
+                format!("Clip  {}", crate::config::hotkey_label(&app.config.hotkey)),
+                clips_on,
+            ),
             (
                 m.quick_long,
-                format!("Long  {}", app.config.long_hotkey),
+                format!("Long  {}", crate::config::hotkey_label(&app.config.long_hotkey)),
                 true,
             ),
             (
                 m.quick_shot,
-                format!("Shot  {}", app.config.screenshot_hotkey),
+                format!("Shot  {}", crate::config::hotkey_label(&app.config.screenshot_hotkey)),
                 true,
             ),
         ] {
@@ -765,7 +769,11 @@ impl Renderer {
             s,
         )?;
         self.text(
-            &format!("{} s  ·  {}", app.config.clip_seconds, app.config.hotkey),
+            &format!(
+                "{} s  ·  {}",
+                app.config.clip_seconds,
+                crate::config::hotkey_label(&app.config.hotkey)
+            ),
             Rect::new(m.big_clip.x + px(14.0), m.big_clip.y + m.big_clip.h * 0.52, m.big_clip.w - px(28.0), m.big_clip.h * 0.36),
             12.0,
             DWRITE_FONT_WEIGHT_MEDIUM,
@@ -867,7 +875,11 @@ impl Renderer {
             } else {
                 (
                     "No clips yet.".to_string(),
-                    format!("{} saves the last {} s.", app.config.hotkey, app.config.clip_seconds),
+                    format!(
+                        "{} saves the last {} s.",
+                        crate::config::hotkey_label(&app.config.hotkey),
+                        app.config.clip_seconds
+                    ),
                 )
             };
             self.text(

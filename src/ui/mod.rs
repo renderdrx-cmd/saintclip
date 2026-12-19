@@ -258,16 +258,28 @@ fn key_down(vk: u16) -> bool {
 
 /// Wanted global hotkeys from the configuration: (ID, combo).
 fn desired_hotkeys(cfg: &Config) -> Vec<(i32, Hotkey)> {
-    let mut out = vec![(HOTKEY_ID, cfg.hotkey_combo())];
+    // An empty hotkey is "not set" and is not registered at all.
+    let mut out = Vec::new();
+    if let Some(hk) = parse_hotkey_combo(&cfg.hotkey) {
+        out.push((HOTKEY_ID, hk));
+    }
     for (i, e) in cfg.extra_hotkeys.iter().enumerate().take(3) {
         if let Some(hk) = parse_hotkey_combo(&e.key) {
             out.push((HKID_EXTRA_BASE + i as i32, hk));
         }
     }
-    out.push((HKID_SCREENSHOT, cfg.screenshot_combo()));
-    out.push((HKID_LONG, cfg.long_combo()));
-    out.push((HKID_BOOKMARK, cfg.bookmark_combo()));
-    out.push((HKID_GAME_TOGGLE, cfg.game_toggle_combo()));
+    if let Some(hk) = parse_hotkey_combo(&cfg.screenshot_hotkey) {
+        out.push((HKID_SCREENSHOT, hk));
+    }
+    if let Some(hk) = parse_hotkey_combo(&cfg.long_hotkey) {
+        out.push((HKID_LONG, hk));
+    }
+    if let Some(hk) = parse_hotkey_combo(&cfg.bookmark_hotkey) {
+        out.push((HKID_BOOKMARK, hk));
+    }
+    if let Some(hk) = parse_hotkey_combo(&cfg.game_toggle_hotkey) {
+        out.push((HKID_GAME_TOGGLE, hk));
+    }
     out
 }
 
@@ -531,7 +543,9 @@ impl App {
             };
             format!(
                 "saintclip – {} – {} saves the last {} s",
-                state, self.config.hotkey, self.config.clip_seconds
+                state,
+                crate::config::hotkey_label(&self.config.hotkey),
+                self.config.clip_seconds
             )
         };
         if tip != self.last_tip {
@@ -1338,6 +1352,48 @@ impl App {
         self.invalidate();
     }
 
+    /// Esc during capture: clears the hotkey ("not set") instead of restoring the
+    /// old value. The cleared hotkey is unregistered; all other hotkeys stay.
+    fn clear_hotkey_capture(&mut self) {
+        let Some(target) = self.hotkey_target else {
+            return;
+        };
+        let mut cfg = self.config.clone();
+        match target {
+            HotkeyTarget::Main => cfg.hotkey.clear(),
+            HotkeyTarget::Extra(i) => {
+                if let Some(e) = cfg.extra_hotkeys.get_mut(i) {
+                    e.key.clear();
+                } else {
+                    self.cancel_hotkey_capture();
+                    return;
+                }
+            }
+            HotkeyTarget::Screenshot => cfg.screenshot_hotkey.clear(),
+            HotkeyTarget::Long => cfg.long_hotkey.clear(),
+            HotkeyTarget::Bookmark => cfg.bookmark_hotkey.clear(),
+            HotkeyTarget::GameToggle => cfg.game_toggle_hotkey.clear(),
+        }
+        cfg.sanitize();
+        let desired = desired_hotkeys(&cfg);
+        self.hotkey_target = None;
+        match self.register_set(&desired) {
+            Ok(()) => {
+                self.config = cfg;
+                self.save_config();
+                self.sync_engine_config();
+                self.notice = None;
+                self.update_tray_tip();
+                log::info(&format!("Hotkey cleared for {}.", target.label()));
+                self.invalidate();
+            }
+            Err(e) => {
+                // register_set restored the old hotkeys; keep the old config.
+                self.set_notice(format!("{e}"));
+            }
+        }
+    }
+
     fn commit_hotkey(&mut self, combo: Hotkey) {
         let Some(target) = self.hotkey_target else {
             return;
@@ -1395,7 +1451,7 @@ impl App {
     fn on_keydown(&mut self, vk: u32) {
         if self.hotkey_target.is_some() {
             if vk == VK_ESCAPE.0 as u32 {
-                self.cancel_hotkey_capture();
+                self.clear_hotkey_capture();
                 return;
             }
             if is_modifier_vk(vk) {
@@ -1416,7 +1472,7 @@ impl App {
             }
             let Some(combo) = hotkey_from_parts(modifiers, vk) else {
                 // Ignore unknown/invalid keys (e.g. VK_PACKET 0xE7) silently;
-                // keep waiting for a supported key, Esc cancels.
+                // keep waiting for a supported key, Esc clears.
                 return;
             };
             self.commit_hotkey(combo);
@@ -2673,7 +2729,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         if let Some(tray) = app.tray.as_mut() {
             let tip = format!(
                 "saintclip – {} saves the last {} s",
-                app.config.hotkey, app.config.clip_seconds
+                crate::config::hotkey_label(&app.config.hotkey),
+                app.config.clip_seconds
             );
             if let Err(e) = tray.add(&tip) {
                 log::warn(&format!("Could not set the tray icon: {e:#}"));
@@ -2808,7 +2865,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let ev = (lparam.0 & 0xFFFF) as u32;
             match ev {
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
-                    let hotkey = app.config.hotkey.clone();
+                    let hotkey = crate::config::hotkey_label(&app.config.hotkey);
                     if let Some(cmd) = app.tray.as_ref().and_then(|t| t.show_menu(&hotkey)) {
                         app.handle_tray_command(cmd);
                     }
@@ -3039,7 +3096,8 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         Ok(mut tray) => {
             let tip = format!(
                 "saintclip – {} saves the last {} s",
-                config.hotkey, config.clip_seconds
+                crate::config::hotkey_label(&config.hotkey),
+                config.clip_seconds
             );
             if let Err(e) = tray.add(&tip) {
                 log::warn(&format!("Could not set the tray icon: {e:#}"));
@@ -3082,4 +3140,30 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
     drop(app);
     log::info("saintclip stopped.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desired_hotkeys_skip_empty_hotkeys() {
+        let mut c = Config::default();
+        c.hotkey.clear();
+        c.extra_hotkeys[0].key.clear();
+        c.screenshot_hotkey.clear();
+        c.game_toggle_hotkey.clear();
+        let list = desired_hotkeys(&c);
+        let ids: Vec<i32> = list.iter().map(|(id, _)| *id).collect();
+        assert!(!ids.contains(&HOTKEY_ID));
+        assert!(!ids.contains(&HKID_EXTRA_BASE));
+        assert!(!ids.contains(&HKID_SCREENSHOT));
+        assert!(!ids.contains(&HKID_GAME_TOGGLE));
+        assert!(ids.contains(&HKID_LONG));
+        assert!(ids.contains(&HKID_BOOKMARK));
+
+        c.hotkey = "F9".into();
+        let list = desired_hotkeys(&c);
+        assert!(list.contains(&(HOTKEY_ID, Hotkey { modifiers: 0, vk: 0x78 })));
+    }
 }
