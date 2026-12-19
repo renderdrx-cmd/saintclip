@@ -151,7 +151,7 @@ impl Tray {
         let nid = self.make_nid(flags, tip);
         let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
         if !ok.as_bool() {
-            return Err(anyhow!("Shell_NotifyIconW(NIM_ADD) fehlgeschlagen"));
+            return Err(anyhow!("Shell_NotifyIconW(NIM_ADD) failed"));
         }
         self.added = true;
         Ok(())

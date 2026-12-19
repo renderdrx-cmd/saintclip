@@ -1165,7 +1165,7 @@ fn run_engine(
                         }
                         Err(e) => {
                             let msg = format!("{e:#}");
-                            log::error(&format!("Video-Neustart fehlgeschlagen: {msg}"));
+                            log::error(&format!("Video restart failed: {msg}"));
                             set_status(status, |s| {
                                 s.state = "Error".to_string();
                                 s.encoder = "-".to_string();

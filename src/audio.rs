@@ -666,7 +666,7 @@ fn open_microphone(request: &str) -> Result<Option<CaptureClient>> {
             .or(partial)
             .ok_or_else(|| anyhow!("microphone \"{req}\" not found"))?
     };
-    let mut c = CaptureClient::open(&device, false).context("Mikrofon")?;
+    let mut c = CaptureClient::open(&device, false).context("microphone")?;
     c.name = device_name(&device);
     Ok(Some(c))
 }
