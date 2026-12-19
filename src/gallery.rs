@@ -8,6 +8,20 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Video,
+    Photo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortOrder {
+    Newest,
+    Oldest,
+    Largest,
+    Name,
+}
+
 #[derive(Debug, Clone)]
 pub struct ClipEntry {
     pub path: PathBuf,
@@ -15,9 +29,34 @@ pub struct ClipEntry {
     pub modified: SystemTime,
     pub duration_secs: Option<f64>,
     pub size_bytes: u64,
+    pub kind: MediaKind,
 }
 
-/// Listet alle MP4-Dateien im Ordner, neueste zuerst.
+/// Sortiert die Galerie-Liste nach der gewuenschten Reihenfolge.
+pub fn sort_clips(clips: &mut [ClipEntry], order: SortOrder) {
+    match order {
+        SortOrder::Newest => clips.sort_by(|a, b| {
+            b.modified
+                .cmp(&a.modified)
+                .then_with(|| b.file_name.cmp(&a.file_name))
+        }),
+        SortOrder::Oldest => clips.sort_by(|a, b| {
+            a.modified
+                .cmp(&b.modified)
+                .then_with(|| a.file_name.cmp(&b.file_name))
+        }),
+        SortOrder::Largest => clips.sort_by(|a, b| {
+            b.size_bytes
+                .cmp(&a.size_bytes)
+                .then_with(|| b.modified.cmp(&a.modified))
+        }),
+        SortOrder::Name => {
+            clips.sort_by(|a, b| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()))
+        }
+    }
+}
+
+/// Listet alle MP4- und PNG-Dateien im Ordner, neueste zuerst.
 pub fn list_clips(dir: &Path) -> Vec<ClipEntry> {
     let mut out = Vec::new();
     let Ok(rd) = fs::read_dir(dir) else {
@@ -28,13 +67,12 @@ pub fn list_clips(dir: &Path) -> Vec<ClipEntry> {
         if !path.is_file() {
             continue;
         }
-        let is_mp4 = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
-        if !is_mp4 {
-            continue;
-        }
+        let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
+        let kind = match ext.as_deref() {
+            Some("mp4") => MediaKind::Video,
+            Some("png") => MediaKind::Photo,
+            _ => continue,
+        };
         let meta = entry.metadata().ok();
         let modified = meta
             .as_ref()
@@ -45,20 +83,21 @@ pub fn list_clips(dir: &Path) -> Vec<ClipEntry> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "clip.mp4".to_string());
-        let duration_secs = mp4_duration_secs(&path);
+        let duration_secs = if kind == MediaKind::Video {
+            mp4_duration_secs(&path)
+        } else {
+            None
+        };
         out.push(ClipEntry {
             path,
             file_name,
             modified,
             duration_secs,
             size_bytes,
+            kind,
         });
     }
-    out.sort_by(|a, b| {
-        b.modified
-            .cmp(&a.modified)
-            .then_with(|| b.file_name.cmp(&a.file_name))
-    });
+    sort_clips(&mut out, SortOrder::Newest);
     out
 }
 
@@ -137,7 +176,7 @@ fn parse_moov_duration(moov: &[u8]) -> Option<f64> {
             } else {
                 (
                     u32::from_be_bytes(p[12..16].try_into().ok()?) as u64,
-                    u32::from_be_bytes(p[16..20].try_into().ok()?) as u64,
+                    u32::from_be_bytes(p[16..20].try_into().ok() as u32 as u64),
                 )
             };
             if timescale == 0 || duration == 0 || duration == u32::MAX as u64 {
@@ -228,12 +267,23 @@ mod tests {
         let path = dir.join("saintclip_test.mp4");
         fs::write(&path, &mp4).unwrap();
         fs::write(dir.join("notiz.txt"), b"x").unwrap();
+        fs::write(dir.join("saintclip_shot.png"), [0x89u8, b'P', b'N', b'G']).unwrap();
         let dur = mp4_duration_secs(&path).unwrap();
         assert!((dur - 6.0).abs() < 0.05, "duration {dur}");
         let clips = list_clips(&dir);
-        assert_eq!(clips.len(), 1);
-        assert_eq!(clips[0].file_name, "saintclip_test.mp4");
-        assert!((clips[0].duration_secs.unwrap() - 6.0).abs() < 0.05);
+        assert_eq!(clips.len(), 2);
+        let video = clips.iter().find(|c| c.kind == MediaKind::Video).unwrap();
+        assert_eq!(video.file_name, "saintclip_test.mp4");
+        assert!((video.duration_secs.unwrap() - 6.0).abs() < 0.05);
+        let photo = clips.iter().find(|c| c.kind == MediaKind::Photo).unwrap();
+        assert_eq!(photo.file_name, "saintclip_shot.png");
+        assert!(photo.duration_secs.is_none());
+        let mut sorted = clips.clone();
+        sort_clips(&mut sorted, SortOrder::Name);
+        assert_eq!(sorted[0].file_name, "saintclip_shot.png");
+        assert_eq!(sorted[1].file_name, "saintclip_test.mp4");
+        sort_clips(&mut sorted, SortOrder::Oldest);
+        assert_eq!(sorted.len(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 

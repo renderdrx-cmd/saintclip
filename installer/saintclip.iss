@@ -47,7 +47,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Desktop-Verknüpfung erstellen"; GroupDescription: "Zusätzliche Verknüpfungen:"; Flags: unchecked
-Name: "autostart"; Description: "Beim Windows-Start im Tray starten (F9 ist immer bereit)"; GroupDescription: "Startverhalten:"; Flags: checkedonce
+Name: "autostart"; Description: "Beim Windows-Start im Tray starten (Hotkeys F9/F10, F11 Screenshot, F12 lange Aufnahme, F8 Lesezeichen sind bereit)"; GroupDescription: "Startverhalten:"; Flags: checkedonce
 
 [Files]
 Source: "..\target\release\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
@@ -83,8 +83,8 @@ begin
   RegDeleteValue(HKEY_CURRENT_USER, RunKey, RunValue);
   if not UninstallSilent then
     MsgBox('saintclip wird deinstalliert.' + #13#10 + #13#10 +
-      'Ihre Einstellungen (%APPDATA%\saintclip\config.json) und Ihre Clips ' +
-      '(%USERPROFILE%\Videos\saintclip) bleiben erhalten.',
+      'Ihre Einstellungen, Favoriten und Logs (%APPDATA%\saintclip) sowie Ihre Clips ' +
+      'und Screenshots (%USERPROFILE%\Videos\saintclip) bleiben erhalten.',
       mbInformation, MB_OK);
   Result := True;
 end;

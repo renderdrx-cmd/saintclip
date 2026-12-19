@@ -16,10 +16,13 @@ mod clip;
 mod config;
 mod encoder;
 mod engine;
+mod favorites;
 mod gallery;
+mod game;
 mod log;
 mod mp4;
 mod player;
+mod screenshot;
 mod theme;
 mod toast;
 mod tray;
@@ -121,6 +124,17 @@ fn main() {
         config.hotkey,
         config.microphone.as_str(),
         config.resolved_save_dir().display()
+    ));
+    log::info(&format!(
+        "Hotkeys: Clip {} ({} s), weitere {:?}, Screenshot {}, Lange Aufnahme {}, Bookmark {}, Spiel-Modus '{}', App-Lautstaerken {}",
+        config.hotkey,
+        config.clip_seconds,
+        config.extra_hotkeys.iter().map(|e| format!("{}={}s", e.key, e.seconds)).collect::<Vec<_>>(),
+        config.screenshot_hotkey,
+        config.long_hotkey,
+        config.bookmark_hotkey,
+        config.game_mode,
+        config.app_volumes.len()
     ));
     log::info(&format!(
         "Weitere Einstellungen: Puffer {} MB, Audio {} kbit/s, Monitor {}, Toast {}, Mauszeiger {}",
