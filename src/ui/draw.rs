@@ -7,7 +7,7 @@ use super::{App, View};
 use crate::config::{
     MAX_AUDIO_BITRATE_KBPS, MAX_BUFFER_MB, MIN_AUDIO_BITRATE_KBPS, MIN_BUFFER_MB,
 };
-use crate::gallery::{format_date_time, format_duration};
+use crate::gallery::{format_date_time, format_duration, MediaKind};
 use crate::theme::Theme;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
@@ -310,7 +310,7 @@ impl Renderer {
     fn fill_round(&self, r: Rect, radius: f32, hex: u32, alpha: f32) -> Result<()> {
         let b = self.brush(hex, alpha)?;
         let rr = round_rect(r, radius);
-        unsafe { self.rt().FillRoundedRectangle(&rr, &b) };
+        unsafe { self.rt().FillRoundedRectangle(&rr, &b) }
         Ok(())
     }
 
@@ -328,7 +328,7 @@ impl Renderer {
             radiusX: radius,
             radiusY: radius,
         };
-        unsafe { self.rt().FillEllipse(&e, &b) };
+        unsafe { self.rt().FillEllipse(&e, &b) }
         Ok(())
     }
 
@@ -501,10 +501,14 @@ impl Renderer {
             false,
             s,
         )?;
-        let (status_label, status_color, status_alpha) = if st.state == "Laeuft" {
+        let (status_label, status_color, status_alpha) = if st.long_recording {
+            ("●  Lange Aufnahme".to_string(), t.text, 1.0)
+        } else if st.state == "Laeuft" {
             ("●  Läuft".to_string(), t.text, 1.0)
         } else if st.state.starts_with("Startet") {
             ("○  Startet …".to_string(), t.secondary, 1.0)
+        } else if st.state == "Pausiert" {
+            ("○  Pausiert".to_string(), t.secondary, 1.0)
         } else {
             ("○  Aufnahme aus".to_string(), t.secondary, 1.0)
         };
@@ -600,8 +604,8 @@ impl Renderer {
         )?;
 
         // Meldung / Fehler
-        let msg = if app.hotkey_capture {
-            "Taste drücken … (Esc bricht ab)".to_string()
+        let msg = if let Some(target) = app.hotkey_target {
+            format!("{}: Taste drücken … (Esc bricht ab)", target.label())
         } else if let Some(n) = &app.notice {
             n.clone()
         } else if let Some(e) = &st.error {
@@ -825,7 +829,7 @@ impl Renderer {
         // Trennlinie + Galerie
         let divider_y = px(441.0);
         self.fill_rect(
-            Rect::new(px(28.0), divider_y, px(504.0), (1.0 * s).max(1.0)),
+            Rect::new(px(26.0), divider_y, px(504.0), (1.0 * s).max(1.0)),
             t.line,
             1.0,
         )?;
@@ -960,7 +964,7 @@ impl Renderer {
         } else {
             self.fill_round(row.thumb, 4.0 * s, t.line, 1.0)?;
             self.text(
-                "MP4",
+                if clip.kind == MediaKind::Photo { "PNG" } else { "MP4" },
                 row.thumb,
                 11.0,
                 DWRITE_FONT_WEIGHT_MEDIUM,
@@ -1005,6 +1009,31 @@ impl Renderer {
             s,
         )?;
 
+        // Favorit-Stern rechts oben in der Zeile.
+        let fav = app.favorites.contains(&clip.file_name);
+        let star_hover = row.star.contains(mouse.0, mouse.1);
+        if star_hover {
+            self.fill_round(row.star, 5.0 * s, t.text, 0.08)?;
+        }
+        self.text(
+            if fav { "★" } else { "☆" },
+            row.star,
+            16.0,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            if fav {
+                t.text
+            } else if star_hover {
+                t.text
+            } else {
+                t.secondary
+            },
+            1.0,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+            false,
+            s,
+        )?;
+
         let confirming = app
             .pending_delete
             .as_ref()
@@ -1031,7 +1060,16 @@ impl Renderer {
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             )?;
         } else {
-            self.draw_text_button("Play", row.play, 12.0, true, mouse, t, s, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            self.draw_text_button(
+                if clip.kind == MediaKind::Photo { "Öffnen" } else { "Play" },
+                row.play,
+                12.0,
+                true,
+                mouse,
+                t,
+                s,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
             self.draw_text_button(
                 "Im Explorer zeigen",
                 row.explorer,
@@ -1170,7 +1208,8 @@ impl Renderer {
         // Hotkey
         label(278.0, "Hotkey Clip")?;
         let hk_hover = a.hotkey.contains(mouse.0, mouse.1);
-        let hk_fill = if app.hotkey_capture {
+        let capturing = app.hotkey_capture();
+        let hk_fill = if capturing {
             mix(t.line, t.text, 0.10)
         } else if hk_hover {
             mix(t.line, t.text, 0.12)
@@ -1181,12 +1220,12 @@ impl Renderer {
         self.stroke_round(
             a.hotkey,
             6.0 * s,
-            if app.hotkey_capture { t.text } else { t.line },
+            if capturing { t.text } else { t.line },
             1.0,
             s,
         )?;
         let hk_rect = Rect::new(a.hotkey.x + 12.0 * s, a.hotkey.y, a.hotkey.w - 24.0 * s, a.hotkey.h);
-        if app.hotkey_capture {
+        if capturing {
             self.text(
                 "Taste drücken … (Esc)",
                 hk_rect,
@@ -1335,7 +1374,7 @@ impl Renderer {
         )?;
 
         // Meldung / Hinweis
-        let (msg, color) = if app.hotkey_capture {
+        let (msg, color) = if app.hotkey_capture() {
             (
                 "Drücke jetzt die gewünschte Taste (F1–F12 oder mit Ctrl/Alt/Shift).".to_string(),
                 t.secondary,
