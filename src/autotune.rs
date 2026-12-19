@@ -1,6 +1,6 @@
 //! Auto-tune ("Auto-tune for this PC"): detects CPU cores, RAM, GPU and
 //! available Media Foundation encoders once. From these specs it builds three
-//! ready-made profiles (Quality, Performance, Potato) that fit the PC.
+//! ready-made profiles (Quality, Balanced, Potato) that fit the PC.
 //!
 //! `detect()` uses Windows APIs, everything else is pure logic and is checked
 //! in the tests with synthetic system data.
@@ -233,39 +233,42 @@ fn make_profile(
     p
 }
 
-/// Builds the three profiles (Quality, Performance, Potato) that fit the PC.
+/// Builds the three profiles (Quality, Balanced, Potato) that fit the PC.
 /// All values (resolution, FPS, bitrate, encoder, quality, buffer) are set.
+///
+/// - Quality: source resolution, 60-120 fps, high bitrate, GPU encoder if available.
+/// - Balanced: near source resolution, 60 fps (30 fps if the CPU must encode),
+///   medium bitrate and quality.
+/// - Potato: lowest acceptable setting, at most 720p and 30 fps, low bitrate.
 pub fn profiles_for(sys: &SystemInfo, monitor_w: u32, monitor_h: u32) -> Profiles {
     let enc = encoder_for(sys);
     let hw = has_hw(sys);
     let cores = sys.cores.max(1);
     let ram = sys.ram_gb;
+    // "Near source": keep the source resolution up to 1080p, cap higher monitors to 1080p.
+    let near_source = if monitor_h <= 1080 { "source" } else { "1080p" };
 
-    // ---- Quality: the best the hardware can handle ----
+    // ---- Quality: packs on at resolution, FPS and bitrate ----
     let (q_res, q_fps, q_quality) = if is_strong(sys) {
-        ("source", 60, "high")
+        ("source", 120, "high")
     } else if is_mid(sys) {
-        ("1080p", 60, "high")
-    } else if hw && cores >= 4 && ram >= 7.5 {
-        ("1080p", 30, "medium")
+        ("source", 60, "high")
     } else if hw {
-        ("720p", 30, "low")
+        ("source", 60, "medium")
     } else if is_strong_cpu(sys) {
-        ("1080p", 30, "medium")
+        ("source", 60, "medium")
     } else if cores >= 4 && ram >= 7.5 {
-        ("720p", 30, "low")
+        ("1080p", 30, "low")
     } else {
-        ("480p", 30, "low")
+        ("720p", 30, "low")
     };
     let quality = make_profile(q_res, q_fps, q_quality, enc, monitor_w, monitor_h);
 
-    // ---- Performance: balanced load with 1080p when possible ----
-    let (p_res, p_fps, p_quality) = if is_strong(sys) {
-        ("1080p", 60, "medium")
-    } else if is_mid(sys) {
-        ("1080p", 60, "medium")
+    // ---- Balanced: good quality, FPS touched only a little ----
+    let (b_res, b_fps, b_quality) = if is_strong(sys) || is_mid(sys) {
+        (near_source, 60, "medium")
     } else if hw && cores >= 4 && ram >= 7.5 {
-        ("720p", 30, "low")
+        ("1080p", 60, "medium")
     } else if hw {
         ("720p", 30, "low")
     } else if is_strong_cpu(sys) {
@@ -273,32 +276,34 @@ pub fn profiles_for(sys: &SystemInfo, monitor_w: u32, monitor_h: u32) -> Profile
     } else if cores >= 4 && ram >= 7.5 {
         ("720p", 30, "low")
     } else {
-        ("480p", 30, "low")
+        ("540p", 30, "low")
     };
-    let performance = make_profile(p_res, p_fps, p_quality, enc, monitor_w, monitor_h);
+    let balanced = make_profile(b_res, b_fps, b_quality, enc, monitor_w, monitor_h);
 
-    // ---- Potato: as little load as possible ----
-    let (t_res, t_fps) = if cores < 4 || ram < 7.5 {
-        ("360p", 30)
+    // ---- Potato: the lowest acceptable setting ----
+    let t_res = if cores < 4 || ram < 7.5 {
+        "360p"
+    } else if hw || cores >= 8 {
+        "720p"
     } else {
-        ("480p", 30)
+        "540p"
     };
-    let potato = make_profile(t_res, t_fps, "low", enc, monitor_w, monitor_h);
+    let potato = make_profile(t_res, 30, "low", enc, monitor_w, monitor_h);
 
     Profiles {
         quality,
-        performance,
+        balanced,
         potato,
     }
 }
 
 /// Chooses the profile that fits the PC best: Quality on strong PCs,
-/// Performance on mid PCs and Potato on weak PCs.
+/// Balanced on mid PCs and Potato on weak PCs.
 pub fn recommend_profile(sys: &SystemInfo) -> &'static str {
     if is_strong(sys) {
         "quality"
     } else if is_mid(sys) || is_strong_cpu(sys) || (has_hw(sys) && sys.cores >= 4 && sys.ram_gb >= 7.5) {
-        "performance"
+        "balanced"
     } else {
         "potato"
     }
@@ -307,7 +312,7 @@ pub fn recommend_profile(sys: &SystemInfo) -> &'static str {
 pub fn profile_label(name: &str) -> &'static str {
     match name {
         "quality" => "Quality",
-        "performance" => "Performance",
+        "balanced" | "performance" => "Balanced",
         "potato" => "Potato",
         _ => "Custom",
     }
@@ -391,6 +396,19 @@ mod tests {
         }
     }
 
+    fn res_height(p: &TuningProfile, monitor_h: u32) -> u32 {
+        if p.resolution == "source" {
+            monitor_h
+        } else {
+            p.resolution
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse()
+                .unwrap()
+        }
+    }
+
     #[test]
     fn strong_pc_gets_quality_profile() {
         let s = sys(12, 32.0, 8.0, true, true);
@@ -398,26 +416,28 @@ mod tests {
         let (cfg, text) = recommend(&s, 2560, 1440, &Config::default());
         assert_eq!(cfg.active_profile, "quality");
         assert_eq!(cfg.resolution, "source");
-        assert_eq!(cfg.fps, 60);
+        assert!(cfg.fps >= 60);
         assert_eq!(cfg.quality, "high");
         assert_eq!(cfg.encoder, "hardware");
         assert!(cfg.bitrate_kbps >= 10_000);
         assert!(cfg.buffer_mb >= 64 && cfg.buffer_mb <= 1024);
         assert!(text.starts_with("Applied: Quality profile"));
-        assert!(text.contains("60 fps"));
+        assert!(text.contains("fps"));
     }
 
     #[test]
-    fn mid_pc_gets_performance_profile() {
+    fn mid_pc_gets_balanced_profile() {
         let s = sys(6, 16.0, 4.0, true, true);
-        assert_eq!(recommend_profile(&s), "performance");
+        assert_eq!(recommend_profile(&s), "balanced");
         let (cfg, text) = recommend(&s, 1920, 1080, &Config::default());
-        assert_eq!(cfg.active_profile, "performance");
-        assert_eq!(cfg.resolution, "1080p");
+        assert_eq!(cfg.active_profile, "balanced");
+        assert_eq!(cfg.resolution, "source");
         assert_eq!(cfg.fps, 60);
         assert_eq!(cfg.encoder, "hardware");
+        assert_eq!(cfg.quality, "medium");
         assert!(cfg.bitrate_kbps >= 5000 && cfg.bitrate_kbps <= 20_000);
-        assert!(text.starts_with("Applied: Performance profile"));
+        assert!(text.starts_with("Applied: Balanced profile"));
+        assert!(!text.contains("Performance"));
     }
 
     #[test]
@@ -437,37 +457,89 @@ mod tests {
 
     #[test]
     fn all_three_profiles_fit_the_specs() {
-        let strong = profiles_for(&sys(12, 32.0, 8.0, true, true), 2560, 1440);
-        assert_eq!(strong.quality.resolution, "source");
-        assert_eq!(strong.performance.resolution, "1080p");
-        assert_eq!(strong.potato.resolution, "480p");
-        assert!(strong.quality.bitrate_kbps > strong.performance.bitrate_kbps);
-        assert!(strong.performance.bitrate_kbps > strong.potato.bitrate_kbps);
-        assert!(strong.potato.fps <= strong.performance.fps);
-        for p in [&strong.quality, &strong.performance, &strong.potato] {
-            assert_eq!(p.encoder, "hardware");
-            assert!(p.bitrate_kbps >= MIN_BITRATE_KBPS && p.bitrate_kbps <= MAX_BITRATE_KBPS);
-            assert!(p.fps >= 15 && p.fps <= 120);
-            assert!(p.buffer_mb >= MIN_BUFFER_MB && p.buffer_mb <= MAX_BUFFER_MB);
+        for (s, mw, mh) in [
+            (sys(12, 32.0, 8.0, true, true), 2560, 1440),
+            (sys(6, 16.0, 4.0, true, true), 1920, 1080),
+            (sys(4, 8.0, 0.0, false, true), 1920, 1080),
+            (sys(8, 16.0, 0.0, false, false), 1920, 1080),
+            (sys(2, 4.0, 0.0, false, false), 1920, 1080),
+        ] {
+            let p = profiles_for(&s, mw, mh);
+            let hw = has_hw(&s);
+            // All three profiles are complete and valid.
+            for prof in [&p.quality, &p.balanced, &p.potato] {
+                assert!(!prof.resolution.is_empty());
+                assert!(prof.fps >= 15 && prof.fps <= 120);
+                assert!(prof.bitrate_kbps >= MIN_BITRATE_KBPS && prof.bitrate_kbps <= MAX_BITRATE_KBPS);
+                assert!(prof.buffer_mb >= MIN_BUFFER_MB && prof.buffer_mb <= MAX_BUFFER_MB);
+                assert_eq!(prof.encoder, if hw { "hardware" } else { "software" });
+                assert!(["low", "medium", "high", "ultra"].contains(&prof.quality.as_str()));
+            }
+            // Potato is the lowest acceptable: at most 720p and 30 fps.
+            assert!(res_height(&p.potato, mh) <= 720);
+            assert!(p.potato.fps <= 30);
+            assert_eq!(p.potato.quality, "low");
+            // Balanced sits between Quality and Potato.
+            assert!(p.balanced.bitrate_kbps >= p.potato.bitrate_kbps);
+            assert!(p.quality.bitrate_kbps >= p.balanced.bitrate_kbps);
+            assert!(p.quality.fps >= p.balanced.fps);
+            assert!(p.balanced.fps >= p.potato.fps);
+            assert!(res_height(&p.quality, mh) >= res_height(&p.balanced, mh));
+            assert!(res_height(&p.balanced, mh) >= res_height(&p.potato, mh));
         }
 
+        // Strong PC: Quality uses source and 120 fps, Balanced 60 fps.
+        let strong = profiles_for(&sys(12, 32.0, 8.0, true, true), 2560, 1440);
+        assert_eq!(strong.quality.resolution, "source");
+        assert!(strong.quality.fps >= 60);
+        assert_eq!(strong.quality.encoder, "hardware");
+        assert_eq!(strong.balanced.resolution, "1080p");
+        assert_eq!(strong.balanced.fps, 60);
+        assert_eq!(strong.balanced.quality, "medium");
+        assert_eq!(strong.potato.resolution, "720p");
+        assert_eq!(strong.potato.fps, 30);
+        assert!(strong.quality.bitrate_kbps > strong.balanced.bitrate_kbps);
+        assert!(strong.balanced.bitrate_kbps > strong.potato.bitrate_kbps);
+
+        // Mid PC: Quality source 60 fps, Balanced source 60 fps medium bitrate.
+        let mid = profiles_for(&sys(6, 16.0, 4.0, true, true), 1920, 1080);
+        assert_eq!(mid.quality.resolution, "source");
+        assert_eq!(mid.quality.fps, 60);
+        assert_eq!(mid.balanced.resolution, "source");
+        assert_eq!(mid.balanced.fps, 60);
+        assert!(mid.quality.bitrate_kbps > mid.balanced.bitrate_kbps);
+
+        // Weak PC: software encoder, Potato 360p 30 fps.
         let weak = profiles_for(&sys(2, 4.0, 0.0, false, false), 1920, 1080);
         assert_eq!(weak.quality.encoder, "software");
-        assert_eq!(weak.performance.encoder, "software");
+        assert_eq!(weak.balanced.encoder, "software");
         assert_eq!(weak.potato.resolution, "360p");
-        assert!(weak.potato.bitrate_kbps < weak.performance.bitrate_kbps);
-        assert!(weak.performance.bitrate_kbps <= weak.quality.bitrate_kbps);
+        assert_eq!(weak.potato.fps, 30);
     }
 
     #[test]
-    fn cpu_only_strong_pc_gets_1080p_profile() {
+    fn cpu_only_strong_pc_gets_balanced_profile() {
         let s = sys(8, 16.0, 0.0, false, false);
-        assert_eq!(recommend_profile(&s), "performance");
+        assert_eq!(recommend_profile(&s), "balanced");
         let p = profiles_for(&s, 1920, 1080);
-        assert_eq!(p.performance.resolution, "1080p");
-        assert_eq!(p.performance.encoder, "software");
-        assert_eq!(p.quality.resolution, "1080p");
-        assert_eq!(p.potato.resolution, "480p");
+        assert_eq!(p.quality.resolution, "source");
+        assert_eq!(p.quality.fps, 60);
+        assert_eq!(p.quality.encoder, "software");
+        assert_eq!(p.balanced.resolution, "1080p");
+        assert_eq!(p.balanced.fps, 30);
+        assert_eq!(p.balanced.encoder, "software");
+        assert_eq!(p.potato.resolution, "720p");
+        assert_eq!(p.potato.fps, 30);
+    }
+
+    #[test]
+    fn legacy_performance_profile_maps_to_balanced() {
+        let mut c = Config::default();
+        c.active_profile = "performance".into();
+        c.sanitize();
+        assert_eq!(c.active_profile, "balanced");
+        assert!(c.profiles.get("balanced").is_some());
+        assert_eq!(profile_label("performance"), "Balanced");
     }
 
     #[test]
@@ -475,12 +547,12 @@ mod tests {
         let mut base = Config::default();
         base.clip_seconds = 45;
         base.audio_bitrate_kbps = 256;
-        base.save_dir = "D:\\\\Clips".into();
+        base.save_dir = "D:\\Clips".into();
         base.toast = false;
         let (cfg, _) = recommend(&sys(8, 16.0, 4.0, true, true), 1920, 1080, &base);
         assert_eq!(cfg.clip_seconds, 45);
         assert_eq!(cfg.audio_bitrate_kbps, 256);
-        assert_eq!(cfg.save_dir, "D:\\\\Clips");
+        assert_eq!(cfg.save_dir, "D:\\Clips");
         assert!(!cfg.toast);
     }
 }

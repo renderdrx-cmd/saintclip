@@ -31,7 +31,7 @@ pub const MIN_FPS: u32 = 15;
 pub const MAX_FPS: u32 = 120;
 
 /// One tuning profile: every value that affects recording load and quality.
-/// `profile` in the config is one of "quality" | "performance" | "potato" | "custom".
+/// `profile` in the config is one of "quality" | "balanced" | "potato" | "custom".
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct TuningProfile {
@@ -89,7 +89,7 @@ impl TuningProfile {
 #[serde(default)]
 pub struct Profiles {
     pub quality: TuningProfile,
-    pub performance: TuningProfile,
+    pub balanced: TuningProfile,
     pub potato: TuningProfile,
 }
 
@@ -97,14 +97,14 @@ impl Default for Profiles {
     fn default() -> Self {
         Self {
             quality: TuningProfile {
-                resolution: "1080p".to_string(),
-                fps: 60,
-                bitrate_kbps: 16_000,
+                resolution: "source".to_string(),
+                fps: 120,
+                bitrate_kbps: 24_000,
                 encoder: "auto".to_string(),
                 quality: "high".to_string(),
                 buffer_mb: DEFAULT_BUFFER_MB,
             },
-            performance: TuningProfile {
+            balanced: TuningProfile {
                 resolution: "1080p".to_string(),
                 fps: 60,
                 bitrate_kbps: 8000,
@@ -113,7 +113,7 @@ impl Default for Profiles {
                 buffer_mb: DEFAULT_BUFFER_MB,
             },
             potato: TuningProfile {
-                resolution: "480p".to_string(),
+                resolution: "720p".to_string(),
                 fps: 30,
                 bitrate_kbps: 1500,
                 encoder: "auto".to_string(),
@@ -128,7 +128,7 @@ impl Profiles {
     pub fn get(&self, name: &str) -> Option<&TuningProfile> {
         match name {
             "quality" => Some(&self.quality),
-            "performance" => Some(&self.performance),
+            "balanced" | "performance" => Some(&self.balanced),
             "potato" => Some(&self.potato),
             _ => None,
         }
@@ -137,7 +137,7 @@ impl Profiles {
     pub fn all_mut(&mut self) -> [&mut TuningProfile; 3] {
         [
             &mut self.quality,
-            &mut self.performance,
+            &mut self.balanced,
             &mut self.potato,
         ]
     }
@@ -205,7 +205,7 @@ pub struct Config {
     pub encoder: String,
     /// "low" | "medium" | "high" | "ultra"
     pub quality: String,
-    /// "quality" | "performance" | "potato" | "custom"
+    /// "quality" | "balanced" | "potato" | "custom"
     pub active_profile: String,
     /// Profiles that fit this PC (generated from the detected specs).
     pub profiles: Profiles,
@@ -393,9 +393,13 @@ impl Config {
             p.sanitize();
         }
         self.active_profile = self.active_profile.trim().to_ascii_lowercase();
+        // Old configs used "performance"; it is now called "balanced".
+        if self.active_profile == "performance" {
+            self.active_profile = "balanced".to_string();
+        }
         if !matches!(
             self.active_profile.as_str(),
-            "quality" | "performance" | "potato" | "custom"
+            "quality" | "balanced" | "potato" | "custom"
         ) {
             self.active_profile = "custom".to_string();
         }

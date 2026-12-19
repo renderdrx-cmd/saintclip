@@ -715,7 +715,7 @@ fn build_recording(b: &mut Builder, app: &super::App) {
         "Profile",
         vec![
             ("quality", "Quality"),
-            ("performance", "Performance"),
+            ("balanced", "Balanced"),
             ("potato", "Potato"),
             ("custom", "Custom"),
         ],
@@ -767,7 +767,7 @@ fn build_recording(b: &mut Builder, app: &super::App) {
     if let Some(status) = &app.auto_status {
         b.text(status);
     } else {
-        b.text("Detects your PC and applies the profile that fits best (Quality, Performance or Potato).");
+        b.text("Detects your PC and applies the profile that fits best (Quality, Balanced or Potato).");
     }
 
     // ---------------- Audio ----------------
