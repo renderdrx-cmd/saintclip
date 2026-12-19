@@ -37,7 +37,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
     MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_PD_DURATION, MF_SOURCE_READERF_ENDOFSTREAM,
     MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
-    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+    MF_SOURCE_READER_FIRST_AUDIO_STREAM,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MFSTARTUP_FULL, MF_VERSION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -277,15 +277,28 @@ unsafe fn create_d3d_device() -> Result<ID3D11Device> {
     device.ok_or_else(|| anyhow!("D3D11Device fehlt"))
 }
 
+/// Haelt D3D11-Geraet und DXGI-Geraetemanager am Leben, solange der Reader
+/// fuer Hardware-Decode benutzt wird.
+struct ReaderKeep {
+    _device: Option<ID3D11Device>,
+    _manager: Option<IMFDXGIDeviceManager>,
+}
+
 /// Erzeugt einen Quell-Reader fuer den Videostream. Mit `with_d3d` wird ein
-/// D3D11-Geraetemanager gesetzt (Hardware-Decode) und fortgeschrittene
-/// Videoverarbeitung aktiviert; Ausgabe ist RGB32 im Systemspeicher.
-unsafe fn create_video_reader(path: &Path, with_d3d: bool) -> Result<(IMFSourceReader, bool)> {
+/// D3D11-Geraetemanager gesetzt (Hardware-Decode); Ausgabe ist RGB32 im
+/// Systemspeicher.
+unsafe fn create_video_reader(
+    path: &Path,
+    with_d3d: bool,
+) -> Result<(IMFSourceReader, bool, ReaderKeep)> {
     let url = wide(&path.to_string_lossy());
     let mut attrs_opt: Option<IMFAttributes> = None;
     MFCreateAttributes(&mut attrs_opt, 4)?;
     let attrs = attrs_opt.ok_or_else(|| anyhow!("Attribute fehlen"))?;
-    let _ = attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+    // Nur EIN Flag setzen: ENABLE_VIDEO_PROCESSING und
+    // ENABLE_ADVANCED_VIDEO_PROCESSING zusammen lassen
+    // MFCreateSourceReaderFromURL mit 0x80070057 scheitern. Das Advanced-Flag
+    // allein macht die Skalierung auf die Zielgroesse (RGB32).
     let _ = attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1);
     let mut hw = false;
     let mut _device_keep: Option<ID3D11Device> = None;
@@ -319,7 +332,14 @@ unsafe fn create_video_reader(path: &Path, with_d3d: bool) -> Result<(IMFSourceR
     reader
         .SetCurrentMediaType(VIDEO_STREAM, None, &mt)
         .context("RGB32-Ausgabe konnte nicht gesetzt werden")?;
-    Ok((reader, hw))
+    Ok((
+        reader,
+        hw,
+        ReaderKeep {
+            _device: _device_keep,
+            _manager: _manager_keep,
+        },
+    ))
 }
 
 /// Liest die aktuelle Bildgroesse des Videostreams.
@@ -641,6 +661,7 @@ enum Flow {
 
 struct Worker {
     reader: IMFSourceReader,
+    _keep: ReaderKeep,
     vw: u32,
     vh: u32,
     notify: HWND,
@@ -956,6 +977,53 @@ impl Worker {
     }
 }
 
+/// Eine geoeffnete Datei: Videoreader, Groesse, Dauer, Ton und erstes Bild.
+struct Session {
+    reader: IMFSourceReader,
+    keep: ReaderKeep,
+    vw: u32,
+    vh: u32,
+    duration: f64,
+    pcm: Option<PcmInfo>,
+    hw: bool,
+    first: Option<PlayerFrame>,
+}
+
+/// Oeffnet die Datei komplett (Video, Dauer, Ton, erstes Bild). Jeder Fehler
+/// hier fuehrt im Aufrufer zum Software-Fallback.
+unsafe fn open_session(path: &Path, with_d3d: bool) -> Result<Session> {
+    let (reader, hw, keep) = create_video_reader(path, with_d3d)?;
+    let (vw, vh) = video_dimensions(&reader)?;
+    let duration = match reader.GetPresentationAttribute(u32::MAX, &MF_PD_DURATION) {
+        Ok(pv) => {
+            let raw = *pv.as_raw();
+            let v = raw.Anonymous.Anonymous.Anonymous.uhVal;
+            v as f64 / 10_000_000.0
+        }
+        Err(_) => 0.0,
+    };
+    let pcm = load_audio(path);
+    let first = match read_video_frame(&reader, vw, vh)? {
+        Some((_, bgra)) => Some(PlayerFrame {
+            seq: 0,
+            width: vw,
+            height: vh,
+            bgra,
+        }),
+        None => None,
+    };
+    Ok(Session {
+        reader,
+        keep,
+        vw,
+        vh,
+        duration,
+        pcm,
+        hw,
+        first,
+    })
+}
+
 fn worker_main(
     path: PathBuf,
     notify: HWND,
@@ -975,43 +1043,28 @@ fn worker_main(
         return;
     }
 
-    let opened = (|| -> Result<(IMFSourceReader, u32, u32, f64, Option<PcmInfo>, bool, Option<PlayerFrame>)> {
-        let (reader, hw) = match unsafe { create_video_reader(&path, true) } {
-            Ok(r) => r,
-            Err(e) => {
-                log::warn(&format!(
-                    "Player: Hardware-Decode nicht verfuegbar ({e:#}); Fallback Software."
-                ));
-                unsafe { create_video_reader(&path, false)? }
-            }
-        };
-        let (vw, vh) = unsafe { video_dimensions(&reader)? };
-        let duration = unsafe {
-            match reader.GetPresentationAttribute(u32::MAX, &MF_PD_DURATION) {
-                Ok(pv) => {
-                    let raw = *pv.as_raw();
-                    let v = raw.Anonymous.Anonymous.Anonymous.uhVal;
-                    v as f64 / 10_000_000.0
-                }
-                Err(_) => 0.0,
-            }
-        };
-        let pcm = unsafe { load_audio(&path) };
-        let first = unsafe {
-            match read_video_frame(&reader, vw, vh)? {
-                Some((_, bgra)) => Some(PlayerFrame {
-                    seq: 0,
-                    width: vw,
-                    height: vh,
-                    bgra,
-                }),
-                None => None,
-            }
-        };
-        Ok((reader, vw, vh, duration, pcm, hw, first))
-    })();
+    // Erst Hardware-Decode versuchen; jeder Fehler (Reader, Media-Type, erstes
+    // Bild) faellt sauber auf Software-Decode zurueck statt abzubrechen.
+    let opened = match unsafe { open_session(&path, true) } {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            log::warn(&format!(
+                "Player: Hardware-Decode nicht verfuegbar ({e:#}); Fallback Software."
+            ));
+            unsafe { open_session(&path, false) }
+        }
+    };
 
-    let (reader, vw, vh, duration, pcm, hw, first) = match opened {
+    let Session {
+        reader,
+        keep,
+        vw,
+        vh,
+        duration,
+        pcm,
+        hw,
+        first,
+    } = match opened {
         Ok(v) => v,
         Err(e) => {
             let _ = init_tx.send(Err(e));
@@ -1037,6 +1090,7 @@ fn worker_main(
 
     let mut worker = Worker {
         reader,
+        _keep: keep,
         vw,
         vh,
         notify,

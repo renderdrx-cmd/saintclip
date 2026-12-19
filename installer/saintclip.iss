@@ -64,12 +64,27 @@ const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   RunValue = 'saintclip';
 
+var
+  PrevAutostart: Boolean;
+
+// Ganz am Anfang (vor dem Deinstallieren einer alten Version) den bisherigen
+// Autostart-Zustand merken. Der alte Deinstaller entfernt den Run-Eintrag.
+function InitializeSetup(): Boolean;
+var
+  Existing: String;
+begin
+  PrevAutostart := RegQueryStringValue(HKEY_CURRENT_USER, RunKey, RunValue, Existing)
+    and (Existing <> '');
+  Result := True;
+end;
+
 // Autostart-Eintrag (HKCU, kein Admin) passend zur Aufgabe setzen oder loeschen.
+// Nach einem Update bleibt Autostart an, wenn er vorher an war.
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
-    if WizardIsTaskSelected('autostart') then
+    if WizardIsTaskSelected('autostart') or PrevAutostart then
       RegWriteStringValue(HKEY_CURRENT_USER, RunKey, RunValue,
         '"' + ExpandConstant('{app}\saintclip.exe') + '" --tray')
     else

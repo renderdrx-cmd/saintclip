@@ -130,7 +130,8 @@ fn exe_of_pid(pid: u32) -> Option<String> {
 }
 
 /// Vordergrundfenster im Vollbild, das nicht dem Explorer/Desktop gehoert.
-fn foreground_fullscreen() -> Option<String> {
+/// Wird auch fuer den Fenster-Capture-Fallback bei exklusivem Fullscreen genutzt.
+pub fn foreground_fullscreen_window() -> Option<HWND> {
     unsafe {
         let hwnd: HWND = GetForegroundWindow();
         if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() {
@@ -174,7 +175,19 @@ fn foreground_fullscreen() -> Option<String> {
         if exe.eq_ignore_ascii_case("explorer.exe") {
             return None;
         }
-        Some(exe)
+        Some(hwnd)
+    }
+}
+
+fn foreground_fullscreen() -> Option<String> {
+    let hwnd = foreground_fullscreen_window()?;
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        exe_of_pid(pid)
     }
 }
 
