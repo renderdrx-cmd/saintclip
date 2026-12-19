@@ -23,6 +23,7 @@ use crate::log;
 use crate::storage;
 use crate::thumbs;
 use anyhow::{anyhow, bail, Context, Result};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
@@ -348,16 +349,28 @@ fn start_audio_state(
     let mut microphone_label = None;
     let pipeline = match start_audio(config, pcm_tx.clone(), volumes, stats.clone()) {
         Ok(p) => {
-            let label = match &p.microphone_label {
-                Some(mic) => format!("PC audio ({}) + microphone ({})", p.system_label, mic),
-                None => format!("PC audio ({})", p.system_label),
+            let pc_text = if p.system_retrying {
+                format!("{} (retrying)", p.system_label)
+            } else {
+                p.system_label.clone()
             };
+            let mic_text = match &p.microphone_label {
+                Some(mic) => format!("microphone ({mic})"),
+                None if p.microphone_retrying => "microphone (retrying)".to_string(),
+                None => "microphone off".to_string(),
+            };
+            let label = format!("PC audio ({pc_text}) + {mic_text}");
             log::info(&format!(
-                "Audio sources: PC audio=yes ({}), microphone={}",
-                p.system_label,
+                "Audio sources: PC audio={}, microphone={}",
+                if p.system_retrying {
+                    format!("no (retrying; {})", p.system_label)
+                } else {
+                    format!("yes ({})", p.system_label)
+                },
                 match &p.microphone_label {
                     Some(mic) => format!("yes ({mic})"),
-                    None => "no (off in the configuration or not available)".to_string(),
+                    None if p.microphone_retrying => "no (retrying)".to_string(),
+                    None => "no (off in the configuration)".to_string(),
                 }
             ));
             log::info(&format!("Audio ready: {label}"));
@@ -440,6 +453,7 @@ fn run_engine(
     let mut last_game: Option<String> = None;
     let mut next_game_check = Instant::now() + Duration::from_secs(5);
     let mut avc: Option<AvcConfig> = None;
+    let mut pending_saves: VecDeque<(Option<u32>, Instant)> = VecDeque::new();
     let mut shutting_down = false;
     // State of the per-game override scene: "off" | "session" | "clips".
     let mut scene: String;
@@ -733,20 +747,64 @@ fn run_engine(
             }
         }
 
-        let event = if needs_game_check(&config) {
-            let wait = next_game_check
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(20));
-            match rx.recv_timeout(wait) {
+        // A save requested while the encoder restarts waits briefly for the
+        // new pipeline and its first keyframe instead of failing silently.
+        if let Some((seconds, deadline)) = pending_saves.front().copied() {
+            if !config.clips_enabled {
+                pending_saves.pop_front();
+                set_status(status, |s| {
+                    s.message = "Clip capture is turned off.".to_string();
+                });
+            } else if let Some(v) = video.as_ref() {
+                let secs = seconds.unwrap_or(config.clip_seconds);
+                let ready = avc.is_some()
+                    && video_ring
+                        .find_clip(secs as i64 * 10_000_000)
+                        .is_some();
+                if ready || Instant::now() >= deadline {
+                    pending_saves.pop_front();
+                    handle_save(
+                        &config,
+                        &video_ring,
+                        &audio_ring,
+                        avc.as_ref(),
+                        v.width,
+                        v.height,
+                        audio.as_ref(),
+                        status,
+                        secs,
+                        &shot,
+                    );
+                }
+            } else if paused || Instant::now() >= deadline {
+                pending_saves.pop_front();
+                set_status(status, |s| {
+                    s.message = "Cannot save: capture is paused.".to_string();
+                });
+            }
+        }
+
+        let wait = if !pending_saves.is_empty() {
+            Some(Duration::from_millis(25))
+        } else if needs_game_check(&config) {
+            Some(
+                next_game_check
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(20)),
+            )
+        } else {
+            None
+        };
+        let event = match wait {
+            Some(wait) => match rx.recv_timeout(wait) {
                 Ok(ev) => ev,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => break,
-            }
-        } else {
-            match rx.recv() {
+            },
+            None => match rx.recv() {
                 Ok(ev) => ev,
                 Err(_) => break,
-            }
+            },
         };
         match event {
             EngineEvent::VideoReady {
@@ -893,18 +951,36 @@ fn run_engine(
                     });
                 } else if let Some(v) = video.as_ref() {
                     let secs = seconds.unwrap_or(config.clip_seconds);
-                    handle_save(
-                        &config,
-                        &video_ring,
-                        &audio_ring,
-                        avc.as_ref(),
-                        v.width,
-                        v.height,
-                        audio.as_ref(),
-                        status,
-                        secs,
-                        &shot,
-                    );
+                    let ready = avc.is_some()
+                        && video_ring
+                            .find_clip(secs as i64 * 10_000_000)
+                            .is_some();
+                    if ready {
+                        handle_save(
+                            &config,
+                            &video_ring,
+                            &audio_ring,
+                            avc.as_ref(),
+                            v.width,
+                            v.height,
+                            audio.as_ref(),
+                            status,
+                            secs,
+                            &shot,
+                        );
+                    } else {
+                        if pending_saves.is_empty() {
+                            log::info("Waiting for encoder restart before recording");
+                            set_status(status, |s| {
+                                s.message =
+                                    "Waiting for encoder restart before recording ...".to_string();
+                            });
+                        }
+                        pending_saves.push_back((
+                            seconds,
+                            Instant::now() + Duration::from_millis(2000),
+                        ));
+                    }
                 } else {
                     set_status(status, |s| {
                         s.message = "Cannot save: capture is paused.".to_string();
@@ -1333,6 +1409,7 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
     let shot = video.shot.clone();
     video.stop();
     audio.stop();
+    let no_audio = audio_samples.is_empty();
     let result = (|| -> Result<(PathBuf, f64)> {
         let avc = avc.ok_or_else(|| anyhow!("no video data yet (SPS/PPS missing)"))?;
         if video_samples.is_empty() {
@@ -1387,6 +1464,12 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
                 secs,
                 std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as f64 / (1024.0 * 1024.0)
             ));
+            if no_audio {
+                log::warn(&format!(
+                    "Long recording saved with no audio: no audio track in {}.",
+                    path.display()
+                ));
+            }
             set_status(status, |s| {
                 s.last_clip = Some(path.clone());
                 s.clip_count = s.clip_count.saturating_add(1);
@@ -1485,7 +1568,7 @@ fn handle_save(
             let mic_label = audio.and_then(|a| a.microphone_label.as_deref());
             if audio_count == 0 {
                 log::warn(&format!(
-                    "Audio track in the clip: NO (no AAC packets in the time window). PC audio: {}, microphone: {}",
+                    "Clip saved with no audio: audio track in the clip: NO (no AAC packets in the time window). PC audio: {}, microphone: {}",
                     match system_label {
                         Some(l) => format!("yes ({l})"),
                         None => "no".to_string(),

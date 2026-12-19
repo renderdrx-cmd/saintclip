@@ -2027,11 +2027,30 @@ impl Renderer {
             true,
             s,
         )?;
-        // Tags of the open clip as subtle gray chips.
+        // Small "no audio" hint and tags of the open clip as subtle gray chips.
+        let px = move |v: f32| v * s;
+        let mut tx = p.tags.x;
+        if !snap.has_audio {
+            let label = "no audio";
+            let tw = px(16.0) + label.chars().count() as f32 * px(6.0);
+            let r = Rect::new(tx, p.tags.y, tw, p.tags.h);
+            self.fill_round(r, 11.0 * s, t.line, 1.0)?;
+            self.text(
+                label,
+                r,
+                10.5,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                t.secondary,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+                true,
+                s,
+            )?;
+            tx += tw + px(5.0);
+        }
         if let Some(c) = clip {
-            let px = move |v: f32| v * s;
             let tags = app.clip_tags(&c.path);
-            let mut tx = p.tags.x;
             for tag in tags.iter().take(12) {
                 let tw = px(16.0) + tag.chars().count() as f32 * px(6.0);
                 if tx + tw > p.tags.right() {
