@@ -176,7 +176,7 @@ fn parse_moov_duration(moov: &[u8]) -> Option<f64> {
             } else {
                 (
                     u32::from_be_bytes(p[12..16].try_into().ok()?) as u64,
-                    u32::from_be_bytes(p[16..20].try_into().ok() as u32 as u64),
+                    u32::from_be_bytes(p[16..20].try_into().ok()?) as u64,
                 )
             };
             if timescale == 0 || duration == 0 || duration == u32::MAX as u64 {
