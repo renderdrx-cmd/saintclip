@@ -1,0 +1,17 @@
+name: apply-audio-patch
+on: push
+permissions:
+  contents: write
+jobs:
+  apply:
+    if: github.ref == 'refs/heads/fix/audio-reinit'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 apply_audio_patch.py
+      - run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add src/audio.rs
+          git commit -m "Patch: reinitialize audio devices"
+          git push
