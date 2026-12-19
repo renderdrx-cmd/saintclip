@@ -6,6 +6,7 @@ mod draw;
 mod layout;
 
 use crate::audio::list_microphones;
+use crate::autostart;
 use crate::autotune;
 use crate::capture::{self, MonitorInfo};
 use crate::config::{
@@ -50,6 +51,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const HOTKEY_ID: i32 = 1;
 const TIMER_ID: usize = 1;
+/// Nachricht an die laufende Instanz: Fenster nach vorn holen.
+pub const WM_SHOW_FROM_SECOND: u32 = WM_APP + 2;
 const WINDOW_CLASS_NAME: PCWSTR = w!("SaintclipMainWindow");
 const WINDOW_TITLE: PCWSTR = w!("saintclip");
 const LOGICAL_WIDTH: f32 = 560.0;
@@ -128,6 +131,7 @@ pub struct App {
     hotkey: Hotkey,
     hotkey_ok: bool,
     hotkey_capture: bool,
+    autostart: bool,
     taskbar_created_msg: u32,
     icon: HICON,
     tick: u32,
@@ -1033,6 +1037,26 @@ impl App {
                 return;
             }
         }
+        for seg in &a.autostart_mode {
+            if seg.rect.contains(x, y) {
+                let on = seg.value == "on";
+                if on == self.autostart {
+                    return;
+                }
+                match autostart::set_enabled(on) {
+                    Ok(()) => {
+                        self.autostart = autostart::is_enabled();
+                        self.notice = None;
+                        self.invalidate();
+                    }
+                    Err(e) => {
+                        self.autostart = autostart::is_enabled();
+                        self.set_notice(format!("Autostart konnte nicht geändert werden: {e}"));
+                    }
+                }
+                return;
+            }
+        }
     }
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
@@ -1321,6 +1345,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             app.on_mouse_wheel(delta);
             LRESULT(0)
         }
+        WM_SHOW_FROM_SECOND => {
+            app.show_window();
+            LRESULT(0)
+        }
         WM_TRAYICON => {
             let ev = (lparam.0 & 0xFFFF) as u32;
             match ev {
@@ -1378,8 +1406,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
-/// Startet Engine und UI und laeuft bis zum Beenden.
-pub fn run_ui(config: Config, startup_warning: Option<String>) -> Result<()> {
+/// Startet Engine und UI und laeuft bis zum Beenden. `tray_only` (Autostart
+/// mit `--tray`) laesst das Fenster verborgen; Tray und Hotkey sind aktiv.
+pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) -> Result<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
@@ -1424,6 +1453,7 @@ pub fn run_ui(config: Config, startup_warning: Option<String>) -> Result<()> {
         hotkey: config.hotkey_combo(),
         hotkey_ok: false,
         hotkey_capture: false,
+        autostart: autostart::is_enabled(),
         taskbar_created_msg: taskbar_msg,
         icon: window_icon,
         tick: 0,
@@ -1548,8 +1578,12 @@ pub fn run_ui(config: Config, startup_warning: Option<String>) -> Result<()> {
     }
 
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = UpdateWindow(hwnd);
+        if tray_only {
+            log::info("Autostart im Tray: Fenster bleibt verborgen, Tray-Icon und Hotkey sind aktiv.");
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = UpdateWindow(hwnd);
+        }
         let _ = SetTimer(hwnd, TIMER_ID, 200, None);
     }
     app.tick();

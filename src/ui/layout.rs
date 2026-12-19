@@ -91,6 +91,7 @@ pub struct AdvLayout {
     pub buffer_slider: Rect,
     pub toast_mode: Vec<Segment>,
     pub cursor_mode: Vec<Segment>,
+    pub autostart_mode: Vec<Segment>,
     pub message: Rect,
 }
 
@@ -296,7 +297,16 @@ pub fn compute(app: &App) -> Layout {
             4.0,
             &[("on", "Ein"), ("off", "Aus")],
         ),
-        message: Rect::new(px(28.0), cy(540.0), px(504.0), px(32.0)),
+        autostart_mode: segments(
+            s,
+            cx,
+            cy(534.0),
+            28.0,
+            60.0,
+            4.0,
+            &[("on", "Ein"), ("off", "Aus")],
+        ),
+        message: Rect::new(px(28.0), cy(576.0), px(504.0), px(38.0)),
     };
 
     let version = Rect::new(px(28.0), footer_y, px(60.0), px(22.0));

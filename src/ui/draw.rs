@@ -1245,6 +1245,15 @@ impl Renderer {
             s,
         )?;
 
+        label(534.0, "Start with Windows")?;
+        self.draw_segments(
+            &a.autostart_mode,
+            if app.autostart { "on" } else { "off" },
+            t,
+            mouse,
+            s,
+        )?;
+
         // Meldung / Hinweis
         let (msg, color) = if app.hotkey_capture {
             (

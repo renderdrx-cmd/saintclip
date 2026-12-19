@@ -45,6 +45,7 @@ Enthalten:
 | Puffergröße | Slider 64–1024 MB in 16er-Schritten | Ringpuffer-Limits sofort |
 | Hinweis beim Speichern | Toast Ein / Aus | sofort |
 | Mauszeiger aufnehmen | Ein / Aus | Video-Pipeline neu |
+| Start with Windows | Ein / Aus | setzt/löscht `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\saintclip` (`"…\saintclip.exe" --tray`) |
 
 Alle Regler wirken ohne Programmneustart. Es gibt daher keinen „Neustart nötig"-Hinweis; beim Ziehen von Bitrate, Audio-Bitrate und Puffer wird die Engine erst beim Loslassen benachrichtigt, damit nicht pro Pixel eine Pipeline neu startet. Cliplänge, Systemton und Mikrofonlautstärke gehen live an die Engine.
 
@@ -80,6 +81,29 @@ cargo build --release
 Ergebnis: `target\release\saintclip.exe`. Die EXE ist eigenständig (nur Windows-System-DLLs, keine weiteren Dateien nötig).
 
 Hinweis: `build.rs` bettet das Icon unter `assets/saintclip.ico` (monochrom) nur dann in die EXE ein, wenn der Build auf Windows läuft. Bei Cross-Builds wird dieser Schritt übersprungen; Tray- und Fenstericon werden zur Laufzeit gezeichnet.
+
+## Installer und Autostart
+
+Werkzeug: **Inno Setup 6** (oder 7). Installation auf dem PC per winget:
+
+```powershell
+winget install --id JRSoftware.InnoSetup -e -s winget --scope user
+```
+
+Installer bauen (baut zuerst `saintclip.exe` im Release-Modus, Version aus `Cargo.toml`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
+```
+
+Ergebnis: `dist\saintclip-0.1.0-setup.exe`. Mit `-SkipBuild` wird das vorhandene `target\release\saintclip.exe` eingepackt.
+
+- **Ort:** Per-User-Installation ohne Admin nach `%LOCALAPPDATA%\Programs\saintclip`.
+- **Verknüpfungen:** Startmenü-Eintrag `saintclip` (mit Icon, dadurch in der Windows-Suche), Desktop-Verknüpfung optional.
+- **Startverhalten:** Checkbox „Beim Windows-Start im Tray starten“ (standardmäßig an) schreibt `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\saintclip` mit `"<Pfad>\saintclip.exe" --tray`. Kein Dienst, keine Admin-Rechte. Schalter „Start with Windows“ im Advanced Mode ändert denselben Eintrag.
+- **Start mit `--tray`:** kein Fenster, nur Tray-Icon, Hotkey und Aufnahme laufen. Doppelklick auf die App zeigt das Fenster.
+- **Einzelinstanz:** Ein zweiter Start erzeugt kein zweites Tray-Icon und keine zweite Aufnahme; er holt das Fenster der laufenden Instanz nach vorn (bei `--tray` beendet er sich still).
+- **Deinstallieren:** entfernt Programm, Verknüpfungen und Autostart-Eintrag aus „Apps & Features“. `%APPDATA%\saintclip\config.json` und die Clips in `%USERPROFILE%\Videos\saintclip` bleiben erhalten.
 
 ### Cross-Check unter Linux (ohne Windows)
 
@@ -184,7 +208,7 @@ Nicht ausgeführt (Windows-Laufzeit): Direct2D-Zeichnung, Theme-Umschaltung, Mau
 - [ ] Mikrofon-Dropdown: Geräte werden gelistet („Aus", „Standardgerät", USB/Headset), Wechsel ohne Neustart, „Aus" deaktiviert Regler; Mikrofon- und Systemton-Lautstärke live (0–200 %, 5-%-Schritte), Systemton immer hörbar, Audio im Clip korrekt gemischt
 - [ ] „PC einrichten": Ausgabe-Satz passt zu den erkannten Werten, Einstellungen landen in `config.json`, Aufnahme läuft danach ohne Neustart mit neuem Encoder/neuer Auflösung; auf schwachem PC Software-Encoder prüfen (Log)
 - [ ] Advanced Mode: Klick auf „v0.1" und Shift+Klick aufs Logo; alle Segmente/Slider; Auflösung, FPS, Bitrate (Auto → Manuell per Klick), Qualität, Encoder, Hotkey, Monitor, Audio-Bitrate, Puffergröße, Toast, Mauszeiger jeweils live
-- [ ] Hotkey-Eingabe: F9, Ctrl+Shift+F9, Alt+…, Esc/Abbruch, bereits belegte Kombination, danach alten Hotkey wieder aktiv; während der Eingabe ist der Hotkey abgemeldet
+- [ ] Hotkey-Eingabe: F9, Ctrl+Shift+F9, Esc/Abbruch, bereits belegte Kombination, danach alten Hotkey wieder aktiv; während der Eingabe ist der Hotkey abgemeldet
 - [ ] Monitor-Dropdown auf Multimonitor: Auswahl, Aufnahme des richtigen Monitors, primärer Marker; Verhalten, wenn ein Monitor getrennt wird
 - [ ] Toast: erscheint ~2 s unten rechts, ohne Fokus zu klauen (auch über Spielen/Vollbild), verschwindet; im Advanced Mode abschaltbar; nach Neustart weiter aus
 - [ ] Persistenz: alle Einstellungen in `config.json`, nach „Beenden" und Neustart erhalten; Konfiguration aus Stück 1 ohne neue Felder wird ergänzt
