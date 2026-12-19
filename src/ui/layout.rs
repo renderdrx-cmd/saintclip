@@ -45,8 +45,46 @@ pub struct ClipRowLayout {
     pub confirm_no: Rect,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuAction {
+    Microphone,
+    Monitor,
+    SaveDir,
+    Toast,
+    Hotkey,
+    Quality,
+    Advanced,
+}
+
+#[derive(Debug, Clone)]
+pub struct MenuEntry {
+    pub rect: Rect,
+    pub action: MenuAction,
+    pub label: &'static str,
+    pub value: String,
+}
+
+/// Aufgeklapptes Settings-Menue rechts oben.
+pub struct MenuLayout {
+    pub panel: Rect,
+    pub items: Vec<MenuEntry>,
+    pub separator_y: f32,
+}
+
+/// Grosse Abspielansicht eines Clips.
+pub struct PlayerLayout {
+    pub back: Rect,
+    pub title: Rect,
+    pub video: Rect,
+    pub play: Rect,
+    pub timeline: Rect,
+    pub time: Rect,
+    pub mute: Rect,
+}
+
 pub struct MainLayout {
     pub logo: Rect,
+    pub gear: Rect,
     pub status: Rect,
     pub subline: Rect,
     pub clip_button: Rect,
@@ -99,6 +137,8 @@ pub struct Layout {
     pub scale: f32,
     pub main: MainLayout,
     pub adv: AdvLayout,
+    pub menu: Option<MenuLayout>,
+    pub player: PlayerLayout,
     pub version: Rect,
     pub quit: Rect,
 }
@@ -178,7 +218,8 @@ pub fn compute(app: &App) -> Layout {
 
     let main = MainLayout {
         logo: Rect::new(px(28.0), px(15.0), px(120.0), px(28.0)),
-        status: Rect::new(px(300.0), px(15.0), px(232.0), px(28.0)),
+        gear: Rect::new(px(500.0), px(13.0), px(34.0), px(30.0)),
+        status: Rect::new(px(226.0), px(15.0), px(264.0), px(28.0)),
         subline: Rect::new(px(28.0), px(42.0), px(504.0), px(18.0)),
         clip_button: Rect::new(px(28.0), px(68.0), px(504.0), px(54.0)),
         message: Rect::new(px(28.0), px(130.0), px(504.0), px(18.0)),
@@ -309,6 +350,79 @@ pub fn compute(app: &App) -> Layout {
         message: Rect::new(px(28.0), cy(576.0), px(504.0), px(38.0)),
     };
 
+    // ---------------- Settings-Menue ----------------
+    let menu = if app.settings_open {
+        let item_h = px(32.0);
+        let panel_w = px(232.0);
+        let panel_x = w - px(24.0) - panel_w;
+        let panel_y = px(48.0);
+        let pad = px(6.0);
+        let rows: [(&'static str, MenuAction, String); 7] = [
+            ("Mikrofon", MenuAction::Microphone, app.microphone_label()),
+            ("Monitor", MenuAction::Monitor, app.selected_monitor_short()),
+            ("Speicherort", MenuAction::SaveDir, String::new()),
+            ("Toast", MenuAction::Toast, toast_position_label(&app.config).to_string()),
+            ("Hotkey", MenuAction::Hotkey, app.config.hotkey.clone()),
+            ("Qualität", MenuAction::Quality, quality_label(&app.config.quality).to_string()),
+            ("Advanced Mode", MenuAction::Advanced, String::new()),
+        ];
+        let sep_gap = px(9.0);
+        let n = rows.len();
+        let panel_h = pad * 2.0 + n as f32 * item_h + px(32.0) + sep_gap;
+        let panel = Rect::new(panel_x, panel_y, panel_w, panel_h);
+        let mut items = Vec::with_capacity(n);
+        let mut y = panel_y + pad;
+        let mut separator_y = 0.0;
+        for (label, action, value) in rows.into_iter() {
+            if action == MenuAction::Advanced {
+                separator_y = y + sep_gap * 0.5;
+                y += sep_gap;
+            }
+            items.push(MenuEntry {
+                rect: Rect::new(panel_x + pad, y, panel_w - pad * 2.0, item_h),
+                action,
+                label,
+                value,
+            });
+            y += item_h;
+        }
+        Some(MenuLayout {
+            panel,
+            items,
+            separator_y,
+        })
+    } else {
+        None
+    };
+
+    // ---------------- Abspielansicht ----------------
+    let pm = px(20.0);
+    let ctrl_y = h - px(68.0);
+    let ctrl_h = px(36.0);
+    let mute = Rect::new(w - pm - px(92.0), ctrl_y, px(92.0), ctrl_h);
+    let time = Rect::new(mute.x - px(8.0) - px(116.0), ctrl_y, px(116.0), ctrl_h);
+    let play = Rect::new(pm, ctrl_y, ctrl_h, ctrl_h);
+    let timeline = Rect::new(
+        play.right() + px(8.0),
+        ctrl_y,
+        (time.x - px(8.0) - (play.right() + px(8.0))).max(10.0),
+        ctrl_h,
+    );
+    let player = PlayerLayout {
+        back: Rect::new(pm, px(14.0), px(86.0), px(28.0)),
+        title: Rect::new(px(112.0), px(14.0), (w - px(112.0) - pm).max(10.0), px(28.0)),
+        video: Rect::new(
+            pm,
+            px(52.0),
+            (w - 2.0 * pm).max(10.0),
+            (ctrl_y - px(12.0) - px(52.0)).max(10.0),
+        ),
+        play,
+        timeline,
+        time,
+        mute,
+    };
+
     let version = Rect::new(px(28.0), footer_y, px(60.0), px(22.0));
     let quit = Rect::new(right - px(66.0), footer_y, px(66.0), px(22.0));
 
@@ -316,6 +430,8 @@ pub fn compute(app: &App) -> Layout {
         scale: s,
         main,
         adv,
+        menu,
+        player,
         version,
         quit,
     }
@@ -344,4 +460,26 @@ pub fn frac_u32(v: u32, min: u32, max: u32) -> f32 {
 
 pub fn clip_frac(v: u32) -> f32 {
     frac_u32(v, CLIP_MIN, CLIP_MAX)
+}
+
+/// Kurzer Text fuer die Toast-Einstellung (Menue und Untermenue).
+pub fn toast_position_label(cfg: &crate::config::Config) -> &'static str {
+    if !cfg.toast {
+        return "Aus";
+    }
+    match cfg.toast_position.as_str() {
+        "top_right" => "Rechts oben",
+        "top_left" => "Links oben",
+        "bottom_left" => "Links unten",
+        _ => "Rechts unten",
+    }
+}
+
+pub fn quality_label(q: &str) -> &'static str {
+    match q {
+        "low" => "Niedrig",
+        "medium" => "Mittel",
+        "ultra" => "Ultra",
+        _ => "Hoch",
+    }
 }

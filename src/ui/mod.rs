@@ -16,6 +16,7 @@ use crate::config::{
 use crate::engine::{start_engine, EngineHandle, SharedStatus, Status};
 use crate::gallery::{self, ClipEntry};
 use crate::log;
+use crate::player::{Player, PlayerFrame, WM_PLAYER_FRAME};
 use crate::theme::Theme;
 use crate::toast::Toast;
 use crate::tray::{
@@ -23,7 +24,7 @@ use crate::tray::{
 };
 use anyhow::{anyhow, Context, Result};
 use draw::Renderer;
-use layout::{compute, slider_fraction, Layout, Rect};
+use layout::{compute, slider_fraction, Layout, MenuAction, Rect};
 use std::ffi::c_void;
 use std::fs;
 use std::mem::size_of;
@@ -62,12 +63,15 @@ const LOGICAL_HEIGHT: f32 = 676.0;
 pub enum View {
     Main,
     Advanced,
+    Player,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopupKind {
     Microphone,
     Monitor,
+    Toast,
+    Quality,
 }
 
 pub struct PopupItem {
@@ -132,6 +136,11 @@ pub struct App {
     hotkey_ok: bool,
     hotkey_capture: bool,
     autostart: bool,
+    settings_open: bool,
+    player: Option<Player>,
+    player_path: Option<PathBuf>,
+    player_frame: Option<PlayerFrame>,
+    player_muted: bool,
     taskbar_created_msg: u32,
     icon: HICON,
     tick: u32,
@@ -425,7 +434,7 @@ impl App {
     fn current_mic_value(&self) -> String {
         let m = self.config.microphone.trim();
         if self.microphone_is_off() {
-            String::new()
+            "off".to_string()
         } else if m.eq_ignore_ascii_case("default") || m.eq_ignore_ascii_case("standard") {
             "default".to_string()
         } else if let Some(n) = self.mic_devices.iter().find(|n| n.eq_ignore_ascii_case(m)) {
@@ -460,24 +469,52 @@ impl App {
         }
     }
 
-    fn effective_monitor_index(&self) -> usize {
+    /// Aufnahmegroesse der aktuellen Monitorwahl (alle Monitore: Hauptmonitor-
+    /// Hoehe, Breiten skaliert und aufsummiert).
+    pub(crate) fn selected_monitor_size(&self) -> (u32, u32) {
         if self.monitors.is_empty() {
-            0
-        } else {
-            (self.config.monitor as usize).min(self.monitors.len() - 1)
+            return (1920, 1080);
         }
+        let even = |v: u32| (v & !1).max(2);
+        let primary_idx = self.monitors.iter().position(|m| m.primary).unwrap_or(0);
+        if self.config.monitor == capture::MONITOR_ALL {
+            let h = even(self.monitors[primary_idx].height);
+            let mut total: u64 = 0;
+            for m in &self.monitors {
+                let w = even(m.width);
+                let mh = even(m.height);
+                total += even(((w as u64 * h as u64 + (mh as u64) / 2) / mh as u64) as u32) as u64;
+            }
+            return (even(total.min(u32::MAX as u64) as u32), h);
+        }
+        let i = self.effective_monitor_index();
+        let m = &self.monitors[i];
+        (even(m.width), even(m.height))
     }
 
-    pub(crate) fn selected_monitor_size(&self) -> (u32, u32) {
-        self.monitors
-            .get(self.effective_monitor_index())
-            .map(|m| (m.width, m.height))
-            .unwrap_or((1920, 1080))
+    fn effective_monitor_index(&self) -> usize {
+        if self.monitors.is_empty() {
+            return 0;
+        }
+        if self.config.monitor >= 0 {
+            (self.config.monitor as usize).min(self.monitors.len() - 1)
+        } else if self.config.monitor == capture::MONITOR_ALL {
+            0
+        } else {
+            self.monitors.iter().position(|m| m.primary).unwrap_or(0)
+        }
     }
 
     pub(crate) fn selected_monitor_label(&self) -> String {
         if self.monitors.is_empty() {
             return "Kein Monitor gefunden".to_string();
+        }
+        let (w, h) = self.selected_monitor_size();
+        if self.config.monitor == capture::MONITOR_ALL {
+            return format!("Alle Monitore ({}) · {}×{}", self.monitors.len(), w, h);
+        }
+        if self.config.monitor < 0 {
+            return format!("Hauptmonitor · {}×{}", w, h);
         }
         let i = self.effective_monitor_index();
         let m = &self.monitors[i];
@@ -488,6 +525,17 @@ impl App {
             m.height,
             if m.primary { " · Primär" } else { "" }
         )
+    }
+
+    /// Kurzer Text fuer das Settings-Menue.
+    pub(crate) fn selected_monitor_short(&self) -> String {
+        if self.config.monitor == capture::MONITOR_ALL {
+            "Alle".to_string()
+        } else if self.config.monitor < 0 || self.monitors.is_empty() {
+            "Haupt".to_string()
+        } else {
+            format!("Monitor {}", self.effective_monitor_index() + 1)
+        }
     }
 
     fn build_popup(&mut self, kind: PopupKind, anchor: Rect, options: Vec<(String, String, bool)>) {
@@ -530,7 +578,7 @@ impl App {
         self.mic_devices = list_microphones();
         let current = self.current_mic_value();
         let mut options = vec![
-            ("Aus".to_string(), String::new(), current.is_empty()),
+            ("Aus".to_string(), "off".to_string(), current == "off"),
             (
                 "Standardgerät".to_string(),
                 "default".to_string(),
@@ -549,22 +597,29 @@ impl App {
             self.set_notice("Keine Monitore gefunden.");
             return;
         }
-        let eff = self.effective_monitor_index();
-        let options = self
-            .monitors
-            .iter()
-            .enumerate()
-            .map(|(i, m)| {
-                let label = format!(
-                    "Monitor {} · {}×{}{}",
-                    i + 1,
-                    m.width,
-                    m.height,
-                    if m.primary { " · Primär" } else { "" }
-                );
-                (label, i.to_string(), i == eff)
-            })
-            .collect();
+        let current = self.config.monitor;
+        let mut options = vec![
+            (
+                "Hauptmonitor".to_string(),
+                capture::MONITOR_PRIMARY.to_string(),
+                current == capture::MONITOR_PRIMARY,
+            ),
+            (
+                "Alle Monitore nebeneinander".to_string(),
+                capture::MONITOR_ALL.to_string(),
+                current == capture::MONITOR_ALL,
+            ),
+        ];
+        for (i, m) in self.monitors.iter().enumerate() {
+            let label = format!(
+                "Monitor {} · {}×{}{}",
+                i + 1,
+                m.width,
+                m.height,
+                if m.primary { " · Primär" } else { "" }
+            );
+            options.push((label, i.to_string(), current == i as i32));
+        }
         self.build_popup(PopupKind::Monitor, anchor, options);
     }
 
@@ -581,10 +636,21 @@ impl App {
             match popup.kind {
                 PopupKind::Microphone => self.apply_full(|c| c.microphone = value),
                 PopupKind::Monitor => {
-                    if let Ok(idx) = value.parse::<u32>() {
+                    if let Ok(idx) = value.parse::<i32>() {
                         self.apply_full(|c| c.monitor = idx);
                     }
                 }
+                PopupKind::Toast => {
+                    if value == "off" {
+                        self.apply_full(|c| c.toast = false);
+                    } else {
+                        self.apply_full(|c| {
+                            c.toast = true;
+                            c.toast_position = value;
+                        });
+                    }
+                }
+                PopupKind::Quality => self.apply_full(|c| c.quality = value),
             }
         }
         self.invalidate();
@@ -689,6 +755,19 @@ impl App {
 
     fn on_keydown(&mut self, vk: u32) {
         if !self.hotkey_capture {
+            if self.view == View::Player {
+                match vk {
+                    0x1B => self.close_player(), // Esc: zurueck zur Galerie
+                    0x20 => {
+                        // Leertaste: Play/Pause
+                        if let Some(p) = &self.player {
+                            p.toggle();
+                        }
+                        self.invalidate();
+                    }
+                    _ => {}
+                }
+            }
             return;
         }
         if vk == VK_ESCAPE.0 as u32 {
@@ -791,7 +870,7 @@ impl App {
         }
     }
 
-    fn handle_gallery_click(&mut self, l: &Layout, x: f32, y: f32, dbl: bool) {
+    fn handle_gallery_click(&mut self, l: &Layout, x: f32, y: f32, _dbl: bool) {
         let m = &l.main;
         if !m.gallery_area.contains(x, y) {
             return;
@@ -835,12 +914,6 @@ impl App {
             }
         }
 
-        if row.play.contains(x, y)
-            || (dbl && !row.explorer.contains(x, y) && !row.delete.contains(x, y))
-        {
-            self.open_path(&clip.path);
-            return;
-        }
         if row.explorer.contains(x, y) {
             self.reveal_in_explorer(&clip.path);
             return;
@@ -848,11 +921,136 @@ impl App {
         if row.delete.contains(x, y) {
             self.pending_delete = Some((clip.path.clone(), Instant::now()));
             self.invalidate();
+            return;
+        }
+        // Klick auf den Eintrag oder "Play": grosse Abspielansicht im Fenster.
+        self.open_player(&clip.path);
+    }
+
+    // ------------------------------------------------------------------
+    // Abspielansicht
+    // ------------------------------------------------------------------
+
+    fn open_player(&mut self, path: &Path) {
+        self.settings_open = false;
+        self.popup = None;
+        // Immer nur ein Decoder: eine offene Ansicht wird zuerst freigegeben.
+        self.player = None;
+        self.player_frame = None;
+        self.player_path = None;
+        match Player::open(path, self.hwnd, self.player_muted) {
+            Ok(player) => {
+                log::info(&format!("Abspielansicht geöffnet: {}", path.display()));
+                self.player_frame = player.take_frame();
+                self.player = Some(player);
+                self.player_path = Some(path.to_path_buf());
+                self.view = View::Player;
+                self.invalidate();
+            }
+            Err(e) => {
+                self.set_notice(format!("Abspielen nicht möglich: {e:#}"));
+            }
         }
     }
 
-    fn open_path(&mut self, path: &Path) {
-        self.shell_open(path);
+    fn close_player(&mut self) {
+        if self.player.take().is_some() {
+            log::info("Abspielansicht geschlossen; Decoder und Ton freigegeben.");
+        }
+        self.player_frame = None;
+        self.player_path = None;
+        if self.view == View::Player {
+            self.view = View::Main;
+        }
+        self.invalidate();
+    }
+
+    pub(crate) fn current_player_path(&self) -> &Option<PathBuf> {
+        &self.player_path
+    }
+
+    fn player_seek_to(&mut self, x: f32) {
+        let l = compute(self);
+        let frac = slider_fraction(l.player.timeline, self.scale, x);
+        if let Some(p) = &self.player {
+            p.seek(frac);
+        }
+        self.invalidate();
+    }
+
+    fn player_toggle_mute(&mut self) {
+        self.player_muted = !self.player_muted;
+        if let Some(p) = &self.player {
+            p.set_muted(self.player_muted);
+        }
+        self.invalidate();
+    }
+
+    fn player_toggle(&mut self) {
+        if let Some(p) = &self.player {
+            if p.snapshot().playing {
+                p.pause();
+            } else {
+                p.play();
+            }
+        }
+        self.invalidate();
+    }
+
+    // ------------------------------------------------------------------
+    // Settings-Menue
+    // ------------------------------------------------------------------
+
+    fn toggle_settings(&mut self) {
+        self.settings_open = !self.settings_open;
+        self.popup = None;
+        self.invalidate();
+    }
+
+    fn run_menu_action(&mut self, action: MenuAction, l: &Layout) {
+        let anchor = l.main.gear;
+        match action {
+            MenuAction::Microphone => self.open_mic_popup(anchor),
+            MenuAction::Monitor => self.open_monitor_popup(anchor),
+            MenuAction::SaveDir => {
+                if let Some(path) = self.choose_folder() {
+                    let text = path.to_string_lossy().into_owned();
+                    self.apply_full(|c| c.save_dir = text);
+                }
+            }
+            MenuAction::Toast => {
+                let cfg = &self.config;
+                let off = !cfg.toast;
+                let pos = cfg.toast_position.as_str();
+                let options = vec![
+                    ("Aus".to_string(), "off".to_string(), off),
+                    ("Rechts oben".to_string(), "top_right".to_string(), !off && pos == "top_right"),
+                    ("Links oben".to_string(), "top_left".to_string(), !off && pos == "top_left"),
+                    ("Links unten".to_string(), "bottom_left".to_string(), !off && pos == "bottom_left"),
+                    ("Rechts unten".to_string(), "bottom_right".to_string(), !off && pos == "bottom_right"),
+                ];
+                self.build_popup(PopupKind::Toast, anchor, options);
+            }
+            MenuAction::Hotkey => {
+                self.start_hotkey_capture();
+            }
+            MenuAction::Quality => {
+                let q = self.config.quality.as_str();
+                let options = vec![
+                    ("Niedrig".to_string(), "low".to_string(), q == "low"),
+                    ("Mittel".to_string(), "medium".to_string(), q == "medium"),
+                    ("Hoch".to_string(), "high".to_string(), q == "high"),
+                    ("Ultra".to_string(), "ultra".to_string(), q == "ultra"),
+                ];
+                self.build_popup(PopupKind::Quality, anchor, options);
+            }
+            MenuAction::Advanced => {
+                self.view = View::Advanced;
+                self.hotkey_capture = false;
+                self.pending_delete = None;
+                self.invalidate();
+            }
+        }
     }
 
     fn on_mouse_down(&mut self, x: f32, y: f32, shift: bool) {
@@ -862,6 +1060,48 @@ impl App {
             return;
         }
         let l = compute(self);
+
+        // Abspielansicht: eigene Bedienung, kein Rest der Hauptansicht.
+        if self.view == View::Player {
+            let p = &l.player;
+            if p.back.contains(x, y) {
+                self.close_player();
+            } else if p.play.contains(x, y) {
+                self.player_toggle();
+            } else if p.timeline.contains(x, y) {
+                self.player_seek_to(x);
+            } else if p.mute.contains(x, y) {
+                self.player_toggle_mute();
+            }
+            return;
+        }
+
+        // Settings-Menue
+        if self.settings_open {
+            if let Some(menu) = &l.menu {
+                if let Some(item) = menu.items.iter().find(|it| it.rect.contains(x, y)) {
+                    let action = item.action;
+                    self.settings_open = false;
+                    self.run_menu_action(action, &l);
+                    self.invalidate();
+                    return;
+                }
+                if menu.panel.contains(x, y) {
+                    return;
+                }
+            }
+            self.settings_open = false;
+            if l.main.gear.contains(x, y) {
+                self.invalidate();
+                return;
+            }
+            self.invalidate();
+            return;
+        }
+        if self.view == View::Main && l.main.gear.contains(x, y) {
+            self.toggle_settings();
+            return;
+        }
 
         // Shift+Klick auf das Logo oeffnet/schliesst den erweiterten Modus.
         if shift && self.view == View::Main && l.main.logo.contains(x, y) {
@@ -888,6 +1128,7 @@ impl App {
             self.view = match self.view {
                 View::Main => View::Advanced,
                 View::Advanced => View::Main,
+                View::Player => View::Main,
             };
             self.pending_delete = None;
             self.invalidate();
@@ -903,6 +1144,7 @@ impl App {
         match self.view {
             View::Main => self.mouse_down_main(&l, x, y),
             View::Advanced => self.mouse_down_advanced(&l, x, y),
+            View::Player => {}
         }
     }
 
@@ -1075,14 +1317,14 @@ impl App {
 
     fn on_double_click(&mut self, x: f32, y: f32) {
         self.mouse = (x, y);
-        if self.view == View::Main && self.popup.is_none() {
+        if self.view == View::Main && self.popup.is_none() && !self.settings_open {
             let l = compute(self);
             self.handle_gallery_click(&l, x, y, true);
         }
     }
 
     fn on_mouse_wheel(&mut self, delta: i16) {
-        if self.view != View::Main || self.popup.is_some() {
+        if self.view != View::Main || self.popup.is_some() || self.settings_open {
             return;
         }
         let l = compute(self);
@@ -1129,7 +1371,7 @@ impl App {
             self.reload_gallery();
             if self.config.toast {
                 if let Some(t) = self.toast.as_mut() {
-                    t.show("Clip gespeichert");
+                    t.show("Clip gespeichert", &self.config.toast_position);
                 }
             }
         }
@@ -1153,6 +1395,10 @@ impl App {
         }
         if self.tick % 7 == 0 {
             self.update_tray_tip();
+        }
+        if self.view == View::Player && self.player.is_some() {
+            // Zeitanzeige/Play-Zustand aktualisieren (bestehender UI-Timer).
+            changed = true;
         }
         if changed {
             self.invalidate();
@@ -1193,7 +1439,10 @@ impl App {
         if let Some(tray) = self.tray.as_mut() {
             tray.remove();
         }
-        // Toast zuerst schliessen, dann die Engine beenden.
+        // Decoder der Abspielansicht und Toast zuerst schliessen, dann die Engine beenden.
+        self.player.take();
+        self.player_frame = None;
+        self.player_path = None;
         self.toast.take();
         if let Some(engine) = self.engine.take() {
             log::info("Beenden angefordert; warte auf Aufnahme-Threads ...");
@@ -1349,6 +1598,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             app.show_window();
             LRESULT(0)
         }
+        WM_PLAYER_FRAME => {
+            if let Some(p) = &app.player {
+                if let Some(frame) = p.take_frame() {
+                    app.player_frame = Some(frame);
+                }
+            }
+            app.invalidate();
+            LRESULT(0)
+        }
         WM_TRAYICON => {
             let ev = (lparam.0 & 0xFFFF) as u32;
             match ev {
@@ -1394,6 +1652,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 app.cancel_hotkey_capture();
             }
             app.popup = None;
+            app.settings_open = false;
+            if app.player.take().is_some() {
+                app.player_frame = None;
+                app.player_path = None;
+                app.view = View::Main;
+                log::info("Fenster in den Tray; Abspielansicht geschlossen, Decoder freigegeben.");
+            }
             let _ = ShowWindow(hwnd, SW_HIDE);
             LRESULT(0)
         }
@@ -1454,6 +1719,11 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         hotkey_ok: false,
         hotkey_capture: false,
         autostart: autostart::is_enabled(),
+        settings_open: false,
+        player: None,
+        player_path: None,
+        player_frame: None,
+        player_muted: false,
         taskbar_created_msg: taskbar_msg,
         icon: window_icon,
         tick: 0,

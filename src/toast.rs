@@ -75,9 +75,9 @@ impl Toast {
         }
     }
 
-    /// Zeigt den Hinweis fuer ca. 2 s unten rechts im Arbeitsbereich des Monitors,
-    /// auf dem das Hauptfenster liegt. Fokus bleibt, wo er ist.
-    pub fn show(&mut self, text: &str) {
+    /// Zeigt den Hinweis fuer ca. 2 s an der gewaehlten Ecke des Arbeitsbereichs
+    /// ("top_right", "top_left", "bottom_left", "bottom_right"). Fokus bleibt, wo er ist.
+    pub fn show(&mut self, text: &str, position: &str) {
         if self.hwnd.is_invalid() {
             return;
         }
@@ -102,8 +102,12 @@ impl Toast {
                 work = mi.rcWork;
             }
             let margin = (24.0 * scale) as i32;
-            let x = work.right - w - margin;
-            let y = work.bottom - h - margin;
+            let (x, y) = match position {
+                "top_right" => (work.right - w - margin, work.top + margin),
+                "top_left" => (work.left + margin, work.top + margin),
+                "bottom_left" => (work.left + margin, work.bottom - h - margin),
+                _ => (work.right - w - margin, work.bottom - h - margin),
+            };
             let radius = (10.0 * scale) as i32;
             let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius, radius);
             let _ = SetWindowRgn(self.hwnd, rgn, true);

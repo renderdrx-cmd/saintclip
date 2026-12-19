@@ -1,9 +1,12 @@
 //! Bildschirmaufnahme ueber Windows Graphics Capture (WGC) + D3D11.
 //!
-//! Aufgenommen wird der primaere Monitor (Desktop, Fullscreen, Borderless und
-//! Fenster gleichermassen). Die WGC-Frames kommen als BGRA-Texturen. Ein
-//! D3D11-Videoprozessor skaliert auf die Zielaufloesung und wandelt nach NV12;
-//! danach wird das Bild in den Systemspeicher kopiert und an den Encoder
+//! Aufgenommen wird der gewaehlte Monitor, der Hauptmonitor oder alle Monitore
+//! nebeneinander (Desktop, Fullscreen, Borderless und Fenster gleichermassen).
+//! Pro Monitor laeuft ein eigener WGC-Framepool. Die BGRA-Frames werden im
+//! D3D11-Videoprozessor direkt in eine NV12-Textur gesetzt: bei einem Monitor
+//! wird skaliert, bei "alle Monitore" werden die Bilder als mehrere Streams
+//! nebeneinander in dieselbe NV12-Textur komponiert (kein CPU-Kompositing).
+//! Danach wird das Bild in den Systemspeicher kopiert und an den Encoder
 //! geschickt. Der Capture-Thread ist getrennt vom Encoder, damit ein voller
 //! Encoder-Puffer die Aufnahme nicht blockiert.
 
@@ -19,8 +22,10 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use windows::core::{factory, Interface, IInspectable};
-use windows::Foundation::TypedEventHandler;
-use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
+use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
@@ -31,16 +36,43 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
-use windows::Win32::Media::MediaFoundation::{IMFMediaBuffer, IMFSample, MFCreateMemoryBuffer, MFCreateSample};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::System::WinRT::Direct3D11::{
-    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
-};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
-use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+use windows::Win32::Media::MediaFoundation::{
+    IMFMediaBuffer, IMFSample, MFCreateMemoryBuffer, MFCreateSample,
+};
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+
+/// Sentinel fuer `Config.monitor`: Hauptmonitor.
+pub const MONITOR_PRIMARY: i32 = -2;
+/// Sentinel fuer `Config.monitor`: alle Monitore nebeneinander.
+pub const MONITOR_ALL: i32 = -1;
+
+/// Aufgeloeste Aufnahmequelle (Groesse der Komposition und kurzer Text).
+#[derive(Debug, Clone)]
+pub struct CaptureLayout {
+    #[allow(dead_code)]
+    pub monitor_count: usize,
+    pub source_width: u32,
+    pub source_height: u32,
+    #[allow(dead_code)]
+    pub label: String,
+}
+
+/// Ein angeschlossener Monitor (fuer die Auswahl in der UI).
+#[derive(Debug, Clone)]
+pub struct MonitorInfo {
+    pub device: String,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
 
 /// Startet den Capture-Thread. Frames gehen an `tx` (begrenzt, damit der
 /// Speicher nicht unbegrenzt waechst).
@@ -74,6 +106,62 @@ pub fn spawn_capture_worker(
         .expect("Capture-Thread konnte nicht gestartet werden")
 }
 
+fn even(v: u32) -> u32 {
+    (v & !1).max(2)
+}
+
+/// Loest `config.monitor` in die Aufnahmegroesse auf. Fuer "alle Monitore"
+/// wird die Hoehe des Hauptmonitors genommen; jeder Monitor wird auf diese
+/// Hoehe skaliert und linksbuendig nebeneinander gelegt (Breiten summieren).
+pub fn capture_layout(config: &Config) -> Result<CaptureLayout> {
+    let list = enumerate_monitors();
+    if list.is_empty() {
+        bail!("Kein Monitor fuer die Aufnahme gefunden");
+    }
+    let primary_idx = list.iter().position(|m| m.primary).unwrap_or(0);
+    if config.monitor == MONITOR_ALL {
+        let primary_h = even(list[primary_idx].height);
+        let mut total_w: u64 = 0;
+        for m in &list {
+            let w = scaled_width(even(m.width), even(m.height), primary_h);
+            total_w += w as u64;
+        }
+        let w = even(total_w.min(u32::MAX as u64) as u32);
+        Ok(CaptureLayout {
+            monitor_count: list.len(),
+            source_width: w,
+            source_height: primary_h,
+            label: format!("Alle Monitore ({}) · {}x{}", list.len(), w, primary_h),
+        })
+    } else {
+        let idx = single_index(config.monitor, &list);
+        let w = even(list[idx].width);
+        let h = even(list[idx].height);
+        Ok(CaptureLayout {
+            monitor_count: 1,
+            source_width: w,
+            source_height: h,
+            label: format!("Monitor {} · {}x{}", idx + 1, w, h),
+        })
+    }
+}
+
+/// Breite eines Monitors, wenn er auf die Zielhoehe skaliert wird (gerade).
+fn scaled_width(w: u32, h: u32, target_h: u32) -> u32 {
+    let w = even(w);
+    let h = even(h);
+    let scaled = ((w as u64 * target_h as u64 + (h as u64) / 2) / h as u64) as u32;
+    even(scaled)
+}
+
+fn single_index(monitor: i32, list: &[MonitorInfo]) -> usize {
+    if monitor >= 0 {
+        (monitor as usize).min(list.len().saturating_sub(1))
+    } else {
+        list.iter().position(|m| m.primary).unwrap_or(0)
+    }
+}
+
 fn capture_main(
     config: Config,
     tx: SyncSender<RawVideoFrame>,
@@ -87,11 +175,8 @@ fn capture_main(
     let out_w = target.width;
     let out_h = target.height;
     log::info(&format!(
-        "Capture gestartet: Monitor {} (Index {}) {}x{} -> NV12 {}x{} @ max. {} fps, Mauszeiger {}",
-        capturer.monitor_device,
-        config.monitor,
-        capturer.source_width,
-        capturer.source_height,
+        "Capture gestartet: {} -> NV12 {}x{} @ max. {} fps, Mauszeiger {}",
+        capturer.label,
         out_w,
         out_h,
         config.fps,
@@ -121,15 +206,16 @@ fn capture_main(
     let mut fresh_count = 0u64;
     let mut repeat_count = 0u64;
     let mut dropped_full = 0u64;
+    let mut black_frames = 0u64;
+    let mut black_since: Option<i64> = None;
+    let mut black_logged = false;
     let mut next_stats = start + 50_000_000;
 
     while !stop.load(Ordering::Relaxed) {
         let now = qpc_now_100ns();
         if now < next_due {
             // In kurzen Scheiben warten (max. halbe Framedauer), damit Stop und
-            // WGC-Frames zeitnah ankommen. Frueher wurde hier die Einheit
-            // verwechselt (100 ns als Mikrosekunden) und die Bildrate auf ~20 fps
-            // begrenzt.
+            // WGC-Frames zeitnah ankommen.
             let wait_100ns = (next_due - now).min(frame_dur / 2).max(1);
             thread::sleep(Duration::from_micros(((wait_100ns / 10).max(100)) as u64));
             continue;
@@ -137,10 +223,10 @@ fn capture_main(
 
         // Faellig: neuesten WGC-Frame holen (nur einmal auslesen), sonst letzten wiederholen.
         let fresh = capturer.take_latest_frame()?;
-        let (sample, is_fresh) = match fresh {
-            Some((sample, buffer)) => {
+        let (sample, is_fresh, is_black) = match fresh {
+            Some((sample, buffer, fresh_flag, black)) => {
                 last_buffer = Some(buffer);
-                (sample, true)
+                (sample, fresh_flag, black)
             }
             None => match &last_buffer {
                 Some(buffer) => {
@@ -149,7 +235,7 @@ fn capture_main(
                         s.AddBuffer(buffer)?;
                         s
                     };
-                    (sample, false)
+                    (sample, false, false)
                 }
                 None => {
                     next_due = qpc_now_100ns() + frame_dur / 4;
@@ -164,6 +250,30 @@ fn capture_main(
         let duration = last_pts
             .map(|lp| (pts - lp).clamp(frame_dur / 2, frame_dur * 2))
             .unwrap_or(frame_dur);
+
+        // Schwarze/leere Frames klar protokollieren (z. B. exklusiver Fullscreen).
+        if is_fresh {
+            if is_black {
+                black_frames += 1;
+                let since = *black_since.get_or_insert(pts);
+                let secs = (pts - since) as f64 / 10_000_000.0;
+                if !black_logged && secs >= 2.0 {
+                    black_logged = true;
+                    log::warn(&format!(
+                        "Capture: WARNUNG Frames sind schwarz/leer seit {:.1} s ({}; Szene im exklusiven Fullscreen?)",
+                        secs, capturer.label
+                    ));
+                }
+            } else if let Some(since) = black_since.take() {
+                let secs = (pts - since) as f64 / 10_000_000.0;
+                log::info(&format!(
+                    "Capture: wieder Bildinhalt nach {:.1} s schwarzen Frames ({}).",
+                    secs, capturer.label
+                ));
+                black_logged = false;
+            }
+        }
+
         match tx.try_send(RawVideoFrame {
             pts,
             duration,
@@ -192,18 +302,19 @@ fn capture_main(
             next_stats = now2 + 50_000_000;
             let elapsed = (now2 - start).max(1) as f64;
             log::info(&format!(
-                "Capture: {:.1} fps gesendet ({} frisch, {} wiederholt, {} verworfen wegen vollem Puffer)",
+                "Capture: {:.1} fps gesendet ({} frisch, {} wiederholt, {} schwarz, {} verworfen wegen vollem Puffer)",
                 sent as f64 * 10_000_000.0 / elapsed,
                 fresh_count,
                 repeat_count,
+                black_frames,
                 dropped_full
             ));
         }
     }
     capturer.close();
     log::info(&format!(
-        "Capture beendet: {} Frames gesendet ({} frisch, {} wiederholt, {} verworfen).",
-        sent, fresh_count, repeat_count, dropped_full
+        "Capture beendet: {} Frames gesendet ({} frisch, {} wiederholt, {} schwarz, {} verworfen).",
+        sent, fresh_count, repeat_count, black_frames, dropped_full
     ));
     Ok(())
 }
@@ -224,6 +335,138 @@ fn qpc_now_100ns() -> i64 {
     }
 }
 
+/// Ein Monitor mit eigenem WGC-Framepool und Session.
+struct FrameSource {
+    hmon: HMONITOR,
+    device_name: String,
+    item: GraphicsCaptureItem,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    _token: EventRegistrationToken,
+    _wake_rx: Receiver<()>,
+    /// Neuester WGC-Frame; bleibt offen, damit seine Textur bei statischem
+    /// Desktop fuer weitere Frames wiederverwendet werden kann.
+    held: Option<Direct3D11CaptureFrame>,
+    /// Groesse, mit der Pool und Session angelegt wurden (Geraetepixel).
+    pool_w: i32,
+    pool_h: i32,
+    /// Logische Breite in der Komposition (Hoehe ist die des Hauptmonitors).
+    logical_w: u32,
+    logical_x: u32,
+}
+
+impl FrameSource {
+    #[allow(clippy::too_many_arguments)]
+    fn create(
+        interop: &IGraphicsCaptureItemInterop,
+        hmon: HMONITOR,
+        device_name: &str,
+        winrt_device: &IDirect3DDevice,
+        include_cursor: bool,
+    ) -> Result<Self> {
+        unsafe {
+            let item: GraphicsCaptureItem = interop
+                .CreateForMonitor(hmon)
+                .with_context(|| format!("Monitor {device_name} konnte nicht fuer die Aufnahme geoeffnet werden"))?;
+            let size = item.Size()?;
+            let pw = size.Width.max(2);
+            let ph = size.Height.max(2);
+            let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                winrt_device,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                3,
+                SizeInt32 {
+                    Width: pw,
+                    Height: ph,
+                },
+            )
+            .context("WGC-Framepool konnte nicht erstellt werden")?;
+            let handler =
+                TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
+                    let _ = wake_tx.send(());
+                    Ok(())
+                });
+            let token = pool.FrameArrived(&handler)?;
+            let session = pool.CreateCaptureSession(&item)?;
+            // Gelber Rahmen (Windows 11) und optional der Mauszeiger.
+            let _ = session.SetIsBorderRequired(false);
+            let _ = session.SetIsCursorCaptureEnabled(include_cursor);
+            session.StartCapture()?;
+            Ok(Self {
+                hmon,
+                device_name: device_name.to_string(),
+                item,
+                pool,
+                session,
+                _token: token,
+                _wake_rx: wake_rx,
+                held: None,
+                pool_w: pw,
+                pool_h: ph,
+                logical_w: 0,
+                logical_x: 0,
+            })
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(f) = self.held.take() {
+            let _ = f.Close();
+        }
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+
+    /// Holt den neuesten Frame. `Ok(true)` wenn ein neuer Frame gehalten wird,
+    /// `Ok(false)` wenn nur der alte Frame weiterverwendet wird.
+    fn refresh(&mut self) -> Result<bool> {
+        // Seitengroesse geaendert (Aufloesung/Fullscreen-Wechsel)? Dann neu aufbauen.
+        let cur = self.item.Size()?;
+        if cur.Width.max(2) != self.pool_w || cur.Height.max(2) != self.pool_h {
+            return Ok(false);
+        }
+        let mut newest: Option<Direct3D11CaptureFrame> = None;
+        while let Ok(f) = self.pool.TryGetNextFrame() {
+            let content = f.ContentSize().unwrap_or(SizeInt32 {
+                Width: self.pool_w,
+                Height: self.pool_h,
+            });
+            if content.Width.max(2) != self.pool_w || content.Height.max(2) != self.pool_h {
+                // Groesse hat sich mitten im Frame geaendert: verwerfen.
+                let _ = f.Close();
+                return Ok(false);
+            }
+            if let Some(old) = newest.take() {
+                let _ = old.Close();
+            }
+            newest = Some(f);
+        }
+        if let Some(f) = newest {
+            if let Some(old) = self.held.take() {
+                let _ = old.Close();
+            }
+            self.held = Some(f);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn texture_of_held(&self) -> Result<ID3D11Texture2D> {
+        let frame = self
+            .held
+            .as_ref()
+            .ok_or_else(|| anyhow!("kein WGC-Frame vorhanden"))?;
+        unsafe {
+            let surface = frame.Surface()?;
+            let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+            let tex: ID3D11Texture2D = access.GetInterface()?;
+            Ok(tex)
+        }
+    }
+}
+
 /// WGC + D3D11-Zustand des Capture-Threads.
 struct Capturer {
     device: ID3D11Device,
@@ -239,17 +482,19 @@ struct Capturer {
     height: u32,
     source_width: u32,
     source_height: u32,
-    pool: Direct3D11CaptureFramePool,
-    session: windows::Graphics::Capture::GraphicsCaptureSession,
-    _item: GraphicsCaptureItem,
-    _winrt_device: IDirect3DDevice,
-    _wake_rx: Receiver<()>,
-    monitor_device: String,
+    composite_w: u32,
+    composite_h: u32,
+    all_monitors: bool,
+    sources: Vec<FrameSource>,
+    interop: IGraphicsCaptureItemInterop,
+    winrt_device: IDirect3DDevice,
+    include_cursor: bool,
+    label: String,
 }
 
 impl Capturer {
-    fn new(include_cursor: bool, monitor_index: u32) -> Result<Self> {
-        unsafe { Self::new_inner(include_cursor, monitor_index) }.map_err(|e| anyhow!("{e:#}"))
+    fn new(include_cursor: bool, monitor: i32) -> Result<Self> {
+        unsafe { Self::new_inner(include_cursor, monitor) }.map_err(|e| anyhow!("{e:#}"))
     }
 
     unsafe fn create_d3d_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
@@ -297,45 +542,71 @@ impl Capturer {
         Err(last_err.unwrap_or_else(|| anyhow!("D3D11-Geraet konnte nicht erstellt werden")))
     }
 
-    unsafe fn new_inner(include_cursor: bool, monitor_index: u32) -> Result<Self> {
+    unsafe fn new_inner(include_cursor: bool, monitor: i32) -> Result<Self> {
         let (device, context) = Self::create_d3d_device()?;
 
         let dxgi_device: IDXGIDevice = device.cast()?;
         let inspectable = CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)?;
         let winrt_device: IDirect3DDevice = inspectable.cast()?;
 
-        // Aufnahmeobjekt fuer den gewaehlten Monitor (Fallback: erster Monitor).
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .context("Windows Graphics Capture nicht verfuegbar (Windows 10 1903+ noetig)")?;
         let monitors = monitors_with_handles();
-        let (monitor, monitor_info) = monitors
-            .get((monitor_index as usize).min(monitors.len().saturating_sub(1)))
-            .context("Kein Monitor fuer die Aufnahme gefunden")?;
-        let item: GraphicsCaptureItem = interop
-            .CreateForMonitor(*monitor)
-            .with_context(|| format!("Monitor {} konnte nicht fuer die Aufnahme geoeffnet werden", monitor_info.device))?;
-        let size = item.Size()?;
-        let source_width = (size.Width.max(2) as u32) & !1;
-        let source_height = (size.Height.max(2) as u32) & !1;
+        if monitors.is_empty() {
+            return Err(anyhow!("Kein Monitor fuer die Aufnahme gefunden"));
+        }
+        let primary_idx = monitors.iter().position(|(_, m)| m.primary).unwrap_or(0);
+        let all_monitors = monitor == MONITOR_ALL;
 
-        let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-            &winrt_device,
-            DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            3,
-            size,
-        )
-        .context("WGC-Framepool konnte nicht erstellt werden")?;
-        let handler = TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
-            let _ = wake_tx.send(());
-            Ok(())
-        });
-        let _token = pool.FrameArrived(&handler)?;
-        let session = pool.CreateCaptureSession(&item)?;
-        // Gelber Rahmen (Windows 11) und optional der Mauszeiger.
-        let _ = session.SetIsBorderRequired(false);
-        let _ = session.SetIsCursorCaptureEnabled(include_cursor);
-        session.StartCapture()?;
+        // Auswahl: alle Monitore oder genau einer (Standard: Hauptmonitor).
+        let chosen: Vec<usize> = if all_monitors {
+            (0..monitors.len()).collect()
+        } else {
+            vec![single_index(monitor, &monitors.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>())]
+        };
+
+        let composite_h = if all_monitors {
+            even(monitors[primary_idx].1.height)
+        } else {
+            even(monitors[chosen[0]].1.height)
+        };
+        let mut sources = Vec::with_capacity(chosen.len());
+        let mut logical_x: u32 = 0;
+        for &idx in &chosen {
+            let (hmon, info) = &monitors[idx];
+            let mut src = FrameSource::create(&interop, *hmon, &info.device, &winrt_device, include_cursor)
+                .with_context(|| format!("Monitor {} konnte nicht gestartet werden", idx + 1))?;
+            if all_monitors {
+                src.logical_x = logical_x;
+                src.logical_w = scaled_width(
+                    even(src.pool_w as u32),
+                    even(src.pool_h as u32),
+                    composite_h,
+                );
+                logical_x = logical_x.saturating_add(src.logical_w);
+            } else {
+                src.logical_x = 0;
+                src.logical_w = even(src.pool_w as u32);
+            }
+            sources.push(src);
+        }
+        let composite_w = if all_monitors {
+            even(logical_x)
+        } else {
+            even(sources[0].pool_w as u32)
+        };
+        let label = if all_monitors {
+            format!("Alle Monitore ({})", sources.len())
+        } else {
+            format!("Monitor {}", chosen[0] + 1)
+        };
+        log::info(&format!(
+            "WGC-Quelle: {} — {} Stream(s), Komposition {}x{}",
+            label,
+            sources.len(),
+            composite_w,
+            composite_h
+        ));
 
         let video_device: ID3D11VideoDevice = device.cast()?;
         let video_context: ID3D11VideoContext = context.cast()?;
@@ -362,22 +633,21 @@ impl Capturer {
         staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
         device.CreateTexture2D(&staging_desc, None, Some(&mut staging_opt))?;
 
-        // Videoprozessor mit 1:1-Groesse anlegen; configure_output setzt ihn neu.
+        let max_w = sources.iter().map(|s| s.pool_w as u32).max().unwrap_or(2).max(2);
+        let max_h = sources.iter().map(|s| s.pool_h as u32).max().unwrap_or(2).max(2);
+        // Videoprozessor mit Rohgroesse anlegen; configure_output setzt ihn neu.
         let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: DXGI_RATIONAL { Numerator: 30, Denominator: 1 },
-            InputWidth: source_width,
-            InputHeight: source_height,
+            InputWidth: max_w,
+            InputHeight: max_h,
             OutputFrameRate: DXGI_RATIONAL { Numerator: 30, Denominator: 1 },
-            OutputWidth: source_width,
-            OutputHeight: source_height,
+            OutputWidth: composite_w,
+            OutputHeight: composite_h,
             Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
         };
         let processor_enum = video_device.CreateVideoProcessorEnumerator(&content)?;
         let processor = video_device.CreateVideoProcessor(&processor_enum, 0)?;
-        let full = RECT { left: 0, top: 0, right: source_width as i32, bottom: source_height as i32 };
-        video_context.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
-        video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&full));
 
         Ok(Self {
             device,
@@ -389,17 +659,59 @@ impl Capturer {
             nv12_texture: nv12_texture.ok_or_else(|| anyhow!("NV12-Textur fehlt"))?,
             out_view: None,
             staging: staging_opt.ok_or_else(|| anyhow!("Staging-Textur fehlt"))?,
-            width: source_width,
-            height: source_height,
-            source_width,
-            source_height,
-            pool,
-            session,
-            _item: item,
-            _winrt_device: winrt_device,
-            _wake_rx: wake_rx,
-            monitor_device: monitor_info.device.clone(),
+            width: composite_w,
+            height: composite_h,
+            source_width: composite_w,
+            source_height: composite_h,
+            composite_w,
+            composite_h,
+            all_monitors,
+            sources,
+            interop,
+            winrt_device,
+            include_cursor,
+            label,
         })
+    }
+
+    /// Zielrechtecke (in Ausgabepixeln) und Quellrechtecke (in Quellpixeln)
+    /// fuer alle Streams aus der aktuellen Komposition berechnen.
+    fn stream_rects(&self, out_w: u32, out_h: u32) -> Vec<(RECT, RECT)> {
+        self.sources
+            .iter()
+            .map(|src| {
+                let sw = src.pool_w.max(2);
+                let sh = src.pool_h.max(2);
+                let src_rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: sw,
+                    bottom: sh,
+                };
+                let dst = if self.all_monitors {
+                    let sx = |x: u32| -> i32 {
+                        ((x as u64 * out_w as u64 + (self.composite_w as u64) / 2)
+                            / self.composite_w.max(1) as u64) as i32
+                    };
+                    let left = sx(src.logical_x);
+                    let right = sx(src.logical_x + src.logical_w).max(left + 2);
+                    RECT {
+                        left,
+                        top: 0,
+                        right,
+                        bottom: out_h as i32,
+                    }
+                } else {
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: out_w as i32,
+                        bottom: out_h as i32,
+                    }
+                };
+                (src_rect, dst)
+            })
+            .collect()
     }
 
     /// Legt Videoprozessor und NV12-Texturen auf die Zielgroesse aus.
@@ -410,11 +722,13 @@ impl Capturer {
             bail!("Zielaufloesung ungueltig: {width}x{height}");
         }
         unsafe {
+            let max_w = self.sources.iter().map(|s| s.pool_w as u32).max().unwrap_or(2).max(2);
+            let max_h = self.sources.iter().map(|s| s.pool_h as u32).max().unwrap_or(2).max(2);
             let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                 InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                 InputFrameRate: DXGI_RATIONAL { Numerator: 30, Denominator: 1 },
-                InputWidth: self.source_width,
-                InputHeight: self.source_height,
+                InputWidth: max_w,
+                InputHeight: max_h,
                 OutputFrameRate: DXGI_RATIONAL { Numerator: 30, Denominator: 1 },
                 OutputWidth: width,
                 OutputHeight: height,
@@ -429,26 +743,22 @@ impl Capturer {
                 .CreateVideoProcessor(&processor_enum, 0)
                 .context("Videoprozessor (Skalierung) fehlgeschlagen")?;
 
-            let src = RECT {
-                left: 0,
-                top: 0,
-                right: self.source_width as i32,
-                bottom: self.source_height as i32,
-            };
-            let dst = RECT {
+            let dst_full = RECT {
                 left: 0,
                 top: 0,
                 right: width as i32,
                 bottom: height as i32,
             };
+            for (i, (src_rect, dst_rect)) in self.stream_rects(width, height).iter().enumerate() {
+                self.video_context
+                    .VideoProcessorSetStreamFrameFormat(&processor, i as u32, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+                self.video_context
+                    .VideoProcessorSetStreamSourceRect(&processor, i as u32, true, Some(src_rect));
+                self.video_context
+                    .VideoProcessorSetStreamDestRect(&processor, i as u32, true, Some(dst_rect));
+            }
             self.video_context
-                .VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
-            self.video_context
-                .VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src));
-            self.video_context
-                .VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst));
-            self.video_context
-                .VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst));
+                .VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_full));
 
             let out_desc = D3D11_TEXTURE2D_DESC {
                 Width: width,
@@ -498,79 +808,164 @@ impl Capturer {
         Ok(())
     }
 
-    /// Holt den neuesten fertigen WGC-Frame. Skalierung und BGRA->NV12 laufen
-    /// vollstaendig auf der GPU (Videoprozessor). Gelesen wird genau einmal in
-    /// den RAM, weil der Media-Foundation-Encoder Systemspeicher-Eingang nutzt.
-    fn take_latest_frame(&mut self) -> Result<Option<(IMFSample, IMFMediaBuffer)>> {
-        // Alle anstehenden Pool-Frames einsammeln; nur der neueste wird gebraucht.
-        // Aeltere Frames werden sofort geschlossen, damit der Pool frei bleibt.
-        let mut newest: Option<windows::Graphics::Capture::Direct3D11CaptureFrame> = None;
-        while let Ok(f) = self.pool.TryGetNextFrame() {
-            if let Some(old) = newest.take() {
-                let _ = old.Close();
-            }
-            newest = Some(f);
-        }
-        let Some(frame) = newest else {
-            return Ok(None);
-        };
-        let content = frame.ContentSize().unwrap_or(SizeInt32 {
-            Width: self.source_width as i32,
-            Height: self.source_height as i32,
-        });
-        let fw = (content.Width.max(2) as u32) & !1;
-        let fh = (content.Height.max(2) as u32) & !1;
+    /// Baut eine WGC-Quelle neu auf (z. B. nach Fullscreen-/Aufloesungswechsel)
+    /// und aktualisiert Komposition und Stream-Rechtecke.
+    fn rebuild_source(&mut self, idx: usize) -> Result<()> {
+        let old_w = self.sources[idx].pool_w;
+        let old_h = self.sources[idx].pool_h;
+        let hmon = self.sources[idx].hmon;
+        let name = self.sources[idx].device_name.clone();
+        self.sources[idx].shutdown();
+        let new_src = FrameSource::create(
+            &self.interop,
+            hmon,
+            &name,
+            &self.winrt_device,
+            self.include_cursor,
+        )?;
+        let new_w = new_src.pool_w;
+        let new_h = new_src.pool_h;
+        self.sources[idx] = new_src;
 
-        let result = (|| -> Result<Option<(IMFSample, IMFMediaBuffer)>> {
-            if fw != self.source_width || fh != self.source_height {
-                // Aufloesung des Monitors hat sich geaendert: Frame ueberspringen.
-                return Ok(None);
+        // Komposition neu berechnen (Hoehe bleibt die des Hauptmonitors; wenn
+        // der Hauptmonitor selbst betroffen ist, neue Hoehe uebernehmen).
+        let comp_h = if self.all_monitors {
+            if self.sources[idx].logical_x == 0 && self.sources.len() > 1 {
+                // Nicht zwingend der Hauptmonitor; bisherige Hoehe beibehalten,
+                // ausser es ist der einzige Monitor.
+                self.composite_h
+            } else {
+                even(new_h as u32)
             }
+        } else {
+            even(new_h as u32)
+        };
+        self.composite_h = comp_h;
+        let mut x = 0u32;
+        for src in self.sources.iter_mut() {
+            src.logical_x = x;
+            src.logical_w = if self.all_monitors {
+                scaled_width(even(src.pool_w as u32), even(src.pool_h as u32), comp_h)
+            } else {
+                even(src.pool_w as u32)
+            };
+            x = x.saturating_add(src.logical_w);
+        }
+        self.composite_w = even(x.max(2));
+        self.source_width = self.composite_w;
+        self.source_height = self.composite_h;
+
+        if self.out_view.is_some() {
+            self.configure_output(self.width, self.height)?;
+        }
+        log::info(&format!(
+            "Capture: {} neu aufgebaut (Groesse alt {}x{} -> neu {}x{}, Komposition {}x{}).",
+            self.sources[idx].device_name, old_w, old_h, new_w, new_h, self.composite_w, self.composite_h
+        ));
+        Ok(())
+    }
+
+    /// Holt fuer alle Quellen die neuesten Frames, komponiert sie im
+    /// Videoprozessor in die NV12-Textur und liest das Ergebnis einmal in den
+    /// Systemspeicher. Liefert `None`, solange noch nicht alle Quellen einen
+    /// Frame haben.
+    fn take_latest_frame(&mut self) -> Result<Option<(IMFSample, IMFMediaBuffer, bool, bool)>> {
+        let mut any_fresh = false;
+        for i in 0..self.sources.len() {
+            match self.sources[i].refresh() {
+                Ok(fresh) => {
+                    any_fresh |= fresh;
+                    // Groessenwechsel des Monitors (z. B. Fullscreen-Spiel)? Neu aufbauen.
+                    let needs_rebuild = {
+                        let cur = self.sources[i].item.Size();
+                        match cur {
+                            Ok(sz) => {
+                                sz.Width.max(2) != self.sources[i].pool_w
+                                    || sz.Height.max(2) != self.sources[i].pool_h
+                            }
+                            Err(_) => true,
+                        }
+                    };
+                    if needs_rebuild {
+                        if let Err(e) = self.rebuild_source(i) {
+                            log::warn(&format!(
+                                "Capture: Neuaufbau von '{}' fehlgeschlagen: {e:#}",
+                                self.sources[i].device_name
+                            ));
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::warn(&format!(
+                        "Capture: Frame von '{}' nicht lesbar ({e:#}); baue neu auf.",
+                        self.sources[i].device_name
+                    ));
+                    if let Err(e2) = self.rebuild_source(i) {
+                        log::warn(&format!(
+                            "Capture: Neuaufbau von '{}' fehlgeschlagen: {e2:#}",
+                            self.sources[i].device_name
+                        ));
+                    }
+                }
+            }
+        }
+        if self.sources.iter().any(|s| s.held.is_none()) {
+            return Ok(None);
+        }
+        let render = (|| -> Result<(IMFSample, IMFMediaBuffer, bool, bool)> {
             let out_view = self
                 .out_view
                 .as_ref()
                 .ok_or_else(|| anyhow!("Ausgabe-View fuer Videoprozessor fehlt"))?;
             unsafe {
-                let surface = frame.Surface()?;
-                let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
-                let src_tex: ID3D11Texture2D = access.GetInterface()?;
+                // Pro Quelle eine Eingabe-View auf die gehaltene WGC-Textur.
+                let mut views: Vec<ID3D11VideoProcessorInputView> = Vec::with_capacity(self.sources.len());
+                for src in &self.sources {
+                    let tex = src.texture_of_held()?;
+                    let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                        FourCC: 0,
+                        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                            Texture2D: D3D11_TEX2D_VPIV {
+                                MipSlice: 0,
+                                ArraySlice: 0,
+                            },
+                        },
+                    };
+                    let mut in_view: Option<ID3D11VideoProcessorInputView> = None;
+                    self.video_device
+                        .CreateVideoProcessorInputView(&tex, &self.processor_enum, &iv_desc, Some(&mut in_view))
+                        .context("Eingabe-View fuer Videoprozessor fehlgeschlagen")?;
+                    views.push(in_view.ok_or_else(|| anyhow!("Eingabe-View fehlt"))?);
+                }
 
-                // Eingabe-View fuer den Videoprozessor (BGRA-Textur aus dem WGC-Pool).
-                let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                    FourCC: 0,
-                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                        Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 },
-                    },
-                };
-                let mut in_view: Option<ID3D11VideoProcessorInputView> = None;
-                self.video_device
-                    .CreateVideoProcessorInputView(&src_tex, &self.processor_enum, &iv_desc, Some(&mut in_view))
-                    .context("Eingabe-View fuer Videoprozessor fehlgeschlagen")?;
-                let in_view = in_view.ok_or_else(|| anyhow!("Eingabe-View fehlt"))?;
-
-                let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
-                    Enable: BOOL(1),
-                    OutputIndex: 0,
-                    InputFrameOrField: 0,
-                    PastFrames: 0,
-                    FutureFrames: 0,
-                    ppPastSurfaces: std::ptr::null_mut(),
-                    pInputSurface: ManuallyDrop::new(Some(in_view)),
-                    ppFutureSurfaces: std::ptr::null_mut(),
-                    ppPastSurfacesRight: std::ptr::null_mut(),
-                    pInputSurfaceRight: ManuallyDrop::new(None),
-                    ppFutureSurfacesRight: std::ptr::null_mut(),
-                };
+                let mut streams: Vec<D3D11_VIDEO_PROCESSOR_STREAM> = views
+                    .into_iter()
+                    .map(|view| D3D11_VIDEO_PROCESSOR_STREAM {
+                        Enable: BOOL(1),
+                        OutputIndex: 0,
+                        InputFrameOrField: 0,
+                        PastFrames: 0,
+                        FutureFrames: 0,
+                        ppPastSurfaces: std::ptr::null_mut(),
+                        pInputSurface: ManuallyDrop::new(Some(view)),
+                        ppFutureSurfaces: std::ptr::null_mut(),
+                        ppPastSurfacesRight: std::ptr::null_mut(),
+                        pInputSurfaceRight: ManuallyDrop::new(None),
+                        ppFutureSurfacesRight: std::ptr::null_mut(),
+                    })
+                    .collect();
                 let blt = self.video_context.VideoProcessorBlt(
                     &self.processor,
                     out_view,
                     0,
-                    std::slice::from_ref(&stream),
+                    &streams,
                 );
                 // COM-Referenzen aus ManuallyDrop freigeben.
-                let _ = ManuallyDrop::take(&mut stream.pInputSurface);
-                let _ = ManuallyDrop::take(&mut stream.pInputSurfaceRight);
+                for stream in streams.iter_mut() {
+                    let _ = ManuallyDrop::take(&mut stream.pInputSurface);
+                    let _ = ManuallyDrop::take(&mut stream.pInputSurfaceRight);
+                }
                 blt.context("VideoProcessorBlt fehlgeschlagen")?;
 
                 // NV12-Textur in die wiederverwendete Staging-Textur kopieren und
@@ -586,7 +981,6 @@ impl Capturer {
                 let row_pitch = mapped.RowPitch as usize;
                 // Ziel ist direkt der Media-Foundation-Puffer im Systemspeicher:
                 // ein einziger Copy aus dem gemappten Staging-Bereich, danach Unmap.
-                // Der Encoder-Thread muss nichts mehr kopieren.
                 let buffer = MFCreateMemoryBuffer(len as u32)?;
                 let mut dst_ptr: *mut u8 = std::ptr::null_mut();
                 let mut dst_len: u32 = 0;
@@ -594,7 +988,6 @@ impl Capturer {
                 if !mapped.pData.is_null() && !dst_ptr.is_null() {
                     let base = mapped.pData as *const u8;
                     if row_pitch == w {
-                        // Ohne Zeilen-Padding: Y- und UV-Ebene jeweils zusammenhaengend.
                         std::ptr::copy_nonoverlapping(base, dst_ptr, w * h);
                         std::ptr::copy_nonoverlapping(
                             base.add(row_pitch * h),
@@ -617,29 +1010,52 @@ impl Capturer {
                 let _ = buffer.Unlock();
                 self.context.Unmap(&self.staging, 0);
                 buffer.SetCurrentLength(len as u32)?;
+
+                // Billige Schwarz-Erkennung: nur die Y-Ebene, wenige Stichproben.
+                let is_black = if !dst_ptr.is_null() {
+                    luma_is_black(dst_ptr as *const u8, w * h)
+                } else {
+                    false
+                };
+
                 let sample = MFCreateSample()?;
                 sample.AddBuffer(&buffer)?;
-                Ok(Some((sample, buffer)))
+                Ok((sample, buffer, any_fresh, is_black))
             }
         })();
-
-        let _ = frame.Close();
-        result
+        Ok(Some(render?))
     }
 
     fn close(&mut self) {
-        let _ = self.session.Close();
-        let _ = self.pool.Close();
+        for src in self.sources.iter_mut() {
+            src.shutdown();
+        }
     }
 }
 
-/// Ein angeschlossener Monitor (fuer die Auswahl in der UI).
-#[derive(Debug, Clone)]
-pub struct MonitorInfo {
-    pub device: String,
-    pub width: u32,
-    pub height: u32,
-    pub primary: bool,
+/// Prueft stichprobenartig, ob die Y-Ebene (NV12) komplett schwarz ist.
+/// Begrenzter Aufwand: hoechstens ~512 Bytes werden gelesen.
+fn luma_is_black(y_plane: *const u8, y_len: usize) -> bool {
+    if y_len == 0 {
+        return false;
+    }
+    unsafe {
+        let samples = 512usize;
+        let step = (y_len / samples).max(1);
+        let mut max_y: u8 = 0;
+        let mut i = 0usize;
+        while i < y_len {
+            let v = *y_plane.add(i);
+            if v > max_y {
+                max_y = v;
+            }
+            if max_y > 20 {
+                return false;
+            }
+            i += step;
+        }
+        max_y <= 20
+    }
 }
 
 unsafe extern "system" fn enum_monitor_proc(
@@ -688,10 +1104,9 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
 
 /// Groesse des Monitors `index` (ungerade Kanten werden auf gerade gerundet).
 /// Ein ungueltiger Index faellt auf den ersten Monitor zurueck.
-pub fn monitor_size(index: u32) -> Result<(u32, u32)> {
-    let list = enumerate_monitors();
-    let m = list
-        .get((index as usize).min(list.len().saturating_sub(1)))
-        .context("Kein Monitor gefunden")?;
-    Ok(((m.width & !1).max(2), (m.height & !1).max(2)))
+pub fn monitor_size(index: i32) -> Result<(u32, u32)> {
+    let mut cfg = Config::default();
+    cfg.monitor = index;
+    let layout = capture_layout(&cfg)?;
+    Ok((layout.source_width, layout.source_height))
 }

@@ -19,6 +19,7 @@ mod engine;
 mod gallery;
 mod log;
 mod mp4;
+mod player;
 mod theme;
 mod toast;
 mod tray;
@@ -118,14 +119,18 @@ fn main() {
         config.resolution,
         config.fps,
         config.hotkey,
-        if config.microphone.is_empty() { "aus" } else { &config.microphone },
+        config.microphone.as_str(),
         config.resolved_save_dir().display()
     ));
     log::info(&format!(
         "Weitere Einstellungen: Puffer {} MB, Audio {} kbit/s, Monitor {}, Toast {}, Mauszeiger {}",
         config.buffer_mb,
         config.audio_bitrate_kbps,
-        config.monitor,
+        match config.monitor {
+            -1 => "alle".to_string(),
+            -2 => "Hauptmonitor".to_string(),
+            n => format!("Index {n}"),
+        },
         if config.toast { "an" } else { "aus" },
         if config.capture_cursor { "an" } else { "aus" }
     ));

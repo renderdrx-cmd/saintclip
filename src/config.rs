@@ -36,8 +36,8 @@ pub struct Config {
     pub clip_seconds: u32,
     /// Zielordner. Leer = `%USERPROFILE%\Videos\saintclip`.
     pub save_dir: String,
-    /// Mikrofon: "" oder "off" = aus, "default" = Standardgeraet,
-    /// sonst der Anzeigename des Aufnahmegeraets.
+    /// Mikrofon: "off" = aus, "default" = Windows-Standardgeraet (Standard),
+    /// sonst der Anzeigename des Aufnahmegeraets. Leer wird beim Laden zu "default".
     pub microphone: String,
     /// "auto" | "hardware" | "nvidia" | "amd" | "intel" | "software"
     pub encoder: String,
@@ -61,10 +61,13 @@ pub struct Config {
     pub audio_bitrate_kbps: u32,
     /// RAM-Limit fuer die Ringpuffer (Video + Audio) in MB (64..1024).
     pub buffer_mb: u32,
-    /// Index des aufgenommenen Monitors (0 = erster Monitor).
-    pub monitor: u32,
-    /// Kleiner Hinweis unten rechts, wenn ein Clip gespeichert wurde.
+    /// Monitor: -2 = Hauptmonitor (Standard), -1 = alle Monitore nebeneinander,
+    /// 0.. = einzelner Monitor (Index aus der Monitorliste).
+    pub monitor: i32,
+    /// Kleiner Hinweis, wenn ein Clip gespeichert wurde.
     pub toast: bool,
+    /// Position des Hinweises: "top_right" | "top_left" | "bottom_left" | "bottom_right".
+    pub toast_position: String,
 }
 
 impl Default for Config {
@@ -72,7 +75,7 @@ impl Default for Config {
         Self {
             clip_seconds: DEFAULT_CLIP_SECONDS,
             save_dir: String::new(),
-            microphone: String::new(),
+            microphone: "default".to_string(),
             encoder: "auto".to_string(),
             quality: "high".to_string(),
             resolution: "720p".to_string(),
@@ -84,8 +87,9 @@ impl Default for Config {
             microphone_volume: 1.0,
             audio_bitrate_kbps: DEFAULT_AUDIO_BITRATE_KBPS,
             buffer_mb: DEFAULT_BUFFER_MB,
-            monitor: 0,
+            monitor: -2,
             toast: true,
+            toast_position: "bottom_right".to_string(),
         }
     }
 }
@@ -181,12 +185,23 @@ impl Config {
         self.system_volume = self.system_volume.clamp(0.0, 2.0);
         self.microphone_volume = self.microphone_volume.clamp(0.0, 2.0);
         self.microphone = self.microphone.trim().to_string();
+        if self.microphone.is_empty() {
+            // Alte Standardwerte (leer) bedeuten jetzt: Windows-Standardgeraet an.
+            self.microphone = "default".to_string();
+        }
         self.audio_bitrate_kbps = self
             .audio_bitrate_kbps
             .clamp(MIN_AUDIO_BITRATE_KBPS, MAX_AUDIO_BITRATE_KBPS);
         self.buffer_mb = self.buffer_mb.clamp(MIN_BUFFER_MB, MAX_BUFFER_MB);
-        if self.monitor > 15 {
-            self.monitor = 0;
+        if self.monitor > 15 || self.monitor < -2 {
+            self.monitor = -2;
+        }
+        self.toast_position = self.toast_position.trim().to_ascii_lowercase();
+        if !matches!(
+            self.toast_position.as_str(),
+            "top_right" | "top_left" | "bottom_left" | "bottom_right"
+        ) {
+            self.toast_position = "bottom_right".to_string();
         }
         if let Some(mbps) = self.bitrate_mbps {
             if !(1..=100).contains(&mbps) {
@@ -476,7 +491,9 @@ mod tests {
         assert_eq!(c.encoder, "auto");
         assert_eq!(c.audio_bitrate_kbps, 192);
         assert_eq!(c.buffer_mb, 256);
-        assert_eq!(c.monitor, 0);
+        assert_eq!(c.monitor, -2);
+        assert_eq!(c.microphone, "default");
+        assert_eq!(c.toast_position, "bottom_right");
         assert!(c.toast);
         assert_eq!(parse_hotkey("F9"), Some(0x78));
         assert_eq!(parse_hotkey("f1"), Some(0x70));
@@ -540,11 +557,15 @@ mod tests {
         c.audio_bitrate_kbps = 9999;
         c.buffer_mb = 1;
         c.monitor = 99;
+        c.microphone = "  ".into();
+        c.toast_position = "Mitte".into();
         c.hotkey = "ctrl+shift+f8".into();
         c.sanitize();
         assert_eq!(c.audio_bitrate_kbps, MAX_AUDIO_BITRATE_KBPS);
         assert_eq!(c.buffer_mb, MIN_BUFFER_MB);
-        assert_eq!(c.monitor, 0);
+        assert_eq!(c.monitor, -2);
+        assert_eq!(c.microphone, "default");
+        assert_eq!(c.toast_position, "bottom_right");
         assert_eq!(c.hotkey, "Ctrl+Shift+F8");
     }
 

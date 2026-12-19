@@ -1,7 +1,7 @@
 //! Direct2D-/DirectWrite-Zeichnung der Oberflaeche (monochrom, Theme-Farben).
 
 use super::layout::{
-    clip_frac, compute, frac_u32, slider_knob_x, ClipRowLayout, Layout, Rect, Segment,
+    clip_frac, compute, frac_u32, slider_knob_x, ClipRowLayout, Layout, MenuLayout, Rect, Segment,
 };
 use super::{App, View};
 use crate::config::{
@@ -11,6 +11,7 @@ use crate::gallery::{format_date_time, format_duration};
 use crate::theme::Theme;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, RECT, SIZE, D2DERR_RECREATE_TARGET};
@@ -58,6 +59,8 @@ pub struct Renderer {
     hwnd_target: Option<ID2D1HwndRenderTarget>,
     target: Option<ID2D1RenderTarget>,
     thumbs: HashMap<PathBuf, ThumbCache>,
+    /// Zuletzt gerenderter Video-Frame der Abspielansicht (nur einer).
+    player_bitmap: Option<(u64, ID2D1Bitmap)>,
 }
 
 impl Renderer {
@@ -75,6 +78,7 @@ impl Renderer {
                 hwnd_target: None,
                 target: None,
                 thumbs: HashMap::new(),
+                player_bitmap: None,
             })
         }
     }
@@ -137,12 +141,58 @@ impl Renderer {
         self.hwnd_target = None;
         self.target = None;
         self.thumbs.clear();
+        self.player_bitmap = None;
+    }
+
+    /// Kopiert einen neuen Video-Frame einmal in eine D2D-Bitmap (nur bei neuer seq).
+    fn prepare_player_bitmap(&mut self, app: &App) {
+        let Some(frame) = &app.player_frame else {
+            self.player_bitmap = None;
+            return;
+        };
+        if let Some((seq, _)) = &self.player_bitmap {
+            if *seq == frame.seq {
+                return;
+            }
+        }
+        let w = frame.width;
+        let h = frame.height;
+        if w < 2 || h < 2 || frame.bgra.len() < (w as usize * h as usize * 4) {
+            return;
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let size = D2D_SIZE_U { width: w, height: h };
+        let created = unsafe {
+            self.rt().CreateBitmap(
+                size,
+                Some(frame.bgra.as_ptr() as *const c_void),
+                w * 4,
+                &props,
+            )
+        };
+        if let Ok(bmp) = created {
+            self.player_bitmap = Some((frame.seq, bmp));
+        }
     }
 
     pub fn paint(&mut self, hwnd: HWND, app: &App) -> Result<()> {
         self.ensure_target(hwnd)?;
         let l = compute(app);
-        self.prepare_thumbs(app, &l);
+        if app.view == View::Player {
+            self.prepare_player_bitmap(app);
+        } else if self.player_bitmap.is_some() {
+            self.player_bitmap = None;
+        }
+        if app.view == View::Main {
+            self.prepare_thumbs(app, &l);
+        }
         let body = {
             let rt = self.rt();
             unsafe {
@@ -380,8 +430,19 @@ impl Renderer {
             self.rt().Clear(Some(&bg));
         }
         match app.view {
-            View::Main => self.draw_main(app, l, t, s)?,
+            View::Main => {
+                self.draw_main(app, l, t, s)?;
+                if let Some(menu) = &l.menu {
+                    if app.settings_open {
+                        self.draw_menu(menu, t, s, app)?;
+                    }
+                }
+            }
             View::Advanced => self.draw_advanced(app, l, t, s)?,
+            View::Player => {
+                self.draw_player(app, l, t, s)?;
+                return Ok(());
+            }
         }
         self.draw_footer(app, l, t, s)?;
         if let Some(popup) = &app.popup {
@@ -460,6 +521,23 @@ impl Renderer {
             s,
         )?;
 
+        // Settings-Menue: drei Punkte rechts oben.
+        let gear_hover = m.gear.contains(mouse.0, mouse.1) || app.settings_open;
+        if gear_hover {
+            self.fill_round(m.gear, 7.0 * s, t.text, 0.08)?;
+        }
+        let gx = m.gear.x + m.gear.w * 0.5;
+        let gy = m.gear.y + m.gear.h * 0.5;
+        for dx in [-7.0f32, 0.0, 7.0] {
+            self.fill_circle(
+                gx + dx * s,
+                gy,
+                2.0 * s,
+                if gear_hover { t.text } else { t.secondary },
+                1.0,
+            )?;
+        }
+
         let enc_kind = if st.encoder.contains("(Hardware)") {
             "Hardware"
         } else if st.encoder.contains("(Software)") {
@@ -522,7 +600,9 @@ impl Renderer {
         )?;
 
         // Meldung / Fehler
-        let msg = if let Some(n) = &app.notice {
+        let msg = if app.hotkey_capture {
+            "Taste drücken … (Esc bricht ab)".to_string()
+        } else if let Some(n) = &app.notice {
             n.clone()
         } else if let Some(e) = &st.error {
             e.clone()
@@ -1433,6 +1513,234 @@ impl Renderer {
             kr,
             if enabled { t.text } else { t.dimmed },
             1.0,
+        )?;
+        Ok(())
+    }
+
+    fn draw_menu(&self, menu: &MenuLayout, t: &Theme, s: f32, app: &App) -> Result<()> {
+        self.fill_round(menu.panel, 10.0 * s, t.line, 1.0)?;
+        self.stroke_round(menu.panel, 10.0 * s, t.text, 0.10, s)?;
+        let mouse = app.mouse;
+        for item in &menu.items {
+            let hovered = item.rect.contains(mouse.0, mouse.1);
+            if hovered {
+                self.fill_round(item.rect, 6.0 * s, t.text, 0.10)?;
+            }
+            let val_w = if item.value.is_empty() { 0.0 } else { 112.0 * s };
+            self.text(
+                item.label,
+                Rect::new(item.rect.x + 12.0 * s, item.rect.y, item.rect.w - 24.0 * s - val_w, item.rect.h),
+                13.0,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                if hovered { t.text } else { t.secondary },
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+                false,
+                s,
+            )?;
+            if !item.value.is_empty() {
+                self.text(
+                    &item.value,
+                    Rect::new(item.rect.x + item.rect.w - 12.0 * s - val_w, item.rect.y, val_w, item.rect.h),
+                    12.0,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    t.secondary,
+                    1.0,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    false,
+                    true,
+                    s,
+                )?;
+            }
+        }
+        self.line(
+            menu.panel.x + 10.0 * s,
+            menu.separator_y,
+            menu.panel.right() - 10.0 * s,
+            menu.separator_y,
+            t.text,
+            0.14,
+            s,
+        )?;
+        Ok(())
+    }
+
+    fn draw_player(&self, app: &App, l: &Layout, t: &Theme, s: f32) -> Result<()> {
+        let p = &l.player;
+        let mouse = app.mouse;
+        let snap = match &app.player {
+            Some(player) => player.snapshot(),
+            None => crate::player::PlayerSnapshot {
+                duration_secs: 0.0,
+                position_secs: 0.0,
+                playing: false,
+                muted: app.player_muted,
+                has_audio: false,
+                hw_decode: false,
+                finished: false,
+                error: Some("Kein Clip geöffnet".to_string()),
+            },
+        };
+
+        // Kopf: Zurueck-Pfeil + Dateiname
+        let back_hover = p.back.contains(mouse.0, mouse.1);
+        if back_hover {
+            self.fill_round(p.back, 6.0 * s, t.text, 0.07)?;
+        }
+        self.text(
+            "‹  Zurück",
+            p.back,
+            13.0,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            if back_hover { t.text } else { t.secondary },
+            1.0,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+            false,
+            s,
+        )?;
+        let title = app
+            .clips
+            .iter()
+            .find(|c| Some(&c.path) == app.current_player_path().as_ref())
+            .map(|c| c.file_name.clone())
+            .unwrap_or_else(|| "Clip".to_string());
+        self.text(
+            &title,
+            p.title,
+            12.5,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            t.secondary,
+            1.0,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+            true,
+            s,
+        )?;
+
+        // Video gross, schwarzer Hintergrund, Seitenverhaeltnis erhalten
+        self.fill_round(p.video, 8.0 * s, 0x000000, 1.0)?;
+        if let Some((seq, bmp)) = &self.player_bitmap {
+            let _ = seq;
+            let size = unsafe { bmp.GetPixelSize() };
+            let (bw, bh) = (size.width.max(1) as f32, size.height.max(1) as f32);
+            let v = p.video;
+            let scale = (v.w / bw).min(v.h / bh);
+            let dw = bw * scale;
+            let dh = bh * scale;
+            let dest = Rect::new(v.x + (v.w - dw) * 0.5, v.y + (v.h - dh) * 0.5, dw, dh);
+            let d = d2d_rect(dest);
+            unsafe {
+                self.rt().DrawBitmap(
+                    bmp,
+                    Some(&d),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            }
+        } else {
+            let msg = match &snap.error {
+                Some(e) => format!("Kein Bild: {e}"),
+                None => "Lädt …".to_string(),
+            };
+            self.text(
+                &msg,
+                p.video,
+                13.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                t.secondary,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+                true,
+                s,
+            )?;
+        }
+
+        // Steuerleiste: Play/Pause, Zeitleiste, Zeit, Ton an/aus
+        let play_hover = p.play.contains(mouse.0, mouse.1);
+        if play_hover {
+            self.fill_round(p.play, 8.0 * s, t.text, 0.10)?;
+        }
+        self.stroke_round(p.play, 8.0 * s, if play_hover { t.text } else { t.line }, 1.0, s)?;
+        let play_label = if snap.playing {
+            "Pause"
+        } else if snap.finished {
+            "Nochmal"
+        } else {
+            "Play"
+        };
+        self.text(
+            play_label,
+            p.play,
+            11.5,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            t.text,
+            1.0,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+            false,
+            s,
+        )?;
+
+        let frac = if snap.duration_secs > 0.0 {
+            (snap.position_secs / snap.duration_secs).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let tl = p.timeline;
+        let cy = tl.y + tl.h * 0.5;
+        let x0 = tl.x + 4.0 * s;
+        let x1 = tl.right() - 4.0 * s;
+        let th = 4.0 * s;
+        self.fill_round(Rect::new(x0, cy - th * 0.5, (x1 - x0).max(1.0), th), th * 0.5, t.line, 1.0)?;
+        let kx = x0 + frac * (x1 - x0).max(1.0);
+        self.fill_round(Rect::new(x0, cy - th * 0.5, (kx - x0).max(0.0), th), th * 0.5, t.text, 1.0)?;
+        self.fill_circle(kx, cy, 5.5 * s, t.text, 1.0)?;
+
+        let time_text = format!(
+            "{} / {}",
+            format_duration(snap.position_secs),
+            format_duration(snap.duration_secs)
+        );
+        self.text(
+            &time_text,
+            p.time,
+            11.5,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            t.secondary,
+            1.0,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+            false,
+            false,
+            s,
+        )?;
+
+        let mute_hover = p.mute.contains(mouse.0, mouse.1);
+        if mute_hover {
+            self.fill_round(p.mute, 8.0 * s, t.text, 0.10)?;
+        }
+        self.stroke_round(p.mute, 8.0 * s, if mute_hover { t.text } else { t.line }, 1.0, s)?;
+        let mute_label = if !snap.has_audio {
+            "Kein Ton"
+        } else if snap.muted {
+            "Ton aus"
+        } else {
+            "Ton an"
+        };
+        self.text(
+            mute_label,
+            p.mute,
+            11.5,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            if snap.has_audio { t.text } else { t.dimmed },
+            1.0,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+            false,
+            s,
         )?;
         Ok(())
     }
