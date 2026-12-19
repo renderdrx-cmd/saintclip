@@ -158,7 +158,7 @@ pub fn worker_main(
     log::info("Player: Wiedergabe geschlossen, Decoder und Ressourcen freigegeben.");
     unsafe {
         let _ = MFShutdown();
-        windows::Win32::System::CoUninitialize();
+        windows::Win32::System::Com::CoUninitialize();
     }
 }
 
