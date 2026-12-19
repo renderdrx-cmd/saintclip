@@ -280,6 +280,8 @@ pub struct AudioStats {
     pub mic_signal_blocks: AtomicU64,
     system_peak_bits: AtomicU32,
     mic_peak_bits: AtomicU32,
+    /// Short-lived microphone level (0.0..1.0) for the live meter in the UI.
+    mic_level_bits: AtomicU32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -289,6 +291,8 @@ pub struct AudioStatsSnapshot {
     pub mic_signal_blocks: u64,
     pub system_peak: f32,
     pub mic_peak: f32,
+    /// Current microphone level with decay (0.0..1.0).
+    pub mic_level: f32,
 }
 
 impl AudioStats {
@@ -317,7 +321,16 @@ impl AudioStats {
             mic_signal_blocks: self.mic_signal_blocks.load(Ordering::Relaxed),
             system_peak: f32::from_bits(self.system_peak_bits.load(Ordering::Relaxed)),
             mic_peak: f32::from_bits(self.mic_peak_bits.load(Ordering::Relaxed)),
+            mic_level: f32::from_bits(self.mic_level_bits.load(Ordering::Relaxed)),
         }
+    }
+
+    /// Fast attack, slow release: keeps the live meter smooth without any timer.
+    fn set_level(slot: &AtomicU32, value: f32) -> f32 {
+        let prev = f32::from_bits(slot.load(Ordering::Relaxed));
+        let next = value.max(prev * 0.80).clamp(0.0, 1.0);
+        slot.store(next.to_bits(), Ordering::Relaxed);
+        next
     }
 }
 
@@ -1022,6 +1035,7 @@ fn mixer_thread(
             }
             AudioStats::raise_peak(&stats.system_peak_bits, sys_peak);
             AudioStats::raise_peak(&stats.mic_peak_bits, mic_peak);
+            AudioStats::set_level(&stats.mic_level_bits, mic_peak);
             if pcm_tx.send(RawAudioBlock { pts, pcm }).is_err() {
                 return; // audio encoder stopped
             }

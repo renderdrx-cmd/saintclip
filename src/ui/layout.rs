@@ -97,7 +97,6 @@ pub struct PlayerLayout {
 
 #[derive(Debug, Clone)]
 pub enum WKind {
-    Heading,
     Sub,
     Text,
     Divider,
@@ -524,11 +523,6 @@ impl<'a> Builder<'a> {
         self.y += px(h, self.s);
     }
 
-    fn heading(&mut self, t: &str) {
-        self.gap(8.0);
-        self.push(WKind::Heading, t, "", "", None, 38.0);
-    }
-
     fn sub(&mut self, t: &str, hint: &str) {
         self.gap(6.0);
         self.push(WKind::Sub, t, "", "", None, 26.0);
@@ -632,8 +626,6 @@ fn build_section(b: &mut Builder, app: &super::App) {
 fn build_recording(b: &mut Builder, app: &super::App) {
     let c = &app.config;
     let s = b.s;
-
-    b.heading("Recording");
 
     // ---------------- Clip settings ----------------
     b.sub("Clip settings", "Clip hotkeys and lengths, screenshots and game detection");
@@ -885,8 +877,6 @@ fn build_recording(b: &mut Builder, app: &super::App) {
 
 fn build_storage(b: &mut Builder, app: &super::App) {
     let c = &app.config;
-    b.heading("Storage");
-
     b.sub("Capture folder", "Where clips and screenshots are saved");
     b.text(&c.resolved_save_dir().to_string_lossy());
     let used = app.used_bytes();
@@ -944,8 +934,6 @@ fn build_storage(b: &mut Builder, app: &super::App) {
 
 fn build_app(b: &mut Builder, app: &super::App) {
     let c = &app.config;
-    b.heading("App");
-
     b.sub("Sound alerts", "Short quiet sound on clip, bookmark and screenshot");
     b.toggle("Sound alerts", c.sound_alerts, Act::SetKey("sound_alerts", None));
 

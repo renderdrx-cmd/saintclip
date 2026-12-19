@@ -35,7 +35,7 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 /// Shared state for the UI.
 #[derive(Clone)]
 pub struct Status {
-    /// "Startet ...", "Laeuft", "Fehler"
+    /// "Starting ...", "Recording", "Paused", "Error"
     pub state: String,
     /// Aktiver Video-Encoder inkl. Hardware/Software.
     pub encoder: String,
@@ -43,7 +43,7 @@ pub struct Status {
     pub capture: String,
     /// Aktive Audioquellen.
     pub audio: String,
-    /// Letzte Meldung (z. B. "Gespeichert - 20,3 s").
+    /// Last message (e.g. "Saved · 20.3 s").
     pub message: String,
     pub last_clip: Option<PathBuf>,
     pub clip_count: u32,
@@ -65,7 +65,7 @@ pub struct Status {
 impl Default for Status {
     fn default() -> Self {
         Self {
-            state: "Startet ...".to_string(),
+            state: "Starting ...".to_string(),
             encoder: "-".to_string(),
             capture: "-".to_string(),
             audio: "waiting".to_string(),
@@ -427,7 +427,7 @@ fn run_engine(
         config.audio_bitrate_kbps
     ));
     set_status(status, |s| {
-        s.state = "Startet ...".to_string();
+                                                    s.state = "Starting ...".to_string();
         s.capture = "starting ...".to_string();
     });
 
@@ -483,9 +483,9 @@ fn run_engine(
                 paused = true;
                 set_status(status, |s| {
                     s.state = "Paused".to_string();
-                    s.capture = "pausiert".to_string();
+                    s.capture = "paused".to_string();
                     s.encoder = "-".to_string();
-                    s.audio = "pausiert".to_string();
+                    s.audio = "paused".to_string();
                     s.message = "No game active – capture paused.".to_string();
                 });
             }
@@ -867,7 +867,7 @@ fn run_engine(
                 set_status(status, |s| {
                     s.capture =
                         format!("{source_width}x{source_height} -> {width}x{height} @ max. {fps} fps");
-                    if s.state == "Startet ..." {
+                    if s.state == "Starting ..." {
                         s.state = "Recording".to_string();
                         s.error = None;
                     }
@@ -1035,9 +1035,9 @@ fn run_engine(
                     paused = true;
                     set_status(status, |s| {
                         s.state = "Paused".to_string();
-                        s.capture = "pausiert".to_string();
+                        s.capture = "paused".to_string();
                         s.encoder = "-".to_string();
-                        s.audio = "pausiert".to_string();
+                        s.audio = "paused".to_string();
                         s.message = "Recording paused (hotkey).".to_string();
                     });
                 } else {
@@ -1050,7 +1050,7 @@ fn run_engine(
                         Ok(v) => {
                             paused = false;
                             set_status(status, |s| {
-                                s.state = "Startet ...".to_string();
+                                s.state = "Starting ...".to_string();
                                 s.error = None;
                                 s.capture = format!(
                                     "{}x{} -> {}x{} @ max. {} fps",
@@ -1073,7 +1073,7 @@ fn run_engine(
                             ));
                         }
                         Err(e) => {
-                            let msg = format!("Video-Start fehlgeschlagen: {e:#}");
+                            let msg = format!("Video start failed: {e:#}");
                             log::error(&msg);
                             set_status(status, |s| {
                                 s.state = "Error".to_string();
@@ -1143,7 +1143,7 @@ fn run_engine(
                     avc = None;
                     video_gen = video_gen.wrapping_add(1).max(1);
                     set_status(status, |s| {
-                        s.state = "Startet ...".to_string();
+                        s.state = "Starting ...".to_string();
                         s.error = None;
                         s.encoder = "waiting".to_string();
                         s.capture = "starting ...".to_string();
@@ -1192,7 +1192,16 @@ fn run_engine(
                 }
                 if mode_changed {
                     next_game_check = Instant::now();
-                    match config.game_mode.as_str() {
+                    let effective_games =
+                        config.game_mode == "games" && config.game_detection;
+                    let mode_key = if effective_games {
+                        "games"
+                    } else if config.game_mode == "games" {
+                        "always"
+                    } else {
+                        config.game_mode.as_str()
+                    };
+                    match mode_key {
                         "games" => {
                             next_game_check = Instant::now();
                         }
@@ -1207,7 +1216,7 @@ fn run_engine(
                                 match VideoPipeline::start(&config, tx.clone(), video_gen, shot.clone()) {
                                     Ok(v) => {
                                         set_status(status, |s| {
-                                            s.state = "Startet ...".to_string();
+                                            s.state = "Starting ...".to_string();
                                             s.error = None;
                                             s.capture = format!(
                                                 "{}x{} -> {}x{} @ max. {} fps",
@@ -1230,7 +1239,7 @@ fn run_engine(
                                     }
                                     Err(e) => {
                                         let msg = format!("{e:#}");
-                                        log::error(&format!("Video-Start fehlgeschlagen: {msg}"));
+                                        log::error(&format!("Video start failed: {msg}"));
                                         set_status(status, |s| {
                                             s.state = "Error".to_string();
                                             s.error = Some(msg.clone());

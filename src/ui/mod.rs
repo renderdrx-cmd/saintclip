@@ -382,7 +382,7 @@ impl App {
             .last_status
             .mic_stats
             .as_ref()
-            .map(|s| s.snapshot().mic_peak)
+            .map(|s| s.snapshot().mic_level)
             .unwrap_or(0.0);
         (peak * 2.5).clamp(0.0, 1.0)
     }
@@ -2416,7 +2416,7 @@ fn play_alert() {
     unsafe {
         use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
         let _ = PlaySoundW(
-            w!("SystemNotification"),
+            w!("SystemAsterisk"),
             windows::Win32::Foundation::HMODULE::default(),
             SND_ALIAS | SND_ASYNC | SND_NODEFAULT,
         );

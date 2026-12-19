@@ -1247,20 +1247,6 @@ impl Renderer {
         let px = move |v: f32| v * s;
         let hover = r.contains(mouse.0, mouse.1) && sl_in_view(app, r);
         match &wd.kind {
-            WKind::Heading => {
-                self.text(
-                    &wd.label,
-                    r,
-                    21.0,
-                    DWRITE_FONT_WEIGHT_BOLD,
-                    t.text,
-                    1.0,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    false,
-                    false,
-                    s,
-                )?;
-            }
             WKind::Sub => {
                 self.text(
                     &wd.label,
