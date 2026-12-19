@@ -1,0 +1,43 @@
+//! WGC + D3D11-Zustand des Capture-Threads.
+
+use super::prelude::*;
+use super::source::FrameSource;
+
+/// WGC + D3D11-Zustand des Capture-Threads.
+pub(super) struct Capturer {
+    pub(super) device: ID3D11Device,
+    pub(super) context: ID3D11DeviceContext,
+    pub(super) video_device: ID3D11VideoDevice,
+    pub(super) video_context: ID3D11VideoContext,
+    pub(super) processor: ID3D11VideoProcessor,
+    pub(super) processor_enum: ID3D11VideoProcessorEnumerator,
+    pub(super) nv12_texture: ID3D11Texture2D,
+    pub(super) out_view: Option<ID3D11VideoProcessorOutputView>,
+    pub(super) staging: ID3D11Texture2D,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) source_width: u32,
+    pub(super) source_height: u32,
+    pub(super) composite_w: u32,
+    pub(super) composite_h: u32,
+    pub(super) all_monitors: bool,
+    pub(super) sources: Vec<FrameSource>,
+    pub(super) interop: IGraphicsCaptureItemInterop,
+    pub(super) winrt_device: IDirect3DDevice,
+    pub(super) include_cursor: bool,
+    pub(super) label: String,
+}
+
+impl Capturer {
+    pub(super) fn new(include_cursor: bool, monitor: i32) -> Result<Self> {
+        unsafe { Self::new_inner(include_cursor, Some(monitor), None) }
+            .map_err(|e| anyhow!("{e:#}"))
+    }
+
+    /// Fallback: WGC-Fensteraufnahme eines einzelnen Fensters (exklusiver
+    /// Fullscreen). Gleiche Pipeline wie die Monitoraufnahme, nur eine Quelle.
+    pub(super) fn new_window(include_cursor: bool, hwnd: HWND) -> Result<Self> {
+        unsafe { Self::new_inner(include_cursor, None, Some(hwnd)) }
+            .map_err(|e| anyhow!("{e:#}"))
+    }
+}
