@@ -17,8 +17,8 @@ pub(super) struct FrameSource {
     pub(super) item: GraphicsCaptureItem,
     pub(super) pool: Direct3D11CaptureFramePool,
     pub(super) session: GraphicsCaptureSession,
-    pub(super) _token: EventRegistrationToken,
-    pub(super) _wake_rx: Receiver<()>,
+    _token: EventRegistrationToken,
+    _wake_rx: Receiver<()>,
     /// Neuester WGC-Frame; bleibt offen, damit seine Textur bei statischem
     /// Desktop fuer weitere Frames wiederverwendet werden kann.
     pub(super) held: Option<Direct3D11CaptureFrame>,
