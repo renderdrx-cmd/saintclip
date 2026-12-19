@@ -310,7 +310,7 @@ impl Renderer {
     fn fill_round(&self, r: Rect, radius: f32, hex: u32, alpha: f32) -> Result<()> {
         let b = self.brush(hex, alpha)?;
         let rr = round_rect(r, radius);
-        unsafe { self.rt().FillRoundedRectangle(&rr, &b) }
+        unsafe { self.rt().FillRoundedRectangle(&rr, &b) };
         Ok(())
     }
 
@@ -328,7 +328,7 @@ impl Renderer {
             radiusX: radius,
             radiusY: radius,
         };
-        unsafe { self.rt().FillEllipse(&e, &b) }
+        unsafe { self.rt().FillEllipse(&e, &b) };
         Ok(())
     }
 
@@ -829,7 +829,7 @@ impl Renderer {
         // Trennlinie + Galerie
         let divider_y = px(441.0);
         self.fill_rect(
-            Rect::new(px(26.0), divider_y, px(504.0), (1.0 * s).max(1.0)),
+            Rect::new(px(28.0), divider_y, px(504.0), (1.0 * s).max(1.0)),
             t.line,
             1.0,
         )?;
