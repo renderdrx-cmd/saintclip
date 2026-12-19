@@ -11,7 +11,7 @@
 //! Monitor bzw. Mikrofon/Audio-Bitrate werden nur die betroffenen Pipelines
 //! (Video bzw. Audio) neu gestartet.
 
-use crate::audio::{start_audio, AudioPipeline, VolumeControl};
+use crate::audio::{start_audio, AudioPipeline, AudioStats, VolumeControl};
 use crate::buffer::{EncodedSample, SampleRing};
 use crate::capture::{monitor_size, spawn_capture_worker};
 use crate::clip::{assemble_clip, write_clip, ClipInput};
@@ -254,6 +254,9 @@ impl VideoPipeline {
 struct AudioState {
     pipeline: Option<AudioPipeline>,
     worker: Option<JoinHandle<()>>,
+    stats: Arc<AudioStats>,
+    system_label: Option<String>,
+    microphone_label: Option<String>,
 }
 
 impl AudioState {
@@ -274,21 +277,36 @@ fn start_audio_state(
     generation: u32,
     status: &SharedStatus,
 ) -> AudioState {
+    let stats = Arc::new(AudioStats::default());
     let (pcm_tx, pcm_rx) = sync_channel::<RawAudioBlock>(64);
     let worker = spawn_audio_worker(pcm_rx, events, generation, config.audio_bitrate_bps());
-    let pipeline = match start_audio(config, pcm_tx.clone(), volumes) {
+    let mut system_label = None;
+    let mut microphone_label = None;
+    let pipeline = match start_audio(config, pcm_tx.clone(), volumes, stats.clone()) {
         Ok(p) => {
             let label = match &p.microphone_label {
                 Some(mic) => format!("Systemton ({}) + Mikrofon ({})", p.system_label, mic),
                 None => format!("Systemton ({})", p.system_label),
             };
+            log::info(&format!(
+                "Audioquellen: Systemton=ja ({}), Mikrofon={}",
+                p.system_label,
+                match &p.microphone_label {
+                    Some(mic) => format!("ja ({mic})"),
+                    None => "nein (in Konfiguration aus oder nicht verfuegbar)".to_string(),
+                }
+            ));
             log::info(&format!("Audio bereit: {label}"));
             set_status(status, |s| s.audio = label);
+            system_label = Some(p.system_label.clone());
+            microphone_label = p.microphone_label.clone();
             Some(p)
         }
         Err(e) => {
             let msg = format!("Audio nicht verfuegbar: {e:#}");
-            log::warn(&msg);
+            log::warn(&format!(
+                "Audioquellen: Systemton=nein, Mikrofon=nein ({msg})"
+            ));
             set_status(status, |s| s.audio = msg);
             None
         }
@@ -297,6 +315,9 @@ fn start_audio_state(
     AudioState {
         pipeline,
         worker: Some(worker),
+        stats,
+        system_label,
+        microphone_label,
     }
 }
 
@@ -433,7 +454,9 @@ fn run_engine(
                 if generation != audio_gen {
                     continue;
                 }
-                log::warn(&format!("Audio: {message}"));
+                log::warn(&format!(
+                    "Audio: {message} -> Audiospur fehlt im Clip (Systemton und Mikrofon nicht enthalten)."
+                ));
                 audio_ring.clear();
                 set_status(status, |s| s.audio = message);
                 if let Some(a) = audio.as_mut() {
@@ -489,6 +512,7 @@ fn run_engine(
                         avc.as_ref(),
                         v.width,
                         v.height,
+                        audio.as_ref(),
                         status,
                     );
                 } else {
@@ -634,11 +658,12 @@ fn handle_save(
     avc: Option<&AvcConfig>,
     width: u32,
     height: u32,
+    audio: Option<&AudioState>,
     status: &SharedStatus,
 ) {
     set_status(status, |s| s.message = "Speichere Clip ...".to_string());
 
-    let result = (|| -> Result<(PathBuf, f64, usize)> {
+    let result = (|| -> Result<(PathBuf, f64, usize, usize, usize, f64)> {
         let avc = avc.ok_or_else(|| anyhow!("noch keine Videodaten (SPS/PPS fehlen)"))?;
         let (video_samples, range) = video_ring
             .samples_for_clip(config.clip_seconds_100ns())
@@ -660,14 +685,17 @@ fn handle_save(
             audio_bitrate_bps: config.audio_bitrate_bps(),
         })?;
         let size = bytes.len();
+        let video_count = video_samples.len();
+        let audio_count = audio_samples.len();
+        let audio_seconds = audio_count as f64 * 1024.0 / 48_000.0;
         let save_dir = config.resolved_save_dir();
         let path = write_clip(&save_dir, &bytes, SystemTime::now())?;
         let seconds = (range.end_pts - range.start_pts) as f64 / 10_000_000.0;
-        Ok((path, seconds, size))
+        Ok((path, seconds, size, video_count, audio_count, audio_seconds))
     })();
 
     match result {
-        Ok((path, seconds, size)) => {
+        Ok((path, seconds, size, video_count, audio_count, audio_seconds)) => {
             // Genau diese Zeile steht auch in Konsole und Logdatei.
             log::info(&format!(
                 "gespeichert: {} ({:.1} s, {:.2} MB, ohne Nachkodieren)",
@@ -675,6 +703,56 @@ fn handle_save(
                 seconds,
                 size as f64 / (1024.0 * 1024.0)
             ));
+            let achieved_fps = if seconds > 0.0 {
+                video_count as f64 / seconds
+            } else {
+                0.0
+            };
+            log::info(&format!(
+                "Videospur im Clip: {video_count} Frames in {:.2} s ({:.1} fps), Zeitstempel aus QPC.",
+                seconds, achieved_fps
+            ));
+            // Klar protokollieren, ob und welche Audioquellen in der Spur sind.
+            let system_label = audio.and_then(|a| a.system_label.as_deref());
+            let mic_label = audio.and_then(|a| a.microphone_label.as_deref());
+            if audio_count == 0 {
+                log::warn(&format!(
+                    "Audiospur im Clip: NEIN (keine AAC-Pakete im Zeitfenster). Systemton: {}, Mikrofon: {}",
+                    match system_label {
+                        Some(l) => format!("ja ({l})"),
+                        None => "nein".to_string(),
+                    },
+                    match mic_label {
+                        Some(l) => format!("ja ({l})"),
+                        None => "nein".to_string(),
+                    }
+                ));
+            } else {
+                let snap = audio.map(|a| a.stats.snapshot());
+                let (blocks, sys_sig, mic_sig, sys_peak, mic_peak) = match snap {
+                    Some(s) => (
+                        s.mixed_blocks,
+                        s.system_signal_blocks,
+                        s.mic_signal_blocks,
+                        s.system_peak,
+                        s.mic_peak,
+                    ),
+                    None => (0, 0, 0, 0.0, 0.0),
+                };
+                log::info(&format!(
+                    "Audiospur im Clip: JA, {audio_count} AAC-Frames ({audio_seconds:.2} s). Systemton: {} [{}] (Signal in {sys_sig}/{blocks} Bloecken, Peak {sys_peak:.3}); Mikrofon: {} [{}] (Signal in {mic_sig}/{blocks} Bloecken, Peak {mic_peak:.3}); Messwerte seit Aufnahmestart.",
+                    match system_label {
+                        Some(_) => "ja",
+                        None => "nein",
+                    },
+                    system_label.unwrap_or("aus/nicht verfuegbar"),
+                    match mic_label {
+                        Some(_) => "ja",
+                        None => "nein",
+                    },
+                    mic_label.unwrap_or("aus/nicht verfuegbar"),
+                ));
+            }
             set_status(status, |s| {
                 s.last_clip = Some(path.clone());
                 s.clip_count = s.clip_count.saturating_add(1);

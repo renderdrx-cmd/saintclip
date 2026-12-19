@@ -14,7 +14,7 @@ use crate::log;
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -225,6 +225,56 @@ impl VolumeControl {
 
     pub fn microphone(&self) -> f32 {
         f32::from_bits(self.microphone.load(Ordering::Relaxed))
+    }
+}
+
+/// Messwerte fuer die Diagnose: laufen Audio-Bloecke, und ist Signal darin?
+/// So steht im Log, ob Systemton und Mikrofon wirklich in der Spur sind.
+#[derive(Default)]
+pub struct AudioStats {
+    pub mixed_blocks: AtomicU64,
+    pub system_signal_blocks: AtomicU64,
+    pub mic_signal_blocks: AtomicU64,
+    system_peak_bits: AtomicU32,
+    mic_peak_bits: AtomicU32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AudioStatsSnapshot {
+    pub mixed_blocks: u64,
+    pub system_signal_blocks: u64,
+    pub mic_signal_blocks: u64,
+    pub system_peak: f32,
+    pub mic_peak: f32,
+}
+
+impl AudioStats {
+    fn raise_peak(slot: &AtomicU32, value: f32) {
+        let mut cur = slot.load(Ordering::Relaxed);
+        loop {
+            if value <= f32::from_bits(cur) {
+                break;
+            }
+            match slot.compare_exchange_weak(
+                cur,
+                value.to_bits(),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(v) => cur = v,
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> AudioStatsSnapshot {
+        AudioStatsSnapshot {
+            mixed_blocks: self.mixed_blocks.load(Ordering::Relaxed),
+            system_signal_blocks: self.system_signal_blocks.load(Ordering::Relaxed),
+            mic_signal_blocks: self.mic_signal_blocks.load(Ordering::Relaxed),
+            system_peak: f32::from_bits(self.system_peak_bits.load(Ordering::Relaxed)),
+            mic_peak: f32::from_bits(self.mic_peak_bits.load(Ordering::Relaxed)),
+        }
     }
 }
 
@@ -538,6 +588,7 @@ fn mixer_thread(
     pcm_tx: SyncSender<RawAudioBlock>,
     stop: Arc<AtomicBool>,
     volumes: Arc<VolumeControl>,
+    stats: Arc<AudioStats>,
 ) {
     let mut sys_buf: VecDeque<f32> = VecDeque::with_capacity(OUT_RATE as usize * 2);
     let mut mic_buf: VecDeque<f32> = VecDeque::new();
@@ -561,10 +612,26 @@ fn mixer_thread(
             let sys_vol = volumes.system();
             let mic_vol = volumes.microphone();
             let mut pcm = Vec::with_capacity(BLOCK_FRAMES * 2);
+            let mut sys_peak = 0f32;
+            let mut mic_peak = 0f32;
             for i in 0..BLOCK_FRAMES * 2 {
-                let v = (sys[i] * sys_vol + mic[i] * mic_vol).clamp(-1.0, 1.0);
+                let s = sys[i] * sys_vol;
+                let m = mic[i] * mic_vol;
+                sys_peak = sys_peak.max(s.abs());
+                mic_peak = mic_peak.max(m.abs());
+                let v = (s + m).clamp(-1.0, 1.0);
                 pcm.push((v * 32767.0).round() as i16);
             }
+            // Diagnose: laufen Bloecke, und ist Signal in Systemton/Mikrofon?
+            stats.mixed_blocks.fetch_add(1, Ordering::Relaxed);
+            if sys_peak > 0.001 {
+                stats.system_signal_blocks.fetch_add(1, Ordering::Relaxed);
+            }
+            if mic_peak > 0.0005 {
+                stats.mic_signal_blocks.fetch_add(1, Ordering::Relaxed);
+            }
+            AudioStats::raise_peak(&stats.system_peak_bits, sys_peak);
+            AudioStats::raise_peak(&stats.mic_peak_bits, mic_peak);
             if pcm_tx.send(RawAudioBlock { pts, pcm }).is_err() {
                 return; // Audio-Encoder beendet
             }
@@ -612,6 +679,7 @@ pub fn start_audio(
     config: &Config,
     pcm_tx: SyncSender<RawAudioBlock>,
     volumes: Arc<VolumeControl>,
+    stats: Arc<AudioStats>,
 ) -> Result<AudioPipeline> {
     let loopback = open_loopback()?;
     let system_label = loopback.name.clone();
@@ -660,9 +728,10 @@ pub fn start_audio(
     let mixer = {
         let stop = stop.clone();
         let volumes = volumes.clone();
+        let stats = stats.clone();
         thread::Builder::new()
             .name("saintclip-audio-mixer".into())
-            .spawn(move || mixer_thread(mix_rx, pcm_tx, stop, volumes))
+            .spawn(move || mixer_thread(mix_rx, pcm_tx, stop, volumes, stats))
             .context("Audio-Mixer-Thread konnte nicht gestartet werden")?
     };
 

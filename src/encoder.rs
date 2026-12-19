@@ -30,11 +30,19 @@ const AAC_SAMPLE_RATE: u32 = 48_000;
 const AAC_CHANNELS: u16 = 2;
 const AAC_FRAME_DURATION_100NS: i64 = 213_333;
 
-/// Rohbild vom Capture-Thread: NV12, volle Frames ohne Padding.
-#[derive(Clone)]
+/// Media-Foundation-Sample, das sicher an den Encoder-Thread uebergeben werden
+/// kann (MF-Samples sind freethreaded/agile Objekte).
+pub struct VideoSample(pub IMFSample);
+unsafe impl Send for VideoSample {}
+
+/// Rohbild vom Capture-Thread: NV12, volle Frames ohne Padding, bereits in
+/// einem MF-Sample mit Systemspeicher-Puffer (kein zusaetzliches Kopieren im
+/// Encoder-Thread). Wiederholte Frames teilen sich denselben Puffer.
 pub struct RawVideoFrame {
     pub pts: i64,
-    pub nv12: Vec<u8>,
+    /// Gemessene Dauer seit dem vorherigen Frame (100 ns), aus der QPC-Uhr.
+    pub duration: i64,
+    pub sample: VideoSample,
 }
 
 /// Rohaudio vom Mixer: PCM 16 Bit, Stereo, 48 kHz.
@@ -253,9 +261,13 @@ fn make_input_sample(data: &[u8], pts: i64, duration: i64) -> Result<IMFSample> 
     }
 }
 
-/// Ergebnis eines ProcessOutput-Aufrufs.
+/// Ergebnis eines ProcessOutput-Aufrufs mit den Zeitstempeln des Ausgangssamples.
 enum OutputStep {
-    Sample(Vec<u8>),
+    Sample {
+        data: Vec<u8>,
+        pts: Option<i64>,
+        duration: Option<i64>,
+    },
     NeedMoreInput,
     StreamChanged,
 }
@@ -276,6 +288,8 @@ pub struct VideoEncoder {
     output_provided_by_mft: bool,
     output_cb_size: u32,
     need_input: u32,
+    last_out_pts: Option<i64>,
+    /// Eingabe-Zeitstempel als Rueckfall, falls ein MFT keinen Ausgangs-Zeitstempel setzt.
     pending_pts: VecDeque<(i64, i64)>,
     config: Option<AvcConfig>,
     config_dirty: bool,
@@ -369,6 +383,7 @@ impl VideoEncoder {
             output_provided_by_mft,
             output_cb_size: out_info.cbSize,
             need_input: 0,
+            last_out_pts: None,
             pending_pts: VecDeque::new(),
             config: None,
             config_dirty: false,
@@ -474,8 +489,10 @@ impl VideoEncoder {
         match hr {
             Ok(()) => {
                 let sample = out_sample.ok_or_else(|| anyhow!("Encoder lieferte kein Ausgangssample"))?;
+                let pts = unsafe { sample.GetSampleTime() }.ok();
+                let duration = unsafe { sample.GetSampleDuration() }.ok();
                 let data = sample_to_vec(&sample)?;
-                Ok(OutputStep::Sample(data))
+                Ok(OutputStep::Sample { data, pts, duration })
             }
             Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(OutputStep::NeedMoreInput),
             Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => Ok(OutputStep::StreamChanged),
@@ -485,13 +502,31 @@ impl VideoEncoder {
 
     /// Verarbeitet ein Ausgangssample: AVCC normalisieren, Keyframe erkennen,
     /// SPS/PPS aus dem Bitstrom uebernehmen (falls kein Sequence-Header da war).
-    fn handle_output_data(&mut self, data: Vec<u8>, outputs: &mut Vec<RawEncodedVideo>) -> Result<()> {
-        let Some((pts, duration)) = self.pending_pts.pop_front() else {
-            bail!("Encoder lieferte mehr Ausgaben als Eingaben");
-        };
+    fn handle_output_data(
+        &mut self,
+        data: Vec<u8>,
+        pts: Option<i64>,
+        duration: Option<i64>,
+        outputs: &mut Vec<RawEncodedVideo>,
+    ) -> Result<()> {
+        let fallback = self.pending_pts.pop_front();
         if data.is_empty() {
             return Ok(());
         }
+        // Zeitstempel kommen aus dem Ausgangssample des Encoders (QPC-Basis).
+        // Falls der MFT keinen setzt, gilt der zugehoerige Eingabe-Zeitstempel.
+        let pts = match (pts.or_else(|| fallback.map(|(p, _)| p)), self.last_out_pts) {
+            (Some(p), Some(last)) if p <= last => last + 1,
+            (Some(p), _) => p,
+            (None, Some(last)) => last + self.frame_duration,
+            (None, None) => 0,
+        };
+        let duration = duration
+            .filter(|d| *d > 0)
+            .or_else(|| fallback.map(|(_, d)| d))
+            .unwrap_or(self.frame_duration)
+            .max(1);
+        self.last_out_pts = Some(pts);
         let avcc = annexb_to_avcc(&data)?;
         if avcc.sps.is_some() || avcc.pps.is_some() {
             let sps = avcc.sps.clone().or_else(|| self.config.as_ref().map(|c| c.sps.clone()));
@@ -533,7 +568,9 @@ impl VideoEncoder {
                 self.need_input = self.need_input.saturating_add(1);
             } else if ev_type == METransformHaveOutput.0 as u32 {
                 match self.process_one_output()? {
-                    OutputStep::Sample(data) => self.handle_output_data(data, outputs)?,
+                    OutputStep::Sample { data, pts, duration } => {
+                        self.handle_output_data(data, pts, duration, outputs)?
+                    }
                     OutputStep::NeedMoreInput => {}
                     OutputStep::StreamChanged => {
                         self.renegotiate_output()?;
@@ -547,12 +584,15 @@ impl VideoEncoder {
     }
 
     fn submit(&mut self, frame: RawVideoFrame) -> Result<()> {
-        let sample = make_input_sample(&frame.nv12, frame.pts, self.frame_duration)?;
-        self.pending_pts.push_back((frame.pts, self.frame_duration));
-        if let Err(e) = unsafe { self.transform.ProcessInput(0, &sample, 0) } {
-            self.pending_pts.pop_back();
+        let duration = frame.duration.max(1);
+        unsafe {
+            frame.sample.0.SetSampleTime(frame.pts)?;
+            frame.sample.0.SetSampleDuration(duration)?;
+        }
+        if let Err(e) = unsafe { self.transform.ProcessInput(0, &frame.sample.0, 0) } {
             return Err(anyhow!("ProcessInput fehlgeschlagen: {e}"));
         }
+        self.pending_pts.push_back((frame.pts, duration));
         Ok(())
     }
 
@@ -561,9 +601,9 @@ impl VideoEncoder {
         self.submit(frame)?;
         loop {
             match self.process_one_output()? {
-                OutputStep::Sample(data) => {
+                OutputStep::Sample { data, pts, duration } => {
                     // Software-Encoder liefern ggf. zuerst einen Stream-Wechsel.
-                    self.handle_output_data(data, outputs)?;
+                    self.handle_output_data(data, pts, duration, outputs)?;
                 }
                 OutputStep::NeedMoreInput => break,
                 OutputStep::StreamChanged => {
@@ -870,9 +910,12 @@ fn video_worker_main(
 
 pub struct AacEncoder {
     transform: IMFTransform,
+    label: String,
+    bitrate_bps: u32,
     output_provided_by_mft: bool,
     output_cb_size: u32,
     pending_pts: VecDeque<(i64, i64)>,
+    last_out_pts: Option<i64>,
 }
 
 impl AacEncoder {
@@ -896,11 +939,11 @@ impl AacEncoder {
         let mut last_err = String::from("kein AAC-Encoder-MFT gefunden");
         for (i, act) in candidates.iter().enumerate() {
             let name = activate_name(act, &format!("AAC-Encoder {}", i + 1));
-            match Self::open_activate(act, bitrate_bps) {
+            match Self::open_activate(act, &name, bitrate_bps) {
                 Ok(enc) => {
                     log::info(&format!(
-                        "Audio-Encoder aktiv: {name} (AAC-LC 48 kHz Stereo {} kbit/s)",
-                        bitrate_bps / 1000
+                        "Audio-Encoder aktiv: {name} (AAC-LC 48 kHz Stereo, {} kbit/s)",
+                        enc.bitrate_bps() / 1000
                     ));
                     return Ok(enc);
                 }
@@ -913,25 +956,32 @@ impl AacEncoder {
         bail!("{last_err}")
     }
 
-    fn open_activate(activate: &IMFActivate, bitrate_bps: u32) -> Result<Self> {
-        let transform: IMFTransform = unsafe { activate.ActivateObject()? };
-
-        // AAC-Ausgang (48 kHz, Stereo, roher AAC-Frame Payload-Typ 0).
+    fn build_output_type(rate: u32, channels: u16, bitrate_bps: u32) -> Result<IMFMediaType> {
         let out_type = unsafe { MFCreateMediaType()? };
         unsafe {
             out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
             out_type.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
-            out_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AAC_SAMPLE_RATE)?;
-            out_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, AAC_CHANNELS as u32)?;
+            out_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            out_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)?;
+            out_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels as u32)?;
             out_type.SetUINT32(&MF_MT_AUDIO_CHANNEL_MASK, 0x3)?; // FL | FR
-            out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps.clamp(64_000, 320_000))?;
-            out_type.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?; // roher AAC-Frame
+            // Der Microsoft-AAC-Encoder verlangt AVG_BYTES_PER_SECOND (Bytes/s),
+            // nicht AvgBitrate. Fehlt das Attribut, kommt 0xC00D36E6.
+            out_type.SetUINT32(
+                &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                ((bitrate_bps as u64 + 7) / 8).max(1) as u32,
+            )?;
+            out_type.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?; // 0 = roher AAC-Frame (kein ADTS)
             out_type.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)?; // AAC-LC
         }
-        unsafe { transform.SetOutputType(0, &out_type, 0) }
-            .context("AAC-Ausgangstyp wird nicht akzeptiert")?;
+        Ok(out_type)
+    }
 
-        // PCM-Eingang (16 Bit, 48 kHz, Stereo).
+    fn open_activate(activate: &IMFActivate, name: &str, bitrate_bps: u32) -> Result<Self> {
+        let transform: IMFTransform = unsafe { activate.ActivateObject()? };
+        let bitrate_bps = bitrate_bps.clamp(96_000, 256_000);
+
+        // 1. PCM-Eingang zuerst setzen (16 Bit, 48 kHz, Stereo).
         let in_type = unsafe { MFCreateMediaType()? };
         unsafe {
             in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
@@ -944,7 +994,89 @@ impl AacEncoder {
             in_type.SetUINT32(&MF_MT_AUDIO_CHANNEL_MASK, 0x3)?;
         }
         unsafe { transform.SetInputType(0, &in_type, 0) }
-            .context("PCM-Eingangstyp wird nicht akzeptiert")?;
+            .context("PCM-Eingangstyp (16 Bit, 48 kHz, Stereo) wird nicht akzeptiert")?;
+
+        // 2. Bevorzugten AAC-Ausgang (AAC-LC, 48 kHz, Stereo, roher Frame) testen.
+        let preferred = Self::build_output_type(AAC_SAMPLE_RATE, AAC_CHANNELS, bitrate_bps)?;
+        let mut accepted = false;
+        let mut last_err: Option<windows::core::Error> = None;
+        match unsafe { transform.SetOutputType(0, &preferred, 0) } {
+            Ok(()) => accepted = true,
+            Err(e) => {
+                log::warn(&format!(
+                    "{name}: bevorzugter AAC-Ausgangstyp ({} kbit/s) abgelehnt ({e}); versuche angebotene Typen.",
+                    bitrate_bps / 1000
+                ));
+                last_err = Some(e);
+            }
+        }
+        if !accepted {
+            // 3. Die vom MFT angebotenen Ausgangstypen der Reihe nach probieren.
+            for i in 0..64 {
+                let Ok(candidate) = (unsafe { transform.GetOutputAvailableType(0, i) }) else {
+                    break;
+                };
+                let subtype = unsafe { candidate.GetGUID(&MF_MT_SUBTYPE) }.unwrap_or_default();
+                if subtype != MFAudioFormat_AAC {
+                    continue;
+                }
+                let rate = unsafe { candidate.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND) }.unwrap_or(0);
+                let ch = unsafe { candidate.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) }.unwrap_or(0);
+                let payload = unsafe { candidate.GetUINT32(&MF_MT_AAC_PAYLOAD_TYPE) }.unwrap_or(0);
+                // MP4 braucht rohe AAC-Frames; 48 kHz Stereo ist fest verdrahtet.
+                if rate != AAC_SAMPLE_RATE || ch != AAC_CHANNELS as u32 || payload != 0 {
+                    continue;
+                }
+                match unsafe { transform.SetOutputType(0, &candidate, 0) } {
+                    Ok(()) => {
+                        accepted = true;
+                        log::info(&format!(
+                            "{name}: angebotenen AAC-Ausgangstyp #{} uebernommen ({} Hz, {} Kan., roher AAC-Frame).",
+                            i, rate, ch
+                        ));
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+        }
+        if !accepted {
+            let detail = last_err
+                .map(|e| format!("{e}"))
+                .unwrap_or_else(|| "kein passender Typ angeboten".to_string());
+            bail!("AAC-Ausgangstyp wird nicht akzeptiert ({detail})");
+        }
+
+        // 4. Tatsaechlich gesetzten Ausgangstyp pruefen und protokollieren.
+        let current = unsafe { transform.GetOutputCurrentType(0) }
+            .context("gesetzter AAC-Ausgangstyp nicht lesbar")?;
+        let rate = unsafe { current.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND) }.unwrap_or(0);
+        let ch = unsafe { current.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) }.unwrap_or(0);
+        let payload = unsafe { current.GetUINT32(&MF_MT_AAC_PAYLOAD_TYPE) }.unwrap_or(0);
+        let bytes_per_sec = unsafe { current.GetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND) }.unwrap_or(0);
+        if rate != AAC_SAMPLE_RATE || ch != AAC_CHANNELS as u32 {
+            bail!("AAC-Encoder liefert unerwartetes Format: {rate} Hz, {ch} Kanaele");
+        }
+        if payload != 0 {
+            bail!("AAC-Encoder liefert ADTS statt Roh-AAC (Payload-Typ {payload})");
+        }
+        let user_data = Self::read_user_data(&current);
+        log::info(&format!(
+            "{name}: AAC-Ausgang akzeptiert: {} Hz, {} Kan., {} kbit/s, Payload-Typ {}, MF_MT_USER_DATA {}",
+            rate,
+            ch,
+            bytes_per_sec as u64 * 8 / 1000,
+            payload,
+            if user_data.is_empty() {
+                "(leer)".to_string()
+            } else {
+                user_data
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
+        ));
 
         let out_info = unsafe { transform.GetOutputStreamInfo(0)? };
         let flags: u32 = out_info.dwFlags;
@@ -959,13 +1091,31 @@ impl AacEncoder {
 
         Ok(Self {
             transform,
+            label: name.to_string(),
             output_provided_by_mft,
             output_cb_size: out_info.cbSize,
             pending_pts: VecDeque::new(),
+            last_out_pts: None,
+            bitrate_bps,
         })
     }
 
-    fn process_one_output(&mut self) -> Result<Option<Vec<u8>>> {
+    fn read_user_data(media_type: &IMFMediaType) -> Vec<u8> {
+        let Ok(size) = (unsafe { media_type.GetBlobSize(&MF_MT_USER_DATA) }) else {
+            return Vec::new();
+        };
+        if size == 0 || size > 256 {
+            return Vec::new();
+        }
+        let mut blob = vec![0u8; size as usize];
+        if unsafe { media_type.GetBlob(&MF_MT_USER_DATA, &mut blob, None) }.is_ok() {
+            blob
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn process_one_output(&mut self) -> Result<OutputStep> {
         let owned_sample = if self.output_provided_by_mft {
             None
         } else {
@@ -993,68 +1143,66 @@ impl AacEncoder {
         match hr {
             Ok(()) => {
                 let sample = out_sample.ok_or_else(|| anyhow!("AAC-Encoder lieferte kein Sample"))?;
+                let pts = unsafe { sample.GetSampleTime() }.ok();
+                let duration = unsafe { sample.GetSampleDuration() }.ok();
                 let data = sample_to_vec(&sample)?;
-                Ok(Some(data))
+                Ok(OutputStep::Sample { data, pts, duration })
             }
-            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(None),
-            Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => Ok(None),
+            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(OutputStep::NeedMoreInput),
+            Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => Ok(OutputStep::StreamChanged),
             Err(e) => Err(anyhow!("AAC ProcessOutput fehlgeschlagen: {e}")),
         }
+    }
+
+    fn drain_outputs(&mut self, out: &mut Vec<(i64, Vec<u8>)>) -> Result<()> {
+        loop {
+            match self.process_one_output()? {
+                OutputStep::Sample { data, pts, duration } => {
+                    let fallback = self.pending_pts.pop_front();
+                    let mut p = pts.or_else(|| fallback.map(|(p, _)| p)).unwrap_or(0);
+                    if let Some(last) = self.last_out_pts {
+                        if p <= last {
+                            p = last + AAC_FRAME_DURATION_100NS;
+                        }
+                    }
+                    let _ = duration;
+                    self.last_out_pts = Some(p);
+                    if !data.is_empty() {
+                        out.push((p, data));
+                    }
+                }
+                OutputStep::NeedMoreInput => break,
+                OutputStep::StreamChanged => continue,
+            }
+        }
+        Ok(())
     }
 
     /// Kodiert genau 1024 Stereo-Frames (4096 Bytes PCM16). Liefert fertige AAC-Frames.
     pub fn encode(&mut self, pts: i64, pcm_le: &[u8]) -> Result<Vec<(i64, Vec<u8>)>> {
         let sample = make_input_sample(pcm_le, pts, AAC_FRAME_DURATION_100NS)?;
-        self.pending_pts.push_back((pts, AAC_FRAME_DURATION_100NS));
         if let Err(e) = unsafe { self.transform.ProcessInput(0, &sample, 0) } {
-            self.pending_pts.pop_back();
             if e.code() == MF_E_NOTACCEPTING {
                 // Encoder will erst Ausgang abholen: Ausgaenge leeren und erneut senden.
-                let mut drained = Vec::new();
-                while let Some(data) = self.process_one_output()? {
-                    if !data.is_empty() {
-                        if let Some((p, _)) = self.pending_pts.pop_front() {
-                            drained.push((p, data));
-                        }
-                    }
-                }
+                let mut out = Vec::new();
+                self.drain_outputs(&mut out)?;
                 let sample = make_input_sample(pcm_le, pts, AAC_FRAME_DURATION_100NS)?;
                 self.pending_pts.push_back((pts, AAC_FRAME_DURATION_100NS));
                 unsafe { self.transform.ProcessInput(0, &sample, 0) }
                     .context("AAC ProcessInput fehlgeschlagen")?;
-                let mut out = drained;
-                loop {
-                    match self.process_one_output()? {
-                        Some(data) => {
-                            if data.is_empty() {
-                                continue;
-                            }
-                            if let Some((p, _)) = self.pending_pts.pop_front() {
-                                out.push((p, data));
-                            }
-                        }
-                        None => break,
-                    }
-                }
+                self.drain_outputs(&mut out)?;
                 return Ok(out);
             }
             return Err(anyhow!("AAC ProcessInput fehlgeschlagen: {e}"));
         }
-
+        self.pending_pts.push_back((pts, AAC_FRAME_DURATION_100NS));
         let mut out = Vec::new();
-        loop {
-            match self.process_one_output()? {
-                Some(data) => {
-                    if let Some((p, _)) = self.pending_pts.pop_front() {
-                        if !data.is_empty() {
-                            out.push((p, data));
-                        }
-                    }
-                }
-                None => break,
-            }
-        }
+        self.drain_outputs(&mut out)?;
         Ok(out)
+    }
+
+    fn bitrate_bps(&self) -> u32 {
+        self.bitrate_bps
     }
 }
 
@@ -1082,6 +1230,8 @@ pub fn spawn_audio_worker(
                 }
             };
             let mut pcm_bytes = Vec::with_capacity(AAC_FRAME_SAMPLES * 4);
+            let mut encoded_frames: u64 = 0;
+            let mut logged_first = false;
             while let Ok(block) = rx.recv() {
                 let expected = AAC_FRAME_SAMPLES * AAC_CHANNELS as usize;
                 if block.pcm.len() != expected {
@@ -1094,6 +1244,14 @@ pub fn spawn_audio_worker(
                 match enc.encode(block.pts, &pcm_bytes) {
                     Ok(frames) => {
                         for (pts, data) in frames {
+                            encoded_frames += 1;
+                            if !logged_first {
+                                logged_first = true;
+                                log::info(&format!(
+                                    "AAC-Encoder {} liefert erste Pakete ({} Bytes).",
+                                    enc.label, data.len()
+                                ));
+                            }
                             let sample = EncodedSample {
                                 pts,
                                 duration: AAC_FRAME_DURATION_100NS,
@@ -1117,7 +1275,10 @@ pub fn spawn_audio_worker(
                     }
                 }
             }
-            log::info("Audio-Encoder beendet.");
+            log::info(&format!(
+                "Audio-Encoder {} beendet ({encoded_frames} AAC-Frames kodiert).",
+                enc.label
+            ));
             unsafe { CoUninitialize() }
         })
         .expect("Audio-Encoder-Thread konnte nicht gestartet werden")

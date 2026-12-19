@@ -8,7 +8,7 @@
 //! Encoder-Puffer die Aufnahme nicht blockiert.
 
 use crate::config::Config;
-use crate::encoder::RawVideoFrame;
+use crate::encoder::{RawVideoFrame, VideoSample};
 use crate::engine::EngineEvent;
 use crate::log;
 use anyhow::{anyhow, bail, Context, Result};
@@ -31,6 +31,7 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
+use windows::Win32::Media::MediaFoundation::{IMFMediaBuffer, IMFSample, MFCreateMemoryBuffer, MFCreateSample};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -104,70 +105,106 @@ fn capture_main(
         height: out_h,
     });
 
-    let frame_dur = 10_000_000 / config.fps.max(1) as i64;
-    let frame_len = (out_w as usize) * (out_h as usize) * 3 / 2;
-    // WGC liefert nur Frames, wenn sich der Bildschirm aendert. Bei einem
-    // statischen Desktop wuerde der Videoring sonst veralten. Deshalb wird der
-    // letzte Frame wiederholt (gleiche NV12-Daten, neuer QPC-Zeitstempel), bis
-    // wieder echte Frames kommen. So deckt ein Clip immer die letzten N Sekunden ab.
-    let mut last_nv12: Option<Vec<u8>> = None;
-    let mut last_sent_pts: Option<i64> = None;
-    let mut size_warned = false;
-    let poll_timeout = Duration::from_micros(((frame_dur * 4 / 10).max(2_000)) as u64);
+    let fps = config.fps.max(1) as i64;
+    let frame_dur = 10_000_000 / fps;
+    let start = qpc_now_100ns();
+    // Sollzeit fuer den naechsten Frame: feste Schritte ab QPC-Start, damit die
+    // Bildrate nicht weglaeuft. WGC liefert nur Frames bei Bildaenderung; bei
+    // statischem Desktop wird der letzte Frame mit neuem QPC-Zeitstempel wiederholt,
+    // damit ein Clip immer die letzten N Sekunden deckt.
+    let mut next_due = start + frame_dur;
+    let mut last_pts: Option<i64> = None;
+    // Letzter Frame-Puffer fuer Wiederholung bei statischem Desktop: derselbe
+    // Puffer wird in neuen MF-Samples mit neuem QPC-Zeitstempel wiederverwendet.
+    let mut last_buffer: Option<IMFMediaBuffer> = None;
+    let mut sent = 0u64;
+    let mut fresh_count = 0u64;
+    let mut repeat_count = 0u64;
+    let mut dropped_full = 0u64;
+    let mut next_stats = start + 50_000_000;
 
     while !stop.load(Ordering::Relaxed) {
         let now = qpc_now_100ns();
-        let timeout = match last_sent_pts {
-            Some(last) => {
-                let due = last + frame_dur * 9 / 10;
-                let remain = (due - now).clamp(1_000, 50_000);
-                Duration::from_micros(remain as u64)
+        if now < next_due {
+            // In kurzen Scheiben warten (max. halbe Framedauer), damit Stop und
+            // WGC-Frames zeitnah ankommen. Frueher wurde hier die Einheit
+            // verwechselt (100 ns als Mikrosekunden) und die Bildrate auf ~20 fps
+            // begrenzt.
+            let wait_100ns = (next_due - now).min(frame_dur / 2).max(1);
+            thread::sleep(Duration::from_micros(((wait_100ns / 10).max(100)) as u64));
+            continue;
+        }
+
+        // Faellig: neuesten WGC-Frame holen (nur einmal auslesen), sonst letzten wiederholen.
+        let fresh = capturer.take_latest_frame()?;
+        let (sample, is_fresh) = match fresh {
+            Some((sample, buffer)) => {
+                last_buffer = Some(buffer);
+                (sample, true)
             }
-            None => poll_timeout,
-        };
-        let new_frame = match capturer.next_frame(timeout) {
-            Ok(f) => f,
-            Err(e) => return Err(e),
+            None => match &last_buffer {
+                Some(buffer) => {
+                    let sample = unsafe {
+                        let s = MFCreateSample()?;
+                        s.AddBuffer(buffer)?;
+                        s
+                    };
+                    (sample, false)
+                }
+                None => {
+                    next_due = qpc_now_100ns() + frame_dur / 4;
+                    continue;
+                }
+            },
         };
 
-        if let Some(frame) = new_frame {
-            if frame.nv12.len() != frame_len {
-                if !size_warned {
-                    size_warned = true;
-                    log::warn(&format!(
-                        "Unerwartete NV12-Framegroesse ({} statt {} Bytes); Frame wird verworfen.",
-                        frame.nv12.len(), frame_len
-                    ));
-                }
-            } else {
-                let pts = qpc_now_100ns();
-                last_nv12 = Some(frame.nv12.clone());
-                last_sent_pts = Some(pts);
-                match tx.try_send(RawVideoFrame { pts, nv12: frame.nv12 }) {
-                    Ok(()) => {}
-                    Err(TrySendError::Full(_)) => {} // Encoder kommt nicht hinterher: Frame verwerfen
-                    Err(TrySendError::Disconnected(_)) => break, // Encoder beendet
-                }
-            }
-        } else {
-            let now2 = qpc_now_100ns();
-            let due = last_sent_pts.map_or(true, |last| now2 - last >= frame_dur * 9 / 10);
-            if due {
-                if let Some(nv12) = &last_nv12 {
-                    last_sent_pts = Some(now2);
-                    match tx.try_send(RawVideoFrame {
-                        pts: now2,
-                        nv12: nv12.clone(),
-                    }) {
-                        Ok(()) => {}
-                        Err(TrySendError::Full(_)) => {}
-                        Err(TrySendError::Disconnected(_)) => break,
-                    }
+        // Einheitliche QPC-Zeitbasis fuer echte und wiederholte Frames sowie Audio.
+        // Zeitstempel und Dauer kommen aus der echten Uhr, nicht aus einem Zaehler.
+        let pts = qpc_now_100ns();
+        let duration = last_pts
+            .map(|lp| (pts - lp).clamp(frame_dur / 2, frame_dur * 2))
+            .unwrap_or(frame_dur);
+        match tx.try_send(RawVideoFrame {
+            pts,
+            duration,
+            sample: VideoSample(sample),
+        }) {
+            Ok(()) => {
+                last_pts = Some(pts);
+                sent += 1;
+                if is_fresh {
+                    fresh_count += 1;
+                } else {
+                    repeat_count += 1;
                 }
             }
+            Err(TrySendError::Full(_)) => dropped_full += 1,
+            Err(TrySendError::Disconnected(_)) => break,
+        }
+
+        // Naechsten Solltermin setzen; verpasste Slots ueberspringen statt nachholen.
+        next_due += frame_dur;
+        let now2 = qpc_now_100ns();
+        if next_due <= now2 {
+            next_due = now2 + frame_dur;
+        }
+        if now2 >= next_stats && sent > 0 {
+            next_stats = now2 + 50_000_000;
+            let elapsed = (now2 - start).max(1) as f64;
+            log::info(&format!(
+                "Capture: {:.1} fps gesendet ({} frisch, {} wiederholt, {} verworfen wegen vollem Puffer)",
+                sent as f64 * 10_000_000.0 / elapsed,
+                fresh_count,
+                repeat_count,
+                dropped_full
+            ));
         }
     }
     capturer.close();
+    log::info(&format!(
+        "Capture beendet: {} Frames gesendet ({} frisch, {} wiederholt, {} verworfen).",
+        sent, fresh_count, repeat_count, dropped_full
+    ));
     Ok(())
 }
 
@@ -196,6 +233,7 @@ struct Capturer {
     processor: ID3D11VideoProcessor,
     processor_enum: ID3D11VideoProcessorEnumerator,
     nv12_texture: ID3D11Texture2D,
+    out_view: Option<ID3D11VideoProcessorOutputView>,
     staging: ID3D11Texture2D,
     width: u32,
     height: u32,
@@ -205,7 +243,7 @@ struct Capturer {
     session: windows::Graphics::Capture::GraphicsCaptureSession,
     _item: GraphicsCaptureItem,
     _winrt_device: IDirect3DDevice,
-    wake_rx: Receiver<()>,
+    _wake_rx: Receiver<()>,
     monitor_device: String,
 }
 
@@ -284,7 +322,7 @@ impl Capturer {
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &winrt_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
+            3,
             size,
         )
         .context("WGC-Framepool konnte nicht erstellt werden")?;
@@ -349,6 +387,7 @@ impl Capturer {
             processor,
             processor_enum,
             nv12_texture: nv12_texture.ok_or_else(|| anyhow!("NV12-Textur fehlt"))?,
+            out_view: None,
             staging: staging_opt.ok_or_else(|| anyhow!("Staging-Textur fehlt"))?,
             width: source_width,
             height: source_height,
@@ -358,7 +397,7 @@ impl Capturer {
             session,
             _item: item,
             _winrt_device: winrt_device,
-            wake_rx,
+            _wake_rx: wake_rx,
             monitor_device: monitor_info.device.clone(),
         })
     }
@@ -436,7 +475,20 @@ impl Capturer {
                 .CreateTexture2D(&st_desc, None, Some(&mut staging))
                 .context("NV12-Staging-Textur konnte nicht erstellt werden")?;
 
-            self.nv12_texture = nv12.ok_or_else(|| anyhow!("NV12-Textur fehlt"))?;
+            let nv12 = nv12.ok_or_else(|| anyhow!("NV12-Textur fehlt"))?;
+            // Ausgabe-View einmal erzeugen und fuer alle Frames wiederverwenden.
+            let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+            };
+            let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
+            self.video_device
+                .CreateVideoProcessorOutputView(&nv12, &processor_enum, &ov_desc, Some(&mut out_view))
+                .context("Ausgabe-View fuer Videoprozessor fehlgeschlagen")?;
+            self.nv12_texture = nv12;
+            self.out_view = out_view;
             self.staging = staging.ok_or_else(|| anyhow!("Staging-Textur fehlt"))?;
             self.processor = processor;
             self.processor_enum = processor_enum;
@@ -446,17 +498,22 @@ impl Capturer {
         Ok(())
     }
 
-    /// Wartet auf den naechsten Frame und liefert ihn als NV12 im RAM.
-    fn next_frame(&mut self, timeout: Duration) -> Result<Option<RawVideoFrame>> {
-        // Auf Wakeup des FrameArrived-Callbacks warten. Timeout, damit die
-        // Stop-Flag geprueft werden kann, wenn der Bildschirm statisch ist.
-        let _ = self.wake_rx.recv_timeout(timeout);
-        let frame = match self.pool.TryGetNextFrame() {
-            Ok(f) => f,
-            Err(_) => return Ok(None),
+    /// Holt den neuesten fertigen WGC-Frame. Skalierung und BGRA->NV12 laufen
+    /// vollstaendig auf der GPU (Videoprozessor). Gelesen wird genau einmal in
+    /// den RAM, weil der Media-Foundation-Encoder Systemspeicher-Eingang nutzt.
+    fn take_latest_frame(&mut self) -> Result<Option<(IMFSample, IMFMediaBuffer)>> {
+        // Alle anstehenden Pool-Frames einsammeln; nur der neueste wird gebraucht.
+        // Aeltere Frames werden sofort geschlossen, damit der Pool frei bleibt.
+        let mut newest: Option<windows::Graphics::Capture::Direct3D11CaptureFrame> = None;
+        while let Ok(f) = self.pool.TryGetNextFrame() {
+            if let Some(old) = newest.take() {
+                let _ = old.Close();
+            }
+            newest = Some(f);
+        }
+        let Some(frame) = newest else {
+            return Ok(None);
         };
-        // Einheitliche QPC-Zeitbasis fuer echte und wiederholte Frames sowie Audio.
-        let pts = qpc_now_100ns();
         let content = frame.ContentSize().unwrap_or(SizeInt32 {
             Width: self.source_width as i32,
             Height: self.source_height as i32,
@@ -464,20 +521,21 @@ impl Capturer {
         let fw = (content.Width.max(2) as u32) & !1;
         let fh = (content.Height.max(2) as u32) & !1;
 
-        let result = (|| -> Result<Option<RawVideoFrame>> {
+        let result = (|| -> Result<Option<(IMFSample, IMFMediaBuffer)>> {
             if fw != self.source_width || fh != self.source_height {
                 // Aufloesung des Monitors hat sich geaendert: Frame ueberspringen.
                 return Ok(None);
             }
-            if self.width == self.source_width && self.height == self.source_height {
-                // identische Groesse, Prozessor wurde noch nicht umkonfiguriert
-            }
+            let out_view = self
+                .out_view
+                .as_ref()
+                .ok_or_else(|| anyhow!("Ausgabe-View fuer Videoprozessor fehlt"))?;
             unsafe {
                 let surface = frame.Surface()?;
                 let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
                 let src_tex: ID3D11Texture2D = access.GetInterface()?;
 
-                // Eingabe-View fuer den Videoprozessor.
+                // Eingabe-View fuer den Videoprozessor (BGRA-Textur aus dem WGC-Pool).
                 let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                     FourCC: 0,
                     ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -491,18 +549,6 @@ impl Capturer {
                     .context("Eingabe-View fuer Videoprozessor fehlgeschlagen")?;
                 let in_view = in_view.ok_or_else(|| anyhow!("Eingabe-View fehlt"))?;
 
-                let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                    Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                        Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-                    },
-                };
-                let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
-                self.video_device
-                    .CreateVideoProcessorOutputView(&self.nv12_texture, &self.processor_enum, &ov_desc, Some(&mut out_view))
-                    .context("Ausgabe-View fuer Videoprozessor fehlgeschlagen")?;
-                let out_view = out_view.ok_or_else(|| anyhow!("Ausgabe-View fehlt"))?;
-
                 let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                     Enable: BOOL(1),
                     OutputIndex: 0,
@@ -510,7 +556,7 @@ impl Capturer {
                     PastFrames: 0,
                     FutureFrames: 0,
                     ppPastSurfaces: std::ptr::null_mut(),
-                    pInputSurface: ManuallyDrop::new(Some(in_view.clone())),
+                    pInputSurface: ManuallyDrop::new(Some(in_view)),
                     ppFutureSurfaces: std::ptr::null_mut(),
                     ppPastSurfacesRight: std::ptr::null_mut(),
                     pInputSurfaceRight: ManuallyDrop::new(None),
@@ -518,7 +564,7 @@ impl Capturer {
                 };
                 let blt = self.video_context.VideoProcessorBlt(
                     &self.processor,
-                    &out_view,
+                    out_view,
                     0,
                     std::slice::from_ref(&stream),
                 );
@@ -527,31 +573,53 @@ impl Capturer {
                 let _ = ManuallyDrop::take(&mut stream.pInputSurfaceRight);
                 blt.context("VideoProcessorBlt fehlgeschlagen")?;
 
+                // NV12-Textur in die wiederverwendete Staging-Textur kopieren und
+                // einmal in den RAM lesen (kein zusaetzliches Kopieren pro Frame).
                 self.context.CopyResource(&self.staging, &self.nv12_texture);
-
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context
                     .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                     .context("NV12-Staging-Textur konnte nicht gelesen werden")?;
                 let w = self.width as usize;
                 let h = self.height as usize;
+                let len = w * h * 3 / 2;
                 let row_pitch = mapped.RowPitch as usize;
-                let mut nv12 = vec![0u8; w * h * 3 / 2];
-                if !mapped.pData.is_null() {
+                // Ziel ist direkt der Media-Foundation-Puffer im Systemspeicher:
+                // ein einziger Copy aus dem gemappten Staging-Bereich, danach Unmap.
+                // Der Encoder-Thread muss nichts mehr kopieren.
+                let buffer = MFCreateMemoryBuffer(len as u32)?;
+                let mut dst_ptr: *mut u8 = std::ptr::null_mut();
+                let mut dst_len: u32 = 0;
+                buffer.Lock(&mut dst_ptr, Some(&mut dst_len), None)?;
+                if !mapped.pData.is_null() && !dst_ptr.is_null() {
                     let base = mapped.pData as *const u8;
-                    for row in 0..h {
-                        let src = base.add(row * row_pitch);
-                        std::ptr::copy_nonoverlapping(src, nv12.as_mut_ptr().add(row * w), w);
-                    }
-                    let uv_base = base.add(row_pitch * h);
-                    let uv_dst = nv12.as_mut_ptr().add(w * h);
-                    for row in 0..(h / 2) {
-                        let src = uv_base.add(row * row_pitch);
-                        std::ptr::copy_nonoverlapping(src, uv_dst.add(row * w), w);
+                    if row_pitch == w {
+                        // Ohne Zeilen-Padding: Y- und UV-Ebene jeweils zusammenhaengend.
+                        std::ptr::copy_nonoverlapping(base, dst_ptr, w * h);
+                        std::ptr::copy_nonoverlapping(
+                            base.add(row_pitch * h),
+                            dst_ptr.add(w * h),
+                            w * h / 2,
+                        );
+                    } else {
+                        for row in 0..h {
+                            let src = base.add(row * row_pitch);
+                            std::ptr::copy_nonoverlapping(src, dst_ptr.add(row * w), w);
+                        }
+                        let uv_base = base.add(row_pitch * h);
+                        let uv_dst = dst_ptr.add(w * h);
+                        for row in 0..(h / 2) {
+                            let src = uv_base.add(row * row_pitch);
+                            std::ptr::copy_nonoverlapping(src, uv_dst.add(row * w), w);
+                        }
                     }
                 }
+                let _ = buffer.Unlock();
                 self.context.Unmap(&self.staging, 0);
-                Ok(Some(RawVideoFrame { pts, nv12 }))
+                buffer.SetCurrentLength(len as u32)?;
+                let sample = MFCreateSample()?;
+                sample.AddBuffer(&buffer)?;
+                Ok(Some((sample, buffer)))
             }
         })();
 
