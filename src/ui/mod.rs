@@ -11,8 +11,9 @@ use crate::autotune;
 use crate::capture::{self, MonitorInfo};
 use crate::config::{
     hotkey_from_parts, parse_hotkey_combo, Config, ExtraHotkey, GameSetting, Hotkey,
-    HK_MOD_ALT, HK_MOD_CONTROL, HK_MOD_SHIFT, HK_MOD_WIN, MAX_AUDIO_BITRATE_KBPS, MAX_BUFFER_MB,
-    MIN_AUDIO_BITRATE_KBPS, MIN_BUFFER_MB,
+    HK_MOD_ALT, HK_MOD_CONTROL, HK_MOD_SHIFT, HK_MOD_WIN, MAX_AUDIO_BITRATE_KBPS,
+    MAX_BITRATE_KBPS, MAX_BUFFER_MB, MAX_FPS, MIN_AUDIO_BITRATE_KBPS, MIN_BITRATE_KBPS,
+    MIN_BUFFER_MB, MIN_FPS,
 };
 use crate::engine::{start_engine, EngineHandle, SharedStatus, Status};
 use crate::favorites::Favorites;
@@ -49,7 +50,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_NOREPEAT, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, IShellItem, ShellExecuteW, FOS_FORCEFILESYSTEM,
+    Common::COMDLG_FILTERSPEC, FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog,
+    IShellItem, ShellExecuteW, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT,
     FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -108,6 +110,7 @@ pub enum SliderId {
     MainClip,
     ExtraClip(usize),
     Bitrate,
+    Fps,
     AudioBitrate,
     Buffer,
     StorageLimit,
@@ -213,8 +216,8 @@ pub struct App {
     popup: Option<Popup>,
     ctx_menu: Option<CtxMenu>,
     rename: Option<RenameState>,
-    new_game: Option<String>,
-    auto_summary: Option<String>,
+    auto_status: Option<String>,
+    sys: autotune::SystemInfo,
     notice: Option<String>,
     hotkeys: Vec<(i32, Hotkey)>,
     hotkey_target: Option<HotkeyTarget>,
@@ -870,13 +873,118 @@ impl App {
         result.ok()
     }
 
+    fn dialog_result_path(dialog: &IFileOpenDialog) -> Result<PathBuf> {
+        unsafe {
+            let item: IShellItem = dialog.GetResult()?;
+            let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let text = name.to_string()?;
+            CoTaskMemFree(Some(name.0 as *const c_void));
+            Ok(PathBuf::from(text))
+        }
+    }
+
+    fn choose_game_exe(&mut self) -> Option<PathBuf> {
+        let result = (|| -> Result<PathBuf> {
+            unsafe {
+                let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
+                let opts = dialog.GetOptions()?;
+                dialog.SetOptions(
+                    opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST,
+                )?;
+                dialog.SetTitle(w!("Choose the game's .exe file"))?;
+                dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+                    pszName: w!("Game executable (*.exe)"),
+                    pszSpec: w!("*.exe"),
+                }])?;
+                if dialog.Show(self.hwnd).is_err() {
+                    return Err(anyhow!("selection cancelled"));
+                }
+                Self::dialog_result_path(&dialog)
+            }
+        })();
+        result.ok()
+    }
+
+    fn choose_settings_save_path(&mut self) -> Option<PathBuf> {
+        let result = (|| -> Result<PathBuf> {
+            unsafe {
+                let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)?;
+                let opts = dialog.GetOptions()?;
+                dialog.SetOptions(
+                    opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT,
+                )?;
+                dialog.SetTitle(w!("Save saintclip settings"))?;
+                dialog.SetFileName(w!("saintclip-settings.json"))?;
+                dialog.SetDefaultExtension(w!("json"))?;
+                dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+                    pszName: w!("JSON settings (*.json)"),
+                    pszSpec: w!("*.json"),
+                }])?;
+                if dialog.Show(self.hwnd).is_err() {
+                    return Err(anyhow!("selection cancelled"));
+                }
+                let item: IShellItem = dialog.GetResult()?;
+                let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+                let text = name.to_string()?;
+                CoTaskMemFree(Some(name.0 as *const c_void));
+                Ok(PathBuf::from(text))
+            }
+        })();
+        result.ok()
+    }
+
+    fn choose_settings_open_path(&mut self) -> Option<PathBuf> {
+        let result = (|| -> Result<PathBuf> {
+            unsafe {
+                let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
+                let opts = dialog.GetOptions()?;
+                dialog.SetOptions(
+                    opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST,
+                )?;
+                dialog.SetTitle(w!("Load saintclip settings"))?;
+                dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+                    pszName: w!("JSON settings (*.json)"),
+                    pszSpec: w!("*.json"),
+                }])?;
+                if dialog.Show(self.hwnd).is_err() {
+                    return Err(anyhow!("selection cancelled"));
+                }
+                Self::dialog_result_path(&dialog)
+            }
+        })();
+        result.ok()
+    }
+
+    /// Builds the PC profiles from the specs detected once at startup.
+    fn refresh_profiles(&mut self) {
+        let (mw, mh) = self.selected_monitor_size();
+        let profiles = autotune::profiles_for(&self.sys, mw, mh);
+        if self.config.profiles != profiles {
+            self.config.profiles = profiles;
+            self.save_config();
+        }
+    }
+
+    /// Paints right now, so status text like "Detecting…" is visible before
+    /// a short blocking step starts.
+    fn flush_paint(&self) {
+        self.invalidate();
+        unsafe {
+            let _ = UpdateWindow(self.hwnd);
+        }
+    }
+
     fn run_auto_setup(&mut self) {
         self.notice = None;
-        let sys = autotune::detect();
+        self.auto_status = Some("Detecting PC hardware…".to_string());
+        self.flush_paint();
+        let sys = self.sys.clone();
+        self.auto_status = Some("Optimizing settings…".to_string());
+        self.flush_paint();
         let (mw, mh) = self.selected_monitor_size();
         let (cfg, sentence) = autotune::recommend(&sys, mw, mh, &self.config);
         log::info(&format!(
-            "Set up PC: {} cores, {:.1} GB RAM, GPU '{}' ({:.1} GB VRAM), hardware encoder: {}, software encoder: {} -> {}",
+            "Auto-tune: {} cores, {:.1} GB RAM, GPU '{}' ({:.1} GB VRAM), hardware encoder: {}, software encoder: {} -> {}",
             sys.cores,
             sys.ram_gb,
             sys.gpu_name,
@@ -885,7 +993,6 @@ impl App {
             if sys.sw_encoder { "yes" } else { "no" },
             sentence
         ));
-        self.auto_summary = Some(sentence);
         let old = self.config.clone();
         let mut new_cfg = cfg;
         new_cfg.sanitize();
@@ -897,6 +1004,61 @@ impl App {
             self.reload_gallery();
         }
         self.update_tray_tip();
+        self.auto_status = Some(sentence);
+        self.invalidate();
+    }
+
+    fn save_settings_file(&mut self) {
+        let Some(path) = self.choose_settings_save_path() else {
+            return;
+        };
+        match self.config.save_to(&path) {
+            Ok(()) => {
+                log::info(&format!("Settings saved to {}", path.display()));
+                self.notice = Some(format!("Settings saved to {}.", path.display()));
+                self.invalidate();
+            }
+            Err(e) => self.set_notice(format!("Could not save settings: {e}")),
+        }
+    }
+
+    fn load_settings_file(&mut self) {
+        let Some(path) = self.choose_settings_open_path() else {
+            return;
+        };
+        let loaded = match Config::load_from(&path) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                self.set_notice(format!("Could not load settings: {e}"));
+                return;
+            }
+        };
+        let desired = desired_hotkeys(&loaded);
+        if let Err(e) = self.register_set(&desired) {
+            self.set_notice(format!("Could not load settings: {e}"));
+            return;
+        }
+        let old_dir = self.config.resolved_save_dir();
+        let old_toast = self.config.toast;
+        self.config = loaded;
+        self.save_config();
+        self.sync_engine_config();
+        if self.config.resolved_save_dir() != old_dir {
+            self.reload_gallery();
+        }
+        if old_toast && !self.config.toast {
+            if let Some(t) = self.toast.as_mut() {
+                t.hide();
+            }
+        }
+        if self.settings_section == Section::Recording {
+            self.mic_devices = list_microphones();
+            self.audio_apps = list_audio_apps();
+        }
+        self.mic_test = false;
+        self.update_tray_tip();
+        log::info(&format!("Settings loaded from {}", path.display()));
+        self.notice = Some(format!("Settings loaded from {}.", path.display()));
         self.invalidate();
     }
 
@@ -1042,7 +1204,10 @@ impl App {
                     };
                     self.reload_gallery();
                 }
-                PopupKind::Resolution => self.apply_full(|c| c.resolution = value),
+                PopupKind::Resolution => self.apply_full(|c| {
+                    c.resolution = value;
+                    c.active_profile = "custom".to_string();
+                }),
             }
         }
         self.invalidate();
@@ -1269,11 +1434,6 @@ impl App {
                 self.invalidate();
                 return;
             }
-            if self.new_game.is_some() {
-                self.new_game = None;
-                self.invalidate();
-                return;
-            }
             if self.popup.is_some() {
                 self.popup = None;
                 self.invalidate();
@@ -1299,14 +1459,12 @@ impl App {
             return;
         }
         // Text inputs
-        if self.rename.is_some() || self.new_game.is_some() || self.search_focus {
+        if self.rename.is_some() || self.search_focus {
             match vk {
                 0x08 => {
                     // Backspace
                     if let Some(r) = self.rename.as_mut() {
                         r.buffer.pop();
-                    } else if let Some(b) = self.new_game.as_mut() {
-                        b.pop();
                     } else if self.search_focus {
                         self.search.pop();
                         self.refresh_shown();
@@ -1318,8 +1476,6 @@ impl App {
                     // Enter
                     if self.rename.is_some() {
                         self.commit_rename();
-                    } else if self.new_game.is_some() {
-                        self.commit_new_game();
                     }
                     return;
                 }
@@ -1349,13 +1505,6 @@ impl App {
         if let Some(r) = self.rename.as_mut() {
             if r.buffer.chars().count() < 120 {
                 r.buffer.push(ch);
-            }
-            self.invalidate();
-            return;
-        }
-        if let Some(b) = self.new_game.as_mut() {
-            if b.chars().count() < 64 && !ch.is_whitespace() {
-                b.push(ch);
             }
             self.invalidate();
             return;
@@ -1491,8 +1640,21 @@ impl App {
                 self.apply_local(live, |c| c.microphone_volume = v);
             }
             SliderId::Bitrate => {
-                let v = (1.0 + frac * 39.0).round().clamp(1.0, 40.0) as u32;
-                self.apply_local(false, |c| c.bitrate_mbps = Some(v));
+                let raw = MIN_BITRATE_KBPS as f32
+                    + frac * (MAX_BITRATE_KBPS - MIN_BITRATE_KBPS) as f32;
+                let v = (((raw / 100.0).round() * 100.0) as u32)
+                    .clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
+                self.apply_local(false, |c| {
+                    c.bitrate_kbps = v;
+                    c.active_profile = "custom".to_string();
+                });
+            }
+            SliderId::Fps => {
+                let v = (MIN_FPS as f32 + frac * (MAX_FPS - MIN_FPS) as f32).round() as u32;
+                self.apply_local(false, |c| {
+                    c.fps = v.clamp(MIN_FPS, MAX_FPS);
+                    c.active_profile = "custom".to_string();
+                });
             }
             SliderId::AudioBitrate => {
                 let v = (MIN_AUDIO_BITRATE_KBPS as f32
@@ -1650,25 +1812,6 @@ impl App {
         self.invalidate();
     }
 
-    fn commit_new_game(&mut self) {
-        let Some(buf) = self.new_game.take() else {
-            return;
-        };
-        let name = buf.trim().to_string();
-        if name.is_empty() {
-            self.invalidate();
-            return;
-        }
-        self.apply_full(|c| {
-            c.custom_games.push(GameSetting {
-                name: name.clone(),
-                mode: "clips".to_string(),
-                quality: "default".to_string(),
-            });
-        });
-        self.invalidate();
-    }
-
     fn on_right_click(&mut self, x: f32, y: f32) {
         if self.popup.is_some() || self.rename.is_some() {
             return;
@@ -1779,10 +1922,6 @@ impl App {
             self.request_screenshot();
             return;
         }
-        if m.auto_button.contains(x, y) {
-            self.run_auto_setup();
-            return;
-        }
         // Gallery header
         if m.search.contains(x, y) {
             self.search_focus = true;
@@ -1855,7 +1994,6 @@ impl App {
         let sl = &l.settings;
         if sl.back.contains(x, y) {
             self.view = View::Main;
-            self.new_game = None;
             self.invalidate();
             return;
         }
@@ -1866,7 +2004,6 @@ impl App {
         }
         for (sec, rect) in &sl.nav {
             if rect.contains(x, y) {
-                self.new_game = None;
                 self.settings_section = *sec;
                 if *sec == Section::Recording {
                     self.mic_devices = list_microphones();
@@ -1880,11 +2017,6 @@ impl App {
             return;
         }
         let Some(wd) = sl.widgets.iter().find(|wd| wd.rect.contains(x, y)) else {
-            // Clicking empty space ends inline text input.
-            if self.new_game.is_some() {
-                self.new_game = None;
-                self.invalidate();
-            }
             return;
         };
         let Some(act) = wd.act.clone() else {
@@ -1998,8 +2130,34 @@ impl App {
             "open_logs" => self.open_logs_folder(),
             "copy_log" => self.copy_log(),
             "report_bug" => self.report_bug(),
+            "auto_tune" => self.run_auto_setup(),
+            "save_settings" => self.save_settings_file(),
+            "load_settings" => self.load_settings_file(),
             "add_game" => {
-                self.new_game = Some(String::new());
+                if let Some(path) = self.choose_game_exe() {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    if self.config.game_rule(&name).is_some() {
+                        self.notice = Some(format!("Game already added: {name}"));
+                        self.invalidate();
+                    } else {
+                        let full = path.to_string_lossy().into_owned();
+                        let added = name.clone();
+                        self.apply_full(|c| {
+                            c.custom_games.push(GameSetting {
+                                name: name.clone(),
+                                mode: "clips".to_string(),
+                                quality: "default".to_string(),
+                                path: full.clone(),
+                            });
+                        });
+                        self.notice = Some(format!("Game added: {added}"));
+                        log::info(&format!("Game added: {added} ({})", path.display()));
+                        self.invalidate();
+                    }
+                }
             }
             _ => {}
         }
@@ -2045,22 +2203,27 @@ impl App {
     fn set_segment(&mut self, key: &str, value: &str) {
         match key {
             "game_mode" => self.apply_full(|c| c.game_mode = value.to_string()),
-            "quality_preset" => {
+            "active_profile" => {
                 if value == "custom" {
-                    // Switch to custom: keep the current values and show the custom controls.
-                    self.apply_full(|c| c.quality_custom = true);
-                } else {
-                    self.apply_full(|c| c.apply_quality_preset(value));
+                    self.apply_full(|c| c.active_profile = "custom".to_string());
+                } else if let Some(profile) = self.config.profiles.get(value).cloned() {
+                    self.apply_full(|c| c.apply_profile(&profile, value));
                 }
             }
             "fps" => {
                 if let Ok(v) = value.parse::<u32>() {
-                    self.apply_full(|c| c.fps = v);
+                    self.apply_full(|c| {
+                        c.fps = v;
+                        c.active_profile = "custom".to_string();
+                    });
                 }
             }
             "encoder" => {
                 let enc = if value == "cpu" { "software" } else { "hardware" };
-                self.apply_full(|c| c.encoder = enc.to_string());
+                self.apply_full(|c| {
+                    c.encoder = enc.to_string();
+                    c.active_profile = "custom".to_string();
+                });
             }
             "audio_mode" => self.apply_full(|c| c.audio_mode = value.to_string()),
             "toast_pos" => self.apply_full(|c| {
@@ -2723,6 +2886,7 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
     let window_icon = create_app_icon(32)?;
     register_window_class(hinstance, window_icon)?;
 
+    let sys = autotune::detect();
     let renderer = Renderer::new().context("Direct2D/DirectWrite could not be initialized")?;
     let theme = Theme::detect();
     let monitors = capture::enumerate_monitors();
@@ -2760,8 +2924,8 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         popup: None,
         ctx_menu: None,
         rename: None,
-        new_game: None,
-        auto_summary: None,
+        auto_status: None,
+        sys,
         notice: startup_warning.clone(),
         hotkeys: Vec::new(),
         hotkey_target: None,
@@ -2788,6 +2952,7 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         last_tip: String::new(),
     });
     app.refresh_shown();
+    app.refresh_profiles();
 
     let style = WS_OVERLAPPEDWINDOW;
     let hwnd = unsafe {

@@ -741,31 +741,6 @@ impl Renderer {
             self.fill_round(m.quick_long, 7.0 * s, t.text, 0.14)?;
         }
 
-        // "Set up PC" button top right
-        let auto_hover = m.auto_button.contains(mouse.0, mouse.1);
-        self.stroke_round(
-            m.auto_button,
-            7.0 * s,
-            if auto_hover { t.text } else { t.line },
-            1.0,
-            s,
-        )?;
-        if auto_hover {
-            self.fill_round(m.auto_button, 7.0 * s, t.text, 0.06)?;
-        }
-        self.text(
-            "Set up PC",
-            m.auto_button,
-            12.5,
-            DWRITE_FONT_WEIGHT_MEDIUM,
-            t.text,
-            1.0,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            false,
-            false,
-            s,
-        )?;
-
         // Big main clip button
         let clip_hover = clips_on && m.big_clip.contains(mouse.0, mouse.1) && app.popup.is_none();
         let clip_bg = if !clips_on {

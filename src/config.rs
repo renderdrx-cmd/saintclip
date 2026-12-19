@@ -23,6 +23,126 @@ pub const DEFAULT_BUFFER_MB: u32 = 256;
 pub const MIN_BUFFER_MB: u32 = 64;
 pub const MAX_BUFFER_MB: u32 = 1024;
 
+pub const DEFAULT_BITRATE_KBPS: u32 = 8000;
+pub const MIN_BITRATE_KBPS: u32 = 500;
+pub const MAX_BITRATE_KBPS: u32 = 50_000;
+
+pub const MIN_FPS: u32 = 15;
+pub const MAX_FPS: u32 = 120;
+
+/// One tuning profile: every value that affects recording load and quality.
+/// `profile` in the config is one of "quality" | "performance" | "potato" | "custom".
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TuningProfile {
+    /// "source" | "1080p" | "720p" | "480p" | "360p" ...
+    pub resolution: String,
+    pub fps: u32,
+    /// Video bitrate in kbit/s.
+    pub bitrate_kbps: u32,
+    /// "auto" | "hardware" | "nvidia" | "amd" | "intel" | "software"
+    pub encoder: String,
+    /// "low" | "medium" | "high" | "ultra"
+    pub quality: String,
+    /// Ring buffer limit in MB.
+    pub buffer_mb: u32,
+}
+
+impl Default for TuningProfile {
+    fn default() -> Self {
+        Self {
+            resolution: "1080p".to_string(),
+            fps: 60,
+            bitrate_kbps: DEFAULT_BITRATE_KBPS,
+            encoder: "auto".to_string(),
+            quality: "medium".to_string(),
+            buffer_mb: DEFAULT_BUFFER_MB,
+        }
+    }
+}
+
+impl TuningProfile {
+    pub fn sanitize(&mut self) {
+        self.resolution = self.resolution.trim().to_ascii_lowercase();
+        if self.resolution.is_empty() {
+            self.resolution = "1080p".to_string();
+        }
+        self.fps = self.fps.clamp(MIN_FPS, MAX_FPS);
+        self.bitrate_kbps = self.bitrate_kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
+        self.encoder = self.encoder.trim().to_ascii_lowercase();
+        if !matches!(
+            self.encoder.as_str(),
+            "auto" | "hardware" | "nvidia" | "amd" | "intel" | "software"
+        ) {
+            self.encoder = "auto".to_string();
+        }
+        self.quality = self.quality.trim().to_ascii_lowercase();
+        if !matches!(self.quality.as_str(), "low" | "medium" | "high" | "ultra") {
+            self.quality = "medium".to_string();
+        }
+        self.buffer_mb = self.buffer_mb.clamp(MIN_BUFFER_MB, MAX_BUFFER_MB);
+    }
+}
+
+/// Three ready-made profiles that fit the current PC.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Profiles {
+    pub quality: TuningProfile,
+    pub performance: TuningProfile,
+    pub potato: TuningProfile,
+}
+
+impl Default for Profiles {
+    fn default() -> Self {
+        Self {
+            quality: TuningProfile {
+                resolution: "1080p".to_string(),
+                fps: 60,
+                bitrate_kbps: 16_000,
+                encoder: "auto".to_string(),
+                quality: "high".to_string(),
+                buffer_mb: DEFAULT_BUFFER_MB,
+            },
+            performance: TuningProfile {
+                resolution: "1080p".to_string(),
+                fps: 60,
+                bitrate_kbps: 8000,
+                encoder: "auto".to_string(),
+                quality: "medium".to_string(),
+                buffer_mb: DEFAULT_BUFFER_MB,
+            },
+            potato: TuningProfile {
+                resolution: "480p".to_string(),
+                fps: 30,
+                bitrate_kbps: 1500,
+                encoder: "auto".to_string(),
+                quality: "low".to_string(),
+                buffer_mb: DEFAULT_BUFFER_MB,
+            },
+        }
+    }
+}
+
+impl Profiles {
+    pub fn get(&self, name: &str) -> Option<&TuningProfile> {
+        match name {
+            "quality" => Some(&self.quality),
+            "performance" => Some(&self.performance),
+            "potato" => Some(&self.potato),
+            _ => None,
+        }
+    }
+
+    pub fn all_mut(&mut self) -> [&mut TuningProfile; 3] {
+        [
+            &mut self.quality,
+            &mut self.performance,
+            &mut self.potato,
+        ]
+    }
+}
+
 /// Zusaetzlicher Clip-Hotkey mit eigener Laenge.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ExtraHotkey {
@@ -48,6 +168,9 @@ pub struct GameSetting {
     pub mode: String,
     #[serde(default = "default_game_quality")]
     pub quality: String,
+    /// Full path of the game executable that was picked (empty for old entries).
+    #[serde(default)]
+    pub path: String,
 }
 
 pub fn default_game_mode() -> String {
@@ -82,17 +205,18 @@ pub struct Config {
     pub encoder: String,
     /// "low" | "medium" | "high" | "ultra"
     pub quality: String,
-    /// True when the user picked the "Custom" quality preset. The custom
-    /// resolution, frame rate, bitrate and encoder are kept in the fields below.
-    pub quality_custom: bool,
+    /// "quality" | "performance" | "potato" | "custom"
+    pub active_profile: String,
+    /// Profiles that fit this PC (generated from the detected specs).
+    pub profiles: Profiles,
     /// "source" | "1080p" | "720p" | "480p" | "360p" (oder jede andere Hoehe in p)
     pub resolution: String,
     /// Target frame rate (15..120). Frames that arrive faster are dropped.
     pub fps: u32,
     /// Globaler Hotkey, z. B. "F9" oder "Ctrl+Shift+F9".
     pub hotkey: String,
-    /// Optionale feste Bitrate in Mbit/s. None = aus Qualitaet/Aufloesung berechnen.
-    pub bitrate_mbps: Option<u32>,
+    /// Video bitrate in kbit/s (500..50000).
+    pub bitrate_kbps: u32,
     /// Mauszeiger mit aufnehmen.
     pub capture_cursor: bool,
     /// Lautstaerke Systemton (0.0..2.0).
@@ -154,11 +278,12 @@ impl Default for Config {
             microphone: "default".to_string(),
             encoder: "auto".to_string(),
             quality: "medium".to_string(),
-            quality_custom: false,
-            resolution: "720p".to_string(),
-            fps: 30,
+            active_profile: "custom".to_string(),
+            profiles: Profiles::default(),
+            resolution: "1080p".to_string(),
+            fps: 60,
             hotkey: "F9".to_string(),
-            bitrate_mbps: None,
+            bitrate_kbps: DEFAULT_BITRATE_KBPS,
             capture_cursor: true,
             system_volume: 1.0,
             microphone_volume: 1.0,
@@ -263,7 +388,17 @@ impl Config {
     /// Setzt Werte in gueltige Bereiche und normalisiert Textfelder.
     pub fn sanitize(&mut self) {
         self.clip_seconds = self.clip_seconds.clamp(MIN_CLIP_SECONDS, MAX_CLIP_SECONDS);
-        self.fps = self.fps.clamp(15, 120);
+        self.fps = self.fps.clamp(MIN_FPS, MAX_FPS);
+        for p in self.profiles.all_mut() {
+            p.sanitize();
+        }
+        self.active_profile = self.active_profile.trim().to_ascii_lowercase();
+        if !matches!(
+            self.active_profile.as_str(),
+            "quality" | "performance" | "potato" | "custom"
+        ) {
+            self.active_profile = "custom".to_string();
+        }
         self.encoder = self.encoder.trim().to_ascii_lowercase();
         if !matches!(
             self.encoder.as_str(),
@@ -277,8 +412,9 @@ impl Config {
         }
         self.resolution = self.resolution.trim().to_ascii_lowercase();
         if self.resolution.is_empty() {
-            self.resolution = "720p".to_string();
+            self.resolution = "1080p".to_string();
         }
+        self.bitrate_kbps = self.bitrate_kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
         match parse_hotkey_combo(&self.hotkey) {
             Some(hk) => self.hotkey = hk.display(),
             None => self.hotkey = "F9".to_string(),
@@ -303,11 +439,6 @@ impl Config {
             "top_right" | "top_left" | "bottom_left" | "bottom_right"
         ) {
             self.toast_position = "bottom_right".to_string();
-        }
-        if let Some(mbps) = self.bitrate_mbps {
-            if !(1..=100).contains(&mbps) {
-                self.bitrate_mbps = Some(mbps.clamp(1, 100));
-            }
         }
         // Zusaetzliche Clip-Hotkeys: max. 3, gueltige Tasten, Laenge 5..120.
         let mut extras: Vec<ExtraHotkey> = Vec::new();
@@ -397,6 +528,7 @@ impl Config {
                 name,
                 mode,
                 quality,
+                path: g.path.trim().to_string(),
             });
         }
         self.custom_games = games;
@@ -423,25 +555,22 @@ impl Config {
         cfg
     }
 
-    /// Active quality preset: "low" | "standard" | "high" | "ultra" | "custom".
+    /// Active quality preset for per-game rules: "low" | "standard" | "high" |
+    /// "ultra" | "custom".
+    #[allow(dead_code)]
     pub fn quality_preset(&self) -> &'static str {
-        if self.quality_custom {
-            return "custom";
-        }
         match (self.quality.as_str(), self.resolution.as_str()) {
             ("low", "360p") => "low",
-            ("medium", "720p") => "standard",
+            ("medium", "1080p") => "standard",
             ("high", "1080p") => "high",
             ("ultra", "1440p") => "ultra",
             _ => "custom",
         }
     }
 
-    /// Applies one of the quality presets ("low" | "standard" | "high" | "ultra").
+    /// Applies one of the per-game quality presets ("low" | "standard" |
+    /// "high" | "ultra").
     pub fn apply_quality_preset(&mut self, preset: &str) {
-        if matches!(preset, "low" | "standard" | "high" | "ultra") {
-            self.quality_custom = false;
-        }
         match preset {
             "low" => {
                 self.quality = "low".to_string();
@@ -449,7 +578,7 @@ impl Config {
             }
             "standard" => {
                 self.quality = "medium".to_string();
-                self.resolution = "720p".to_string();
+                self.resolution = "1080p".to_string();
             }
             "high" => {
                 self.quality = "high".to_string();
@@ -461,6 +590,27 @@ impl Config {
             }
             _ => {}
         }
+    }
+
+    /// Applies a full tuning profile and marks it as the active profile.
+    pub fn apply_profile(&mut self, profile: &TuningProfile, name: &str) {
+        self.resolution = profile.resolution.clone();
+        self.fps = profile.fps;
+        self.bitrate_kbps = profile.bitrate_kbps;
+        self.encoder = profile.encoder.clone();
+        self.quality = profile.quality.clone();
+        self.buffer_mb = profile.buffer_mb;
+        self.active_profile = name.to_string();
+    }
+
+    /// Loads a settings file saved by "Save settings".
+    pub fn load_from(path: &Path) -> Result<Config> {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let mut cfg: Config = serde_json::from_str(text).context("invalid JSON")?;
+        cfg.sanitize();
+        Ok(cfg)
     }
 
     /// Aspect ratio as (width, height) when not "monitor".
@@ -570,20 +720,9 @@ impl Config {
         out
     }
 
-    /// Bitrate in Bit/s aus Qualitaet, Aufloesung, Bildrate oder fester Vorgabe.
-    pub fn bitrate_bps(&self, width: u32, height: u32) -> u32 {
-        if let Some(mbps) = self.bitrate_mbps {
-            return (mbps.clamp(1, 100) as u64 * 1_000_000) as u32;
-        }
-        let bpp = match self.quality.as_str() {
-            "low" => 0.055,
-            "medium" => 0.085,
-            "high" => 0.125,
-            "ultra" => 0.180,
-            _ => 0.125,
-        };
-        let raw = width as f64 * height as f64 * self.fps as f64 * bpp;
-        raw.clamp(600_000.0, 50_000_000.0) as u32
+    /// Video bitrate in bit/s from the configured kbit/s value.
+    pub fn bitrate_bps(&self, _width: u32, _height: u32) -> u32 {
+        (self.bitrate_kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS) as u64 * 1000) as u32
     }
 
     /// Rechnet die Quellgroesse auf die gewuenschte Aufnahmeaufloesung um.
@@ -808,9 +947,12 @@ mod tests {
     fn defaults_are_sane() {
         let c = Config::default();
         assert_eq!(c.clip_seconds, 30);
-        assert_eq!(c.fps, 30);
+        assert_eq!(c.fps, 60);
+        assert_eq!(c.resolution, "1080p");
+        assert_eq!(c.bitrate_kbps, DEFAULT_BITRATE_KBPS);
         assert_eq!(c.quality, "medium");
         assert_eq!(c.quality_preset(), "standard");
+        assert_eq!(c.active_profile, "custom");
         assert_eq!(c.encoder, "auto");
         assert_eq!(c.audio_bitrate_kbps, 192);
         assert_eq!(c.buffer_mb, 256);
@@ -842,15 +984,15 @@ mod tests {
 
     #[test]
     fn dimensions_never_upscale_and_stay_even() {
-        let c = Config::default(); // 720p
+        let c = Config::default(); // 1080p
         let d = c.target_dimensions(1920, 1080);
-        assert_eq!((d.width, d.height), (1280, 720));
+        assert_eq!((d.width, d.height), (1920, 1080));
         let d = c.target_dimensions(1024, 768);
-        assert_eq!((d.width, d.height), (960, 720));
+        assert_eq!((d.width, d.height), (1024, 768));
         let d = c.target_dimensions(1280, 720);
         assert_eq!((d.width, d.height), (1280, 720));
         let d = c.target_dimensions(3840, 2160);
-        assert_eq!((d.width, d.height), (1280, 720));
+        assert_eq!((d.width, d.height), (1920, 1080));
         let mut src = Config::default();
         src.resolution = "source".into();
         let d = src.target_dimensions(1366, 768);
@@ -866,7 +1008,7 @@ mod tests {
         let mut c = Config::default();
         for (preset, res, q) in [
             ("low", "360p", "low"),
-            ("standard", "720p", "medium"),
+            ("standard", "1080p", "medium"),
             ("high", "1080p", "high"),
             ("ultra", "1440p", "ultra"),
         ] {
@@ -877,18 +1019,13 @@ mod tests {
         }
         c.resolution = "480p".into();
         assert_eq!(c.quality_preset(), "custom");
-        // Picking "Custom" keeps the current values but stays on custom.
-        c.apply_quality_preset("ultra");
-        c.quality_custom = true;
-        assert_eq!(c.quality_preset(), "custom");
-        assert_eq!(c.resolution, "1440p");
         c.apply_quality_preset("high");
         assert_eq!(c.quality_preset(), "high");
         c.custom_games = vec![
-            GameSetting { name: " cs2.exe ".into(), mode: "session".into(), quality: "low".into() },
-            GameSetting { name: "".into(), mode: "clips".into(), quality: "default".into() },
-            GameSetting { name: "CS2".into(), mode: "off".into(), quality: "bogus".into() },
-            GameSetting { name: "Valorant".into(), mode: "weird".into(), quality: "ultra".into() },
+            GameSetting { name: " cs2.exe ".into(), mode: "session".into(), quality: "low".into(), path: " C:\\Games\\cs2.exe ".into() },
+            GameSetting { name: "".into(), mode: "clips".into(), quality: "default".into(), path: String::new() },
+            GameSetting { name: "CS2".into(), mode: "off".into(), quality: "bogus".into(), path: String::new() },
+            GameSetting { name: "Valorant".into(), mode: "weird".into(), quality: "ultra".into(), path: String::new() },
         ];
         c.audio_mode = "Nope".into();
         c.aspect_ratio = "21:9".into();
@@ -900,6 +1037,7 @@ mod tests {
         assert_eq!(c.custom_games.len(), 2);
         assert_eq!(c.custom_games[0].name, "cs2.exe");
         assert_eq!(c.custom_games[0].mode, "session");
+        assert_eq!(c.custom_games[0].path, "C:\\Games\\cs2.exe");
         assert_eq!(c.custom_games[1].mode, "clips");
         assert_eq!(c.custom_games[1].quality, "ultra");
         let rule = c.game_rule("CS2.exe").unwrap();
@@ -911,16 +1049,54 @@ mod tests {
     }
 
     #[test]
-    fn bitrate_scales_with_quality() {
+    fn bitrate_uses_kbps_and_clamps() {
         let mut c = Config::default();
-        c.fps = 30;
-        c.quality = "low".into();
-        let low = c.bitrate_bps(1280, 720);
-        c.quality = "ultra".into();
-        let ultra = c.bitrate_bps(1280, 720);
-        assert!(ultra > low * 2);
-        c.bitrate_mbps = Some(12);
-        assert_eq!(c.bitrate_bps(1280, 720), 12_000_000);
+        c.bitrate_kbps = 12_000;
+        assert_eq!(c.bitrate_bps(1920, 1080), 12_000_000);
+        c.bitrate_kbps = 1;
+        c.sanitize();
+        assert_eq!(c.bitrate_kbps, MIN_BITRATE_KBPS);
+        c.bitrate_kbps = 999_999;
+        c.sanitize();
+        assert_eq!(c.bitrate_kbps, MAX_BITRATE_KBPS);
+    }
+
+    #[test]
+    fn profiles_apply_and_save_load_roundtrip() {
+        let mut c = Config::default();
+        c.profiles.quality.resolution = "1440p".into();
+        c.profiles.quality.fps = 60;
+        c.profiles.quality.bitrate_kbps = 20_000;
+        c.profiles.quality.encoder = "hardware".into();
+        c.profiles.quality.quality = "high".into();
+        c.profiles.quality.buffer_mb = 192;
+        c.apply_profile(&c.profiles.quality.clone(), "quality");
+        assert_eq!(c.active_profile, "quality");
+        assert_eq!(c.resolution, "1440p");
+        assert_eq!(c.fps, 60);
+        assert_eq!(c.bitrate_kbps, 20_000);
+        assert_eq!(c.encoder, "hardware");
+        assert_eq!(c.quality, "high");
+        assert_eq!(c.buffer_mb, 192);
+        c.custom_games.push(GameSetting {
+            name: "game.exe".into(),
+            mode: "session".into(),
+            quality: "high".into(),
+            path: "C:\\Games\\game.exe".into(),
+        });
+        c.hotkey = "Ctrl+Shift+F9".into();
+        let path = std::env::temp_dir().join(format!(
+            "saintclip-test-settings-{}.json",
+            std::process::id()
+        ));
+        c.save_to(&path).unwrap();
+        let loaded = Config::load_from(&path).unwrap();
+        assert_eq!(loaded, c);
+        assert_eq!(loaded.profiles.quality.bitrate_kbps, 20_000);
+        assert_eq!(loaded.custom_games[0].path, "C:\\Games\\game.exe");
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(Config::load_from(&path).is_err());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -444,7 +444,7 @@ fn run_engine(
     // State of the per-game override scene: "off" | "session" | "clips".
     let mut scene: String;
     let mut rule_session = false;
-    let mut scene_quality: Option<(String, String, u32, Option<u32>)>;
+    let mut scene_quality: Option<(String, String, u32, u32)>;
     let needs_game_check = |cfg: &Config| {
         cfg.game_detection && (cfg.game_mode == "games" || !cfg.custom_games.is_empty())
     };
@@ -525,7 +525,7 @@ fn run_engine(
         config.quality.clone(),
         config.resolution.clone(),
         config.fps,
-        config.bitrate_mbps,
+        config.bitrate_kbps,
     ));
 
     // --- Event loop ---
@@ -571,7 +571,7 @@ fn run_engine(
                 eff.quality.clone(),
                 eff.resolution.clone(),
                 eff.fps,
-                eff.bitrate_mbps,
+                eff.bitrate_kbps,
             );
             let quality_changed = scene_quality.as_ref() != Some(&eff_key);
             let scene_changed = desired != scene;
@@ -1096,7 +1096,7 @@ fn run_engine(
                     || new.fps != config.fps
                     || new.encoder != config.encoder
                     || new.quality != config.quality
-                    || new.bitrate_mbps != config.bitrate_mbps
+                    || new.bitrate_kbps != config.bitrate_kbps
                     || new.capture_cursor != config.capture_cursor;
                 let audio_changed = new.microphone != config.microphone
                     || new.audio_bitrate_kbps != config.audio_bitrate_kbps;
@@ -1111,13 +1111,13 @@ fn run_engine(
                     || new.toast != config.toast
                 {
                     log::info(&format!(
-                        "Configuration applied: clip {} s, {} fps, resolution '{}', aspect '{}', encoder '{}', bitrate {:?} Mbit/s, buffer {} MB, audio {} kbit/s, hotkey {}",
+                        "Configuration applied: clip {} s, {} fps, resolution '{}', aspect '{}', encoder '{}', bitrate {} kbit/s, buffer {} MB, audio {} kbit/s, hotkey {}",
                         new.clip_seconds,
                         new.fps,
                         new.resolution,
                         new.aspect_ratio,
                         new.encoder,
-                        new.bitrate_mbps,
+                        new.bitrate_kbps,
                         new.buffer_mb,
                         new.audio_bitrate_kbps,
                         new.hotkey

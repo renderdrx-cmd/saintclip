@@ -67,7 +67,6 @@ pub struct MainLayout {
     pub quick_clip: Rect,
     pub quick_long: Rect,
     pub quick_shot: Rect,
-    pub auto_button: Rect,
     pub big_clip: Rect,
     pub search: Rect,
     pub filters: Vec<(Filter, Rect)>,
@@ -208,7 +207,6 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
     let pad = px(16.0, s);
     let big_w = px(230.0, s);
     let left_w = (panel.w - 2.0 * pad - big_w - px(16.0, s)).max(px(120.0, s));
-    let auto_button = Rect::new(panel.right() - pad - px(112.0, s), panel.y + px(12.0, s), px(112.0, s), px(30.0, s));
     let big_clip = Rect::new(panel.right() - pad - big_w, panel.y + px(52.0, s), big_w, px(70.0, s));
     let status = Rect::new(panel.x + pad, panel.y + px(12.0, s), left_w, px(26.0, s));
     let message = Rect::new(panel.x + pad, panel.y + px(38.0, s), left_w, px(18.0, s));
@@ -354,7 +352,6 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         quick_clip,
         quick_long,
         quick_shot,
-        auto_button,
         big_clip,
         search,
         filters,
@@ -713,60 +710,64 @@ fn build_recording(b: &mut Builder, app: &super::App) {
     }
 
     // ---------------- Quality ----------------
-    b.sub("Quality", "Presets or custom resolution, frame rate, bitrate and encoder");
-    let qp = c.quality_preset();
+    b.sub("Quality", "Profile for this PC, or set resolution, frame rate and bitrate yourself");
     b.segs(
-        "Preset",
+        "Profile",
         vec![
-            ("low", "Low 360p"),
-            ("standard", "Standard 720p"),
-            ("high", "High 1080p"),
-            ("ultra", "Ultra 1440p"),
+            ("quality", "Quality"),
+            ("performance", "Performance"),
+            ("potato", "Potato"),
             ("custom", "Custom"),
         ],
-        qp,
-        "quality_preset",
+        &c.active_profile,
+        "active_profile",
     );
-    if qp == "custom" {
-        let res_label = if c.resolution == "source" { "Source".to_string() } else { c.resolution.clone() };
-        b.dropdown("Resolution", &res_label, Act::Popup(PopupKind::Resolution));
-        b.segs(
-            "Frame rate",
-            vec![("24", "24"), ("30", "30"), ("60", "60"), ("120", "120")],
-            &c.fps.to_string(),
-            "fps",
-        );
-        let auto_bps = {
-            let (mw, mh) = app.selected_monitor_size();
-            let mut tmp = c.clone();
-            tmp.bitrate_mbps = None;
-            let target = tmp.target_dimensions(mw, mh);
-            tmp.bitrate_bps(target.width, target.height)
-        };
-        let (bitrate_text, frac, enabled) = match c.bitrate_mbps {
-            Some(m) => (format!("{m} Mbit/s"), frac_u32(m, 1, 40), true),
-            None => (format!("Auto · {:.1} Mbit/s", auto_bps as f64 / 1_000_000.0), ((auto_bps as f64 / 1_000_000.0 - 1.0) / 39.0) as f32, false),
-        };
-        b.slider("Bitrate", &bitrate_text, frac.clamp(0.0, 1.0), enabled, SliderId::Bitrate);
-        b.button("Bitrate: Auto", !enabled, Act::SetKey("bitrate_auto", None));
-        let enc = if c.encoder == "software" { "cpu" } else { "gpu" };
-        b.segs(
-            "Encoder",
-            vec![("gpu", "GPU"), ("cpu", "CPU")],
-            enc,
-            "encoder",
-        );
-    } else {
+    if let Some(profile) = c.profiles.get(&c.active_profile) {
+        let (mw, mh) = app.selected_monitor_size();
         b.text(&format!(
-            "{} · {} fps · {} kbit/s",
-            if c.resolution == "source" { "Source".to_string() } else { c.resolution.clone() },
-            c.fps,
-            {
-                let (mw, mh) = app.selected_monitor_size();
-                let target = c.target_dimensions(mw, mh);
-                c.bitrate_bps(target.width, target.height) / 1000
-            }
+            "{} profile: {}",
+            crate::autotune::profile_label(&c.active_profile),
+            crate::autotune::profile_summary(profile, mw, mh)
         ));
+    }
+    let (mw, mh) = app.selected_monitor_size();
+    let target = c.target_dimensions(mw.max(2), mh.max(2));
+    b.text(&format!(
+        "Current: {}×{} · {} fps · {} kbit/s",
+        target.width, target.height, c.fps, c.bitrate_kbps
+    ));
+    let res_label = if c.resolution == "source" {
+        format!("Source ({}×{})", target.width, target.height)
+    } else {
+        c.resolution.clone()
+    };
+    b.dropdown("Resolution", &res_label, Act::Popup(PopupKind::Resolution));
+    b.slider(
+        "Frame rate",
+        &format!("{} fps", c.fps),
+        frac_u32(c.fps, crate::config::MIN_FPS, crate::config::MAX_FPS),
+        true,
+        SliderId::Fps,
+    );
+    b.slider(
+        "Bitrate",
+        &format!("{} kbit/s", c.bitrate_kbps),
+        frac_u32(c.bitrate_kbps, crate::config::MIN_BITRATE_KBPS, crate::config::MAX_BITRATE_KBPS),
+        true,
+        SliderId::Bitrate,
+    );
+    let enc = if c.encoder == "software" { "cpu" } else { "gpu" };
+    b.segs(
+        "Encoder",
+        vec![("gpu", "GPU"), ("cpu", "CPU")],
+        enc,
+        "encoder",
+    );
+    b.button("Auto-tune for this PC", true, Act::Button("auto_tune"));
+    if let Some(status) = &app.auto_status {
+        b.text(status);
+    } else {
+        b.text("Detects your PC and applies the profile that fits best (Quality, Performance or Potato).");
     }
 
     // ---------------- Audio ----------------
@@ -865,12 +866,10 @@ fn build_recording(b: &mut Builder, app: &super::App) {
         );
         b.button("Remove game", false, Act::RemoveGame(i));
     }
-    if app.new_game.is_some() || true {
-        let label = match &app.new_game {
-            Some(buf) => format!("Game name: {}_", buf),
-            None => "Add game (process name, e.g. cs2.exe)".to_string(),
-        };
-        b.button(&label, false, Act::Button("add_game"));
+    b.button("Add game from .exe file…", false, Act::Button("add_game"));
+    b.text("Opens a file picker. Pick the game's .exe file; the game name comes from the file.");
+    if let Some(msg) = &app.notice {
+        b.text(msg);
     }
     b.gap(20.0);
 }
@@ -951,6 +950,14 @@ fn build_app(b: &mut Builder, app: &super::App) {
         pos,
         "toast_pos",
     );
+
+    b.sub("Settings backup", "Save all settings to a file, or load them from one");
+    b.text("The file contains profiles, hotkeys, paths, audio and every other setting.");
+    b.button("Save settings…", false, Act::Button("save_settings"));
+    b.button("Load settings…", false, Act::Button("load_settings"));
+    if let Some(msg) = &app.notice {
+        b.text(msg);
+    }
 
     b.sub("Windows", "Startup behavior");
     b.toggle(
