@@ -1,1 +1,176 @@
-PLACEHOLDER
+//! Bildschirmaufnahme ueber Windows Graphics Capture (WGC) + D3D11.
+//!
+//! Aufgenommen wird der gewaehlte Monitor, der Hauptmonitor oder alle Monitore
+//! nebeneinander (Desktop, Fullscreen, Borderless und Fenster gleichermassen).
+//! Pro Monitor laeuft ein eigener WGC-Framepool. Die BGRA-Frames werden im
+//! D3D11-Videoprozessor direkt in eine NV12-Textur gesetzt: bei einem Monitor
+//! wird skaliert, bei "alle Monitore" werden die Bilder als mehrere Streams
+//! nebeneinander in dieselbe NV12-Textur komponiert (kein CPU-Kompositing).
+//! Danach wird das Bild in den Systemspeicher kopiert und an den Encoder
+//! geschickt. Der Capture-Thread ist getrennt vom Encoder, damit ein voller
+//! Encoder-Puffer die Aufnahme nicht blockiert.
+
+pub(crate) mod prelude;
+
+mod capturer;
+mod capturer_dev;
+mod capturer_frame;
+mod capturer_init;
+mod capturer_rebuild;
+mod fallback;
+mod frame_helper;
+mod capturer_ops;
+mod helpers;
+mod loop_main;
+mod readback;
+mod source;
+
+use prelude::*;
+pub use helpers::{enumerate_monitors, monitor_size};
+pub(crate) use loop_main::capture_main;
+use capturer::Capturer;
+
+/// Sentinel fuer `Config.monitor`: Hauptmonitor.
+pub const MONITOR_PRIMARY: i32 = -2;
+/// Sentinel fuer `Config.monitor`: alle Monitore nebeneinander.
+pub const MONITOR_ALL: i32 = -1;
+
+/// Aufgeloeste Aufnahmequelle (Groesse der Komposition und kurzer Text).
+#[derive(Debug, Clone)]
+pub struct CaptureLayout {
+    #[allow(dead_code)]
+    pub monitor_count: usize,
+    pub source_width: u32,
+    pub source_height: u32,
+    #[allow(dead_code)]
+    pub label: String,
+}
+
+/// Einmalige Screenshot-Anforderung an den Capture-Thread. Kein Dauerpfad:
+/// solange nichts angefordert ist, kostet es nur einen Atomic-Load pro Frame.
+pub struct ShotControl {
+    pending: AtomicBool,
+    target: Mutex<Option<PathBuf>>,
+}
+
+impl ShotControl {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pending: AtomicBool::new(false),
+            target: Mutex::new(None),
+        })
+    }
+
+    /// Zielpfad setzen und den Capture-Thread bitten, den naechsten Frame zu schreiben.
+    pub fn request(&self, path: PathBuf) {
+        if let Ok(mut t) = self.target.lock() {
+            *t = Some(path);
+            self.pending.store(true, Ordering::Release);
+        }
+    }
+
+    fn take_request(&self) -> Option<PathBuf> {
+        if !self.pending.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        self.target.lock().ok().and_then(|mut t| t.take())
+    }
+}
+
+/// Ein angeschlossener Monitor (fuer die Auswahl in der UI).
+#[derive(Debug, Clone)]
+pub struct MonitorInfo {
+    pub device: String,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+/// Startet den Capture-Thread. Frames gehen an `tx` (begrenzt, damit der
+/// Speicher nicht unbegrenzt waechst).
+pub fn spawn_capture_worker(
+    config: Config,
+    tx: SyncSender<RawVideoFrame>,
+    events: Sender<EngineEvent>,
+    stop: Arc<AtomicBool>,
+    generation: u32,
+    shot: Arc<ShotControl>,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("saintclip-capture".into())
+        .spawn(move || {
+            // Jeder Thread braucht eine eigene COM-Initialisierung (MTA).
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                );
+            }
+            if let Err(e) = capture_main(config, tx, &events, &stop, generation, shot) {
+                log::error(&format!("Capture-Fehler: {e:#}"));
+                let _ = events.send(EngineEvent::CaptureError {
+                    generation,
+                    message: format!("{e:#}"),
+                });
+            }
+            log::info("Capture-Thread beendet.");
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        })
+        .expect("Capture-Thread konnte nicht gestartet werden")
+}
+
+fn even(v: u32) -> u32 {
+    (v & !1).max(2)
+}
+
+/// Loest `config.monitor` in die Aufnahmegroesse auf. Fuer "alle Monitore"
+/// wird die Hoehe des Hauptmonitors genommen; jeder Monitor wird auf diese
+/// Hoehe skaliert und linksbuendig nebeneinander gelegt (Breiten summieren).
+pub fn capture_layout(config: &Config) -> Result<CaptureLayout> {
+    let list = enumerate_monitors();
+    if list.is_empty() {
+        bail!("Kein Monitor fuer die Aufnahme gefunden");
+    }
+    let primary_idx = list.iter().position(|m| m.primary).unwrap_or(0);
+    if config.monitor == MONITOR_ALL {
+        let primary_h = even(list[primary_idx].height);
+        let mut total_w: u64 = 0;
+        for m in &list {
+            let w = scaled_width(even(m.width), even(m.height), primary_h);
+            total_w += w as u64;
+        }
+        let w = even(total_w.min(u32::MAX as u64) as u32);
+        Ok(CaptureLayout {
+            monitor_count: list.len(),
+            source_width: w,
+            source_height: primary_h,
+            label: format!("Alle Monitore ({}) · {}x{}", list.len(), w, primary_h),
+        })
+    } else {
+        let idx = single_index(config.monitor, &list);
+        let w = even(list[idx].width);
+        let h = even(list[idx].height);
+        Ok(CaptureLayout {
+            monitor_count: 1,
+            source_width: w,
+            source_height: h,
+            label: format!("Monitor {} · {}x{}", idx + 1, w, h),
+        })
+    }
+}
+
+/// Breite eines Monitors, wenn er auf die Zielhoehe skaliert wird (gerade).
+fn scaled_width(w: u32, h: u32, target_h: u32) -> u32 {
+    let w = even(w);
+    let h = even(h);
+    let scaled = ((w as u64 * target_h as u64 + (h as u64) / 2) / h as u64) as u32;
+    even(scaled)
+}
+
+fn single_index(monitor: i32, list: &[MonitorInfo]) -> usize {
+    if monitor >= 0 {
+        (monitor as usize).min(list.len().saturating_sub(1))
+    } else {
+        list.iter().position(|m| m.primary).unwrap_or(0)
+    }
+}
