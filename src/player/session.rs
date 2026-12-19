@@ -25,7 +25,8 @@ struct Session {
 /// hier fuehrt im Aufrufer zum Software-Fallback.
 unsafe fn open_session(path: &Path, with_d3d: bool) -> Result<Session> {
     let (reader, hw, keep) = create_video_reader(path, with_d3d)?;
-    let (vw, vh) = video_dimensions(&reader)?;
+    let (vw, vh) = video_dimensions(&reader)
+        .with_context(|| format!("Bildgroesse lesen (with_d3d={with_d3d})"))?;
     let duration = match reader.GetPresentationAttribute(u32::MAX, &MF_PD_DURATION) {
         Ok(pv) => {
             let raw = *pv.as_raw();
@@ -35,7 +36,9 @@ unsafe fn open_session(path: &Path, with_d3d: bool) -> Result<Session> {
         Err(_) => 0.0,
     };
     let pcm = load_audio(path);
-    let first = match read_video_frame(&reader, vw, vh)? {
+    let first = match read_video_frame(&reader, vw, vh)
+        .with_context(|| format!("Erstes Bild lesen (with_d3d={with_d3d})"))?
+    {
         Some((_, bgra)) => Some(PlayerFrame {
             seq: 0,
             width: vw,
