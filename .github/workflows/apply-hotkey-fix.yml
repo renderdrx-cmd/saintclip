@@ -1,0 +1,17 @@
+name: apply-hotkey-fix
+on: push
+permissions:
+  contents: write
+jobs:
+  apply:
+    if: github.ref == 'refs/heads/fix/hotkey-restore'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 apply_hotkey_fix.py
+      - run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add src/ui/mod.rs
+          git commit -m "Keep working hotkeys when one hotkey fails and ignore invalid keys during capture"
+          git push
