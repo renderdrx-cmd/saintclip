@@ -7,6 +7,15 @@ pub(super) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Meldet einen gescheiterten Media-Foundation-Schritt mit HRESULT ins Log.
+pub(super) fn step_fail(step: &str, e: windows::core::Error) -> anyhow::Error {
+    log::warn(&format!(
+        "Player: Schritt '{step}' fehlgeschlagen: {e} (HRESULT 0x{:08X})",
+        e.code().0 as u32
+    ));
+    anyhow!("{step}: {e}")
+}
+
 pub(super) unsafe fn create_d3d_device() -> Result<ID3D11Device> {
     let levels = [
         D3D_FEATURE_LEVEL_11_0,
@@ -26,8 +35,25 @@ pub(super) unsafe fn create_d3d_device() -> Result<ID3D11Device> {
         Some(&mut level),
         None,
     )
-    .context("D3D11-Geraet fuer Hardware-Decode fehlgeschlagen")?;
-    device.ok_or_else(|| anyhow!("D3D11Device fehlt"))
+    .map_err(|e| step_fail("D3D11CreateDevice (VIDEO_SUPPORT)", e))?;
+    let device = device.ok_or_else(|| anyhow!("D3D11Device fehlt"))?;
+    // Media-Foundation-Decoder laufen multithreaded: D3D11-Geraet muss
+    // gegen gleichzeitige Zugriffe geschuetzt sein (Doku zu DXVA/D3D11).
+    match device.cast::<ID3D11Multithread>() {
+        Ok(mt) => {
+            let prev = mt.SetMultithreadProtected(BOOL(1));
+            log::info(&format!(
+                "Player: HW-Decode: D3D11-Geraet erstellt (Feature-Level 0x{:X}), SetMultithreadProtected(TRUE) ok (vorher {}).",
+                level.0,
+                prev.as_bool()
+            ));
+        }
+        Err(e) => log::warn(&format!(
+            "Player: HW-Decode: ID3D11Multithread nicht verfuegbar: {e} (HRESULT 0x{:08X})",
+            e.code().0 as u32
+        )),
+    }
+    Ok(device)
 }
 
 /// Haelt D3D11-Geraet und DXGI-Geraetemanager am Leben, solange der Reader
@@ -61,35 +87,43 @@ pub(super) unsafe fn create_video_reader(
         let mut token = 0u32;
         let mut manager: Option<IMFDXGIDeviceManager> = None;
         MFCreateDXGIDeviceManager(&mut token, &mut manager)
-            .context("MFCreateDXGIDeviceManager fehlgeschlagen")?;
+            .map_err(|e| step_fail("MFCreateDXGIDeviceManager", e))?;
         let manager = manager.ok_or_else(|| anyhow!("DXGI-Geraetemanager fehlt"))?;
         manager
             .ResetDevice(&device, token)
-            .context("DXGI-Geraetemanager ResetDevice fehlgeschlagen")?;
-        let unk: IUnknown = device.cast()?;
-        let mgr_unk: IUnknown = manager.cast()?;
+            .map_err(|e| step_fail("IMFDXGIDeviceManager::ResetDevice", e))?;
+        let mgr_unk: IUnknown = manager
+            .cast()
+            .map_err(|e| step_fail("IMFDXGIDeviceManager als IUnknown", e))?;
         attrs
             .SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &mgr_unk)
-            .context("D3D-Manager konnte nicht gesetzt werden")?;
-        let _ = unk;
+            .map_err(|e| step_fail("SetUnknown(MF_SOURCE_READER_D3D_MANAGER)", e))?;
+        // Hardware-Decoder (DXVA) und GPU-Videoprozessor erlauben; DXVA nicht
+        // abschalten. Beide Flags fuer Video-Processing bleiben getrennt:
+        // nur das Advanced-Flag ist gesetzt (beide zusammen = E_INVALIDARG).
+        let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+        let _ = attrs.SetUINT32(&MF_SOURCE_READER_DISABLE_DXVA, 0);
+        log::info(
+            "Player: HW-Decode: DXGI-Geraetemanager bereit, ResetDevice ok, MF_SOURCE_READER_D3D_MANAGER gesetzt.",
+        );
         hw = true;
         _device_keep = Some(device);
         _manager_keep = Some(manager);
     }
     let reader = MFCreateSourceReaderFromURL(PCWSTR(url.as_ptr()), &attrs)
-        .context("MP4 konnte nicht geoeffnet werden")?;
+        .map_err(|e| step_fail("MFCreateSourceReaderFromURL", e))?;
     // Nur den Videostream auswaehlen; der Ton wird getrennt vorab dekodiert.
     let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
     reader
         .SetStreamSelection(VIDEO_STREAM, true)
-        .context("Videostream konnte nicht ausgewaehlt werden")?;
+        .map_err(|e| step_fail("SetStreamSelection(VIDEO_STREAM)", e))?;
     // Ausgabe: dekodiertes Bild als RGB32 (BGRA) in den Speicher.
     let mt: IMFMediaType = MFCreateMediaType()?;
     mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
     mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
     reader
         .SetCurrentMediaType(VIDEO_STREAM, None, &mt)
-        .context("RGB32-Ausgabe konnte nicht gesetzt werden")?;
+        .map_err(|e| step_fail("SetCurrentMediaType(VIDEO, RGB32)", e))?;
     Ok((
         reader,
         hw,
