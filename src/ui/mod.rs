@@ -10,7 +10,7 @@ use crate::autostart;
 use crate::autotune;
 use crate::capture::{self, MonitorInfo};
 use crate::config::{
-    hotkey_from_parts, key_name, parse_hotkey_combo, Config, ExtraHotkey, GameSetting, Hotkey,
+    hotkey_from_parts, parse_hotkey_combo, Config, ExtraHotkey, GameSetting, Hotkey,
     HK_MOD_ALT, HK_MOD_CONTROL, HK_MOD_SHIFT, HK_MOD_WIN, MAX_AUDIO_BITRATE_KBPS, MAX_BUFFER_MB,
     MIN_AUDIO_BITRATE_KBPS, MIN_BUFFER_MB,
 };
@@ -1088,10 +1088,10 @@ impl App {
         }
     }
 
-    /// Unregisters all old hotkeys and registers the new set. Restores the old
-    /// set on conflict.
+    /// Unregisters all old hotkeys and registers the new set. Restores the
+    /// previously registered set on any conflict.
     fn register_set(&mut self, new_set: &[(i32, Hotkey)]) -> Result<()> {
-        let old = std::mem::take(&mut self.hotkeys);
+        let old = self.hotkeys.clone();
         for (id, _) in &old {
             unsafe {
                 let _ = UnregisterHotKey(self.hwnd, *id);
@@ -1121,6 +1121,7 @@ impl App {
                     let _ = UnregisterHotKey(self.hwnd, id);
                 }
             }
+            self.hotkeys.clear();
             for (id, hk_old) in old {
                 if unsafe {
                     RegisterHotKey(
@@ -1148,7 +1149,13 @@ impl App {
         if self.hotkey_target.is_some() {
             return;
         }
-        self.unregister_all();
+        // Unregister the current hotkeys but keep the list, so register_set can
+        // restore exactly these if the new set fails (e.g. a key in use).
+        for (id, _) in &self.hotkeys {
+            unsafe {
+                let _ = UnregisterHotKey(self.hwnd, *id);
+            }
+        }
         self.hotkey_target = Some(target);
         self.notice = None;
         self.invalidate();
@@ -1242,11 +1249,8 @@ impl App {
                 modifiers |= HK_MOD_WIN;
             }
             let Some(combo) = hotkey_from_parts(modifiers, vk) else {
-                self.cancel_hotkey_capture();
-                self.set_notice(format!(
-                    "Key {} is not supported (F1–F12, or a letter/digit with Ctrl/Alt/Shift).",
-                    key_name(vk)
-                ));
+                // Ignore unknown/invalid keys (e.g. VK_PACKET 0xE7) silently;
+                // keep waiting for a supported key, Esc cancels.
                 return;
             };
             self.commit_hotkey(combo);
