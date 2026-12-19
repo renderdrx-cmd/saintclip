@@ -209,7 +209,7 @@ pub fn format_duration(secs: f64) -> String {
     }
 }
 
-/// "19.12.2026, 14:32" in lokaler Zeit (auf Windows); sonst UTC.
+/// "Dec 19, 2026, 6:53 PM" in local time (on Windows); UTC otherwise.
 pub fn format_date_time(t: SystemTime) -> String {
     #[cfg(windows)]
     {
@@ -229,14 +229,33 @@ pub fn format_date_time(t: SystemTime) -> String {
         let mut local = SYSTEMTIME::default();
         let ok = unsafe { SystemTimeToTzSpecificLocalTime(None, &utc, &mut local) }.is_ok();
         if ok {
-            return format!(
-                "{:02}.{:02}.{:04}, {:02}:{:02}",
-                local.wDay, local.wMonth, local.wYear, local.wHour, local.wMinute
+            return format_english_date(
+                local.wYear as i64,
+                local.wMonth as u32,
+                local.wDay as u32,
+                local.wHour as u32,
+                local.wMinute as u32,
             );
         }
     }
     let (y, mo, d, h, mi, _) = utc_parts(crate::util::unix_secs(t));
-    format!("{d:02}.{mo:02}.{y:04}, {h:02}:{mi:02}")
+    format_english_date(y, mo, d, h, mi)
+}
+
+/// English date with 12-hour clock, e.g. "Dec 19, 2026, 6:53 PM".
+fn format_english_date(y: i64, mo: u32, d: u32, h: u32, mi: u32) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = MONTHS.get((mo as usize).wrapping_sub(1)).copied().unwrap_or("");
+    let hour = h % 24;
+    let (h12, ampm) = match hour {
+        0 => (12, "AM"),
+        1..=11 => (hour, "AM"),
+        12 => (12, "PM"),
+        _ => (hour - 12, "PM"),
+    };
+    format!("{month} {d}, {y}, {h12}:{mi:02} {ampm}")
 }
 
 #[cfg(test)]
@@ -244,6 +263,14 @@ mod tests {
     use super::*;
     use crate::buffer::EncodedSample;
     use crate::mp4::{build_mp4, Mp4VideoInput};
+
+    #[test]
+    fn english_dates() {
+        assert_eq!(format_english_date(2026, 12, 19, 18, 53), "Dec 19, 2026, 6:53 PM");
+        assert_eq!(format_english_date(2026, 1, 5, 0, 7), "Jan 5, 2026, 12:07 AM");
+        assert_eq!(format_english_date(2026, 7, 4, 12, 0), "Jul 4, 2026, 12:00 PM");
+        assert_eq!(format_english_date(2026, 3, 9, 9, 5), "Mar 9, 2026, 9:05 AM");
+    }
 
     #[test]
     fn duration_from_generated_mp4() {
