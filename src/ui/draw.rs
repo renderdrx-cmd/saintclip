@@ -508,11 +508,16 @@ impl Renderer {
         )?;
         // Nav items
         for (rect, label, active, count) in [
-            (m.nav_library, "Library", app.tab == Tab::Library, app.clips.len()),
+            (
+                m.nav_library,
+                "Library",
+                app.tab == Tab::Library && app.active_album.is_none(),
+                app.clips.len(),
+            ),
             (
                 m.nav_favorites,
                 "Favorites",
-                app.tab == Tab::Favorites,
+                app.tab == Tab::Favorites && app.active_album.is_none(),
                 app.favorites.len(),
             ),
         ] {
@@ -538,6 +543,85 @@ impl Renderer {
                 &count.to_string(),
                 Rect::new(rect.right() - px(44.0), rect.y, px(34.0), rect.h),
                 11.5,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                t.dimmed,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                false,
+                false,
+                s,
+            )?;
+        }
+
+        // Albums
+        self.text(
+            "Albums",
+            m.albums_title,
+            10.5,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            t.dimmed,
+            1.0,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+            false,
+            s,
+        )?;
+        let new_hover = m.new_album.contains(mouse.0, mouse.1);
+        self.stroke_round(
+            m.new_album,
+            6.0 * s,
+            if new_hover { t.text } else { t.line },
+            1.0,
+            s,
+        )?;
+        if new_hover {
+            self.fill_round(m.new_album, 6.0 * s, t.text, 0.06)?;
+        }
+        self.text(
+            "+ New album",
+            m.new_album,
+            11.0,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            if new_hover { t.text } else { t.secondary },
+            1.0,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+            false,
+            s,
+        )?;
+        for row in &m.album_rows {
+            if row.rect.bottom() < m.albums_area.y || row.rect.y > m.albums_area.bottom() {
+                continue;
+            }
+            let active = if row.is_all {
+                app.active_album.is_none() && app.tab == Tab::Library
+            } else {
+                app.active_album
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(&row.name))
+            };
+            let hover = row.rect.contains(mouse.0, mouse.1);
+            if active {
+                self.fill_round(row.rect, 6.0 * s, t.text, 0.10)?;
+            } else if hover {
+                self.fill_round(row.rect, 6.0 * s, t.text, 0.05)?;
+            }
+            self.text(
+                &row.name,
+                Rect::new(row.rect.x + px(10.0), row.rect.y, row.rect.w - px(42.0), row.rect.h),
+                12.0,
+                if active { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_MEDIUM },
+                if active { t.text } else { t.secondary },
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+                true,
+                s,
+            )?;
+            self.text(
+                &row.count.to_string(),
+                Rect::new(row.rect.right() - px(36.0), row.rect.y, px(28.0), row.rect.h),
+                10.5,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 t.dimmed,
                 1.0,
@@ -856,6 +940,127 @@ impl Renderer {
         )?;
         self.chevron(m.sort, t)?;
 
+        // Library toolbar
+        self.draw_button(
+            m.import_clips,
+            "Import clips",
+            false,
+            m.import_clips.contains(mouse.0, mouse.1),
+            t,
+            s,
+        )?;
+        self.draw_button(
+            m.import_medal,
+            "Import from Medal",
+            false,
+            m.import_medal.contains(mouse.0, mouse.1),
+            t,
+            s,
+        )?;
+        if let Some(album) = &app.active_album {
+            self.draw_button(
+                m.album_select_all,
+                "Select all",
+                false,
+                m.album_select_all.contains(mouse.0, mouse.1),
+                t,
+                s,
+            )?;
+            let has_sel = !app.selected_clips.is_empty();
+            self.draw_button(
+                m.album_assign,
+                &format!("Assign to album… ({})", app.selected_clips.len()),
+                false,
+                has_sel && m.album_assign.contains(mouse.0, mouse.1),
+                t,
+                s,
+            )?;
+            self.draw_button(
+                m.album_rename,
+                "Rename",
+                false,
+                m.album_rename.contains(mouse.0, mouse.1),
+                t,
+                s,
+            )?;
+            self.draw_button(
+                m.album_delete,
+                "Delete",
+                false,
+                m.album_delete.contains(mouse.0, mouse.1),
+                t,
+                s,
+            )?;
+            let _ = album;
+        }
+
+        // Tag filter row
+        for (tag, rect) in &m.tag_filters {
+            let active = app.tag_filter.iter().any(|t| t.eq_ignore_ascii_case(tag));
+            let hover = rect.contains(mouse.0, mouse.1);
+            if active {
+                self.fill_round(*rect, 11.0 * s, t.text, 1.0)?;
+            } else if hover {
+                self.fill_round(*rect, 11.0 * s, t.text, 0.08)?;
+            } else {
+                self.fill_round(*rect, 11.0 * s, t.line, 1.0)?;
+            }
+            self.text(
+                tag,
+                *rect,
+                10.5,
+                if active { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_MEDIUM },
+                if active { t.bg } else if hover { t.text } else { t.secondary },
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+                true,
+                s,
+            )?;
+        }
+
+        // Import progress row
+        if let (Some(row), Some(job)) = (m.import_row, &app.import) {
+            self.fill_round(row, 6.0 * s, t.line, 0.55)?;
+            let current = if job.current_name.is_empty() {
+                job.processed + 1
+            } else {
+                job.processed + 1
+            };
+            let text = if job.current_name.is_empty() {
+                format!("Importing {}/{} …", current.min(job.total), job.total)
+            } else {
+                format!(
+                    "Importing {}/{} · {} …",
+                    current.min(job.total),
+                    job.total,
+                    job.current_name
+                )
+            };
+            self.text(
+                &text,
+                Rect::new(row.x + px(10.0), row.y, row.w - px(90.0), row.h),
+                11.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                t.secondary,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+                true,
+                s,
+            )?;
+            if let Some(cancel) = m.import_cancel {
+                self.draw_button(
+                    cancel,
+                    "Cancel",
+                    false,
+                    cancel.contains(mouse.0, mouse.1),
+                    t,
+                    s,
+                )?;
+            }
+        }
+
         // Cards
         let clip_rect = d2d_rect(m.cards_area);
         unsafe {
@@ -868,6 +1073,11 @@ impl Renderer {
             let area = m.cards_area;
             let (l1, l2) = if !app.search.is_empty() {
                 ("No clips match your search.".to_string(), "Try another word or clear the search.".to_string())
+            } else if app.active_album.is_some() {
+                (
+                    "No clips in this album.".to_string(),
+                    "Right-click a clip and choose Add to album.".to_string(),
+                )
             } else if app.tab == Tab::Favorites || app.active_filter() == Filter::Favorites {
                 ("No favorites yet.".to_string(), "Click the star on a clip to add it here.".to_string())
             } else if app.active_filter() != Filter::All {
@@ -980,6 +1190,149 @@ impl Renderer {
             self.draw_button(rm.cancel, "Cancel", false, rm.cancel.contains(mouse.0, mouse.1), t, s)?;
             self.draw_button(rm.ok, "Rename", true, rm.ok.contains(mouse.0, mouse.1), t, s)?;
         }
+
+        // Album name dialog
+        if let (Some(am), Some(state)) = (&m.album_modal, &app.album_modal) {
+            self.fill_rect(Rect::new(0.0, 0.0, app.client_w, app.client_h), 0x000000, 0.35)?;
+            self.fill_round(am.panel, 10.0 * s, t.bg, 1.0)?;
+            self.stroke_round(am.panel, 10.0 * s, t.line, 1.0, s)?;
+            let title = if state.rename_from.is_some() {
+                "Rename album"
+            } else {
+                "New album"
+            };
+            self.text(
+                title,
+                Rect::new(am.panel.x + px(18.0), am.panel.y + px(10.0), am.panel.w - px(36.0), px(30.0)),
+                15.0,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                t.text,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+                false,
+                s,
+            )?;
+            self.fill_round(am.input, 7.0 * s, t.line, 0.6)?;
+            self.stroke_round(am.input, 7.0 * s, t.text, 1.0, s)?;
+            self.text(
+                &format!("{}|", state.buffer),
+                Rect::new(am.input.x + px(10.0), am.input.y, am.input.w - px(20.0), am.input.h),
+                13.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                t.text,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+                true,
+                s,
+            )?;
+            self.draw_button(am.cancel, "Cancel", false, am.cancel.contains(mouse.0, mouse.1), t, s)?;
+            self.draw_button(am.ok, "Save", true, am.ok.contains(mouse.0, mouse.1), t, s)?;
+        }
+
+        // Edit tags dialog
+        if let (Some(te), Some(state)) = (&m.tag_edit, &app.tag_edit) {
+            self.fill_rect(Rect::new(0.0, 0.0, app.client_w, app.client_h), 0x000000, 0.35)?;
+            self.fill_round(te.panel, 10.0 * s, t.bg, 1.0)?;
+            self.stroke_round(te.panel, 10.0 * s, t.line, 1.0, s)?;
+            let name = state
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Clip".to_string());
+            self.text(
+                &format!("Edit tags · {name}"),
+                Rect::new(te.panel.x + px(18.0), te.panel.y + px(10.0), te.panel.w - px(36.0), px(28.0)),
+                14.5,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                t.text,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+                true,
+                s,
+            )?;
+            if te.chips.is_empty() {
+                self.text(
+                    "No tags yet. Type a tag and press Enter or comma.",
+                    Rect::new(te.panel.x + px(18.0), te.panel.y + px(46.0), te.panel.w - px(36.0), px(22.0)),
+                    11.0,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    t.dimmed,
+                    1.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                    true,
+                    s,
+                )?;
+            }
+            for (tag, rect) in &te.chips {
+                let hover = rect.contains(mouse.0, mouse.1);
+                self.fill_round(*rect, 11.0 * s, t.line, 1.0)?;
+                if hover {
+                    self.fill_round(*rect, 11.0 * s, t.text, 0.10)?;
+                }
+                self.text(
+                    &format!("{tag} ×"),
+                    *rect,
+                    10.5,
+                    DWRITE_FONT_WEIGHT_MEDIUM,
+                    if hover { t.text } else { t.secondary },
+                    1.0,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    false,
+                    true,
+                    s,
+                )?;
+            }
+            self.fill_round(te.input, 7.0 * s, t.line, 0.6)?;
+            self.stroke_round(te.input, 7.0 * s, t.text, 1.0, s)?;
+            self.text(
+                &format!("{}|", state.buffer),
+                Rect::new(te.input.x + px(10.0), te.input.y, te.input.w - px(20.0), te.input.h),
+                13.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                t.text,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+                true,
+                s,
+            )?;
+            self.text(
+                "Existing tags (click to add):",
+                Rect::new(te.panel.x + px(18.0), te.panel.y + px(140.0), te.panel.w - px(36.0), px(18.0)),
+                10.5,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                t.dimmed,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+                false,
+                s,
+            )?;
+            for (tag, rect) in &te.suggestions {
+                let hover = rect.contains(mouse.0, mouse.1);
+                if hover {
+                    self.fill_round(*rect, 5.0 * s, t.text, 0.08)?;
+                }
+                self.text(
+                    tag,
+                    Rect::new(rect.x + px(8.0), rect.y, rect.w - px(16.0), rect.h),
+                    11.5,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    if hover { t.text } else { t.secondary },
+                    1.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                    true,
+                    s,
+                )?;
+            }
+            self.draw_button(te.cancel, "Close", false, te.cancel.contains(mouse.0, mouse.1), t, s)?;
+            self.draw_button(te.ok, "Done", true, te.ok.contains(mouse.0, mouse.1), t, s)?;
+        }
         Ok(())
     }
 
@@ -1024,7 +1377,13 @@ impl Renderer {
         } else {
             self.fill_round(card.thumb, 8.0 * s, t.line, 1.0)?;
             self.text(
-                if is_photo { "PNG" } else { "MP4" },
+                if clip.missing {
+                    "Missing"
+                } else if is_photo {
+                    "PNG"
+                } else {
+                    "VIDEO"
+                },
                 card.thumb,
                 12.0,
                 DWRITE_FONT_WEIGHT_MEDIUM,
@@ -1037,7 +1396,9 @@ impl Renderer {
             )?;
         }
         // Duration / type chip at bottom right of the thumbnail.
-        let chip_label = if is_photo {
+        let chip_label = if clip.missing {
+            "missing".to_string()
+        } else if is_photo {
             "PNG".to_string()
         } else {
             clip.duration_secs.map(format_duration).unwrap_or_else(|| "–".to_string())
@@ -1075,6 +1436,61 @@ impl Renderer {
             s,
         )?;
 
+        // Small tag chips on the thumbnail (bottom left, next to duration).
+        let tags = app.clip_tags(&clip.path);
+        if !tags.is_empty() && !is_photo {
+            let mut tx = card.thumb.x + px(7.0);
+            let max_x = card.thumb.right() - chip_w - px(16.0);
+            for tag in tags.iter().take(3) {
+                let label = format!("#{tag}");
+                let tw = px(10.0) + label.chars().count() as f32 * px(5.6);
+                if tx + tw > max_x {
+                    break;
+                }
+                let r = Rect::new(tx, card.thumb.bottom() - px(25.0), tw, px(19.0));
+                self.fill_round(r, 5.0 * s, 0x000000, 0.58)?;
+                self.text(
+                    &label,
+                    r,
+                    9.5,
+                    DWRITE_FONT_WEIGHT_MEDIUM,
+                    0xd0d0d0,
+                    1.0,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    false,
+                    true,
+                    s,
+                )?;
+                tx += tw + px(4.0);
+            }
+        }
+
+        // Multi-select checkbox in album view.
+        if app.active_album.is_some() {
+            let selected = app.selected_clips.contains(&clip.path);
+            let hover = card.select.contains(mouse.0, mouse.1);
+            if selected {
+                self.fill_round(card.select, 5.0 * s, t.text, 1.0)?;
+            } else {
+                self.fill_round(card.select, 5.0 * s, 0x000000, if hover { 0.65 } else { 0.45 })?;
+                self.stroke_round(card.select, 5.0 * s, 0xe9e9e9, 0.75, s)?;
+            }
+            if selected {
+                self.text(
+                    "✓",
+                    card.select,
+                    13.0,
+                    DWRITE_FONT_WEIGHT_BOLD,
+                    t.bg,
+                    1.0,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    false,
+                    false,
+                    s,
+                )?;
+            }
+        }
+
         // Name + meta
         let tx = card.rect.x + px(2.0);
         let tw = card.rect.w - px(4.0);
@@ -1095,11 +1511,15 @@ impl Renderer {
             true,
             s,
         )?;
-        let meta = format!(
-            "{}  ·  {}",
-            format_date_time(clip.modified),
-            crate::storage::format_bytes(clip.size_bytes)
-        );
+        let meta = if clip.missing {
+            "File not found".to_string()
+        } else {
+            format!(
+                "{}  ·  {}",
+                format_date_time(clip.modified),
+                crate::storage::format_bytes(clip.size_bytes)
+            )
+        };
         self.text(
             &meta,
             Rect::new(tx, card.thumb.bottom() + px(25.0), tw, px(17.0)),
@@ -1607,6 +2027,33 @@ impl Renderer {
             true,
             s,
         )?;
+        // Tags of the open clip as subtle gray chips.
+        if let Some(c) = clip {
+            let px = move |v: f32| v * s;
+            let tags = app.clip_tags(&c.path);
+            let mut tx = p.tags.x;
+            for tag in tags.iter().take(12) {
+                let tw = px(16.0) + tag.chars().count() as f32 * px(6.0);
+                if tx + tw > p.tags.right() {
+                    break;
+                }
+                let r = Rect::new(tx, p.tags.y, tw, p.tags.h);
+                self.fill_round(r, 11.0 * s, t.line, 1.0)?;
+                self.text(
+                    tag,
+                    r,
+                    10.5,
+                    DWRITE_FONT_WEIGHT_MEDIUM,
+                    t.secondary,
+                    1.0,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    false,
+                    true,
+                    s,
+                )?;
+                tx += tw + px(5.0);
+            }
+        }
         for (r, label, hover_on, active) in [
             (p.star, if fav { "★" } else { "☆" }.to_string(), true, fav),
             (p.folder, "Open folder".to_string(), true, false),

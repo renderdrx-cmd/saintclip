@@ -18,6 +18,7 @@ use crate::config::{
 use crate::engine::{start_engine, EngineHandle, SharedStatus, Status};
 use crate::favorites::Favorites;
 use crate::gallery::{self, ClipEntry, MediaKind, SortOrder};
+use crate::library::{self, Library};
 use crate::log;
 use crate::player::{Player, PlayerFrame, WM_PLAYER_FRAME};
 use crate::storage;
@@ -30,6 +31,7 @@ use crate::tray::{
 use anyhow::{anyhow, Context, Result};
 use draw::Renderer;
 use layout::{compute, slider_fraction, Layout, Rect};
+use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
 use std::fs;
 use std::mem::size_of;
@@ -50,8 +52,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_NOREPEAT, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
-    Common::COMDLG_FILTERSPEC, FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog,
-    IShellItem, ShellExecuteW, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT,
+    Common::COMDLG_FILTERSPEC, DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog,
+    FileSaveDialog, HDROP, IFileOpenDialog, IFileSaveDialog, IShellItem, ShellExecuteW,
+    FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT,
     FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -65,6 +68,8 @@ const HKID_GAME_TOGGLE: i32 = 13;
 const TIMER_ID: usize = 1;
 /// Message to the running instance: bring the window to the front.
 pub const WM_SHOW_FROM_SECOND: u32 = WM_APP + 2;
+/// Internal message: process one import file, then post again.
+const WM_IMPORT_STEP: u32 = WM_APP + 4;
 const WINDOW_CLASS_NAME: PCWSTR = w!("SaintclipMainWindow");
 const WINDOW_TITLE: PCWSTR = w!("saintclip");
 /// Minimum logical client size (the layout stays clean at and above this).
@@ -145,6 +150,7 @@ pub enum PopupKind {
     Monitor,
     Sort,
     Resolution,
+    AlbumPick,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +159,10 @@ pub enum CtxAct {
     Folder,
     Rename,
     Delete,
+    AddToAlbum,
+    RemoveFromAlbum,
+    EditTags,
+    RemoveFromLibrary,
 }
 
 /// Click action of a drawn settings control (filled in by the layout).
@@ -185,6 +195,39 @@ pub struct CtxMenu {
 pub struct RenameState {
     path: PathBuf,
     buffer: String,
+}
+
+pub struct TagEditState {
+    path: PathBuf,
+    buffer: String,
+}
+
+pub struct AlbumModalState {
+    rename_from: Option<String>,
+    buffer: String,
+    assign_paths: Vec<PathBuf>,
+}
+
+pub struct AlbumPickState {
+    paths: Vec<PathBuf>,
+}
+
+struct ImportItem {
+    source: PathBuf,
+    game_tag: Option<String>,
+}
+
+struct ImportJob {
+    queue: VecDeque<ImportItem>,
+    total: usize,
+    processed: usize,
+    imported: usize,
+    skipped_duplicates: usize,
+    skipped_unsupported: usize,
+    failed: usize,
+    album: Option<String>,
+    current_name: String,
+    imported_paths: Vec<PathBuf>,
 }
 
 pub struct App {
@@ -222,6 +265,16 @@ pub struct App {
     hotkeys: Vec<(i32, Hotkey)>,
     hotkey_target: Option<HotkeyTarget>,
     favorites: Favorites,
+    library: Library,
+    active_album: Option<String>,
+    tag_filter: Vec<String>,
+    selected_clips: HashSet<PathBuf>,
+    album_scroll: f32,
+    import: Option<ImportJob>,
+    thumb_queue: VecDeque<PathBuf>,
+    tag_edit: Option<TagEditState>,
+    album_modal: Option<AlbumModalState>,
+    album_pick: Option<AlbumPickState>,
     sort_order: SortOrder,
     filter: Filter,
     tab: Tab,
@@ -437,6 +490,10 @@ impl App {
         self.clips.iter().find(|c| &c.path == path)
     }
 
+    pub(crate) fn clip_tags(&self, path: &Path) -> &[String] {
+        self.library.tags_for(path)
+    }
+
     fn microphone_is_off(&self) -> bool {
         let m = self.config.microphone.trim();
         m.is_empty()
@@ -552,6 +609,14 @@ impl App {
         }
     }
 
+    fn save_library(&mut self) {
+        if let Err(e) = self.library.save() {
+            let msg = format!("Could not save the library: {e}");
+            log::error(&msg);
+            self.notice = Some(msg);
+        }
+    }
+
     fn sync_engine_config(&mut self) {
         if let Some(engine) = &self.engine {
             engine.update_config(self.config.clone());
@@ -640,7 +705,9 @@ impl App {
     fn refresh_shown(&mut self) {
         let filter = self.active_filter();
         let q = self.search.trim().to_lowercase();
-        self.shown = self
+        let album = self.active_album.clone();
+        let tag_filter = self.tag_filter.clone();
+        let mut shown: Vec<usize> = self
             .clips
             .iter()
             .enumerate()
@@ -652,16 +719,103 @@ impl App {
                     Filter::Screenshots => c.kind == MediaKind::Photo,
                     Filter::Long => c.kind == MediaKind::Video && gallery::is_long_recording(&c.file_name),
                 };
-                pass_kind && (q.is_empty() || c.file_name.to_lowercase().contains(&q))
+                let pass_album = album
+                    .as_ref()
+                    .map(|a| self.library.clip_in_album(&c.path, a))
+                    .unwrap_or(true);
+                let tags = self.library.tags_for(&c.path);
+                let pass_tags = library::matches_tag_filter(tags, &tag_filter);
+                let pass_search = q.is_empty()
+                    || c.file_name.to_lowercase().contains(&q)
+                    || tags.iter().any(|t| t.contains(&q));
+                pass_kind && pass_album && pass_tags && pass_search
             })
             .map(|(i, _)| i)
             .collect();
+        // Keep the "All clips" count meaningful even when both filters are on.
+        shown.sort_by(|a, b| {
+            let ca = &self.clips[*a];
+            let cb = &self.clips[*b];
+            match self.sort_order {
+                SortOrder::Name => ca
+                    .file_name
+                    .to_lowercase()
+                    .cmp(&cb.file_name.to_lowercase()),
+                _ => std::cmp::Ordering::Equal,
+            }
+        });
+        self.shown = shown;
     }
 
     fn reload_gallery(&mut self) {
         let dir = self.config.resolved_save_dir();
         self.clips = gallery::list_clips(&dir);
+        // Merge library metadata entries: existing files outside the current
+        // folder stay visible; missing files are shown as "missing".
+        let meta_entries: Vec<(PathBuf, u64)> = self
+            .library
+            .clips
+            .iter()
+            .map(|m| (PathBuf::from(&m.path), m.size_bytes))
+            .collect();
+        for (path, meta_size) in meta_entries {
+            let key = library::path_key(&path);
+            if self
+                .clips
+                .iter()
+                .any(|c| library::path_key(&c.path) == key)
+            {
+                continue;
+            }
+            let file_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "clip.mp4".to_string());
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase());
+            let kind = if ext.as_deref() == Some("png") {
+                MediaKind::Photo
+            } else {
+                MediaKind::Video
+            };
+            let meta = fs::metadata(&path).ok();
+            let missing = meta.as_ref().map(|m| !m.is_file()).unwrap_or(true);
+            let modified = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(meta_size);
+            let duration_secs = if !missing
+                && kind == MediaKind::Video
+                && matches!(ext.as_deref(), Some("mp4" | "mov" | "m4v"))
+            {
+                gallery::mp4_duration_secs(&path)
+            } else {
+                None
+            };
+            self.clips.push(ClipEntry {
+                path,
+                file_name,
+                modified,
+                duration_secs,
+                size_bytes,
+                kind,
+                missing,
+            });
+        }
         gallery::sort_clips(&mut self.clips, self.sort_order);
+        let keys: HashSet<String> = self
+            .clips
+            .iter()
+            .map(|c| library::path_key(&c.path))
+            .collect();
+        self.selected_clips
+            .retain(|p| keys.contains(&library::path_key(p)));
+        let all_tags = self.library.all_tags();
+        self.tag_filter
+            .retain(|t| all_tags.iter().any(|x| x.eq_ignore_ascii_case(t)));
         self.used_bytes = storage::dir_size(&dir);
         self.drive = storage::drive_space(&dir);
         self.refresh_shown();
@@ -1226,6 +1380,7 @@ impl App {
                 .collect();
                 self.build_popup(PopupKind::Resolution, anchor, options);
             }
+            PopupKind::AlbumPick => {}
         }
     }
 
@@ -1259,7 +1414,18 @@ impl App {
                     c.resolution = value;
                     c.active_profile = "custom".to_string();
                 }),
+                PopupKind::AlbumPick => {
+                    if let Some(state) = self.album_pick.take() {
+                        if value == "__new__" {
+                            self.open_new_album(state.paths);
+                        } else {
+                            self.assign_paths_to_album(&state.paths, &value);
+                        }
+                    }
+                }
             }
+        } else if popup.kind == PopupKind::AlbumPick {
+            self.album_pick = None;
         }
         self.invalidate();
     }
@@ -1538,6 +1704,15 @@ impl App {
         }
         // Esc: leave fullscreen, cancel inputs, close popups, leave player.
         if vk == 0x1B {
+            if self.tag_edit.is_some() {
+                self.close_tag_edit();
+                return;
+            }
+            if self.album_modal.is_some() {
+                self.album_modal = None;
+                self.invalidate();
+                return;
+            }
             if self.rename.is_some() {
                 self.rename = None;
                 self.invalidate();
@@ -1568,12 +1743,20 @@ impl App {
             return;
         }
         // Text inputs
-        if self.rename.is_some() || self.search_focus {
+        if self.rename.is_some()
+            || self.tag_edit.is_some()
+            || self.album_modal.is_some()
+            || self.search_focus
+        {
             match vk {
                 0x08 => {
                     // Backspace
                     if let Some(r) = self.rename.as_mut() {
                         r.buffer.pop();
+                    } else if let Some(t) = self.tag_edit.as_mut() {
+                        t.buffer.pop();
+                    } else if let Some(a) = self.album_modal.as_mut() {
+                        a.buffer.pop();
                     } else if self.search_focus {
                         self.search.pop();
                         self.refresh_shown();
@@ -1585,6 +1768,10 @@ impl App {
                     // Enter
                     if self.rename.is_some() {
                         self.commit_rename();
+                    } else if self.tag_edit.is_some() {
+                        self.commit_tag_buffer();
+                    } else if self.album_modal.is_some() {
+                        self.commit_album_modal();
                     }
                     return;
                 }
@@ -1609,6 +1796,24 @@ impl App {
 
     fn on_char(&mut self, ch: char) {
         if ch.is_control() {
+            return;
+        }
+        if self.tag_edit.is_some() {
+            if ch == ',' {
+                self.commit_tag_buffer();
+            } else if let Some(t) = self.tag_edit.as_mut() {
+                if t.buffer.chars().count() < 60 {
+                    t.buffer.push(ch);
+                }
+                self.invalidate();
+            }
+            return;
+        }
+        if let Some(a) = self.album_modal.as_mut() {
+            if a.buffer.chars().count() < 60 {
+                a.buffer.push(ch);
+            }
+            self.invalidate();
             return;
         }
         if let Some(r) = self.rename.as_mut() {
@@ -1787,6 +1992,10 @@ impl App {
         let Some(clip) = self.clips.get(index).cloned() else {
             return;
         };
+        if clip.missing {
+            self.set_notice(format!("File is missing: {}", clip.path.display()));
+            return;
+        }
         if clip.kind == MediaKind::Photo {
             self.shell_open(&clip.path);
             return;
@@ -1830,6 +2039,24 @@ impl App {
                 });
             }
             Some(CtxAct::Delete) => self.delete_clip(index),
+            Some(CtxAct::AddToAlbum) => {
+                let paths: Vec<PathBuf> = if self.selected_clips.contains(&clip.path) {
+                    self.selected_clips.iter().cloned().collect()
+                } else {
+                    vec![clip.path.clone()]
+                };
+                self.open_album_picker(Rect::new(x, y, 1.0, 1.0), paths);
+            }
+            Some(CtxAct::RemoveFromAlbum) => {
+                let paths: Vec<PathBuf> = if self.selected_clips.contains(&clip.path) {
+                    self.selected_clips.iter().cloned().collect()
+                } else {
+                    vec![clip.path.clone()]
+                };
+                self.remove_paths_from_active_album(&paths);
+            }
+            Some(CtxAct::EditTags) => self.open_tag_edit(index),
+            Some(CtxAct::RemoveFromLibrary) => self.remove_from_library(index),
             None => {}
         }
         self.invalidate();
@@ -1842,6 +2069,9 @@ impl App {
         match storage::delete_file(&clip.path, self.config.use_recycle_bin) {
             Ok(()) => {
                 log::info(&format!("Deleted: {}", clip.path.display()));
+                self.library.remove_clip(&clip.path);
+                self.selected_clips.remove(&clip.path);
+                self.save_library();
                 if self.player_path.as_ref() == Some(&clip.path) {
                     self.close_player();
                 }
@@ -1909,6 +2139,9 @@ impl App {
                     state.path.display(),
                     target.display()
                 ));
+                self.library.rename_clip(&state.path, &target);
+                self.save_library();
+                self.selected_clips.remove(&state.path);
                 if self.player_path.as_ref() == Some(&state.path) {
                     self.player_path = Some(target.clone());
                     self.close_player();
@@ -1922,7 +2155,11 @@ impl App {
     }
 
     fn on_right_click(&mut self, x: f32, y: f32) {
-        if self.popup.is_some() || self.rename.is_some() {
+        if self.popup.is_some()
+            || self.rename.is_some()
+            || self.tag_edit.is_some()
+            || self.album_modal.is_some()
+        {
             return;
         }
         if self.view == View::Main {
@@ -1953,6 +2190,36 @@ impl App {
         self.mouse = (x, y);
         let l = compute(self);
 
+        // Edit tags dialog is modal.
+        if self.tag_edit.is_some() {
+            if let Some(te) = l.main.tag_edit.clone() {
+                if te.ok.contains(x, y) {
+                    self.close_tag_edit();
+                } else if te.cancel.contains(x, y) {
+                    self.tag_edit = None;
+                    self.invalidate();
+                } else if let Some((tag, _)) = te.chips.iter().find(|(_, r)| r.contains(x, y)) {
+                    let tag = tag.clone();
+                    self.remove_tag_in_edit(&tag);
+                } else if let Some((tag, _)) = te.suggestions.iter().find(|(_, r)| r.contains(x, y)) {
+                    let tag = tag.clone();
+                    self.add_tag_to_edit(&tag);
+                }
+            }
+            return;
+        }
+        // Album name dialog is modal.
+        if self.album_modal.is_some() {
+            if let Some(am) = l.main.album_modal {
+                if am.ok.contains(x, y) {
+                    self.commit_album_modal();
+                } else if am.cancel.contains(x, y) {
+                    self.album_modal = None;
+                    self.invalidate();
+                }
+            }
+            return;
+        }
         // Rename dialog is modal.
         if self.rename.is_some() {
             if let Some(rm) = &l.main.rename {
@@ -1991,6 +2258,8 @@ impl App {
         }
         if m.nav_library.contains(x, y) {
             self.tab = Tab::Library;
+            self.active_album = None;
+            self.selected_clips.clear();
             self.gallery_scroll = 0.0;
             self.refresh_shown();
             self.invalidate();
@@ -1998,6 +2267,24 @@ impl App {
         }
         if m.nav_favorites.contains(x, y) {
             self.tab = Tab::Favorites;
+            self.gallery_scroll = 0.0;
+            self.refresh_shown();
+            self.invalidate();
+            return;
+        }
+        if m.new_album.contains(x, y) {
+            self.open_new_album(Vec::new());
+            return;
+        }
+        if let Some(row) = m.album_rows.iter().find(|r| r.rect.contains(x, y)).cloned() {
+            self.tab = Tab::Library;
+            self.filter = Filter::All;
+            self.active_album = if row.is_all {
+                None
+            } else {
+                Some(row.name.clone())
+            };
+            self.selected_clips.clear();
             self.gallery_scroll = 0.0;
             self.refresh_shown();
             self.invalidate();
@@ -2052,6 +2339,74 @@ impl App {
             self.open_popup(PopupKind::Sort, m.sort);
             return;
         }
+        // Library toolbar
+        if m.import_clips.contains(x, y) {
+            self.start_import_dialog();
+            return;
+        }
+        if m.import_medal.contains(x, y) {
+            self.start_medal_import();
+            return;
+        }
+        if let Some(cancel) = m.import_cancel {
+            if cancel.contains(x, y) {
+                self.cancel_import();
+                return;
+            }
+        }
+        if self.active_album.is_some() {
+            if m.album_select_all.contains(x, y) {
+                let paths: Vec<PathBuf> = self
+                    .shown
+                    .iter()
+                    .filter_map(|i| self.clips.get(*i))
+                    .filter(|c| !c.missing)
+                    .map(|c| c.path.clone())
+                    .collect();
+                if self.selected_clips.len() == paths.len() && !paths.is_empty() {
+                    self.selected_clips.clear();
+                } else {
+                    self.selected_clips = paths.into_iter().collect();
+                }
+                self.invalidate();
+                return;
+            }
+            if m.album_assign.contains(x, y) {
+                let paths: Vec<PathBuf> = self.selected_clips.iter().cloned().collect();
+                if paths.is_empty() {
+                    self.set_notice("Select clips first.");
+                } else {
+                    self.open_album_picker(m.album_assign, paths);
+                }
+                return;
+            }
+            if m.album_rename.contains(x, y) {
+                self.open_rename_album();
+                return;
+            }
+            if m.album_delete.contains(x, y) {
+                self.delete_active_album();
+                return;
+            }
+        }
+        for (tag, rect) in &m.tag_filters {
+            if rect.contains(x, y) {
+                let tag = tag.clone();
+                if let Some(pos) = self
+                    .tag_filter
+                    .iter()
+                    .position(|t| t.eq_ignore_ascii_case(&tag))
+                {
+                    self.tag_filter.remove(pos);
+                } else {
+                    self.tag_filter.push(tag);
+                }
+                self.gallery_scroll = 0.0;
+                self.refresh_shown();
+                self.invalidate();
+                return;
+            }
+        }
         // Cards
         if m.cards_area.contains(x, y) {
             if let Some(card) = m
@@ -2060,6 +2415,17 @@ impl App {
                 .find(|c| c.rect.contains(x, y))
             {
                 let index = card.index;
+                if self.active_album.is_some() && card.select.contains(x, y) {
+                    if let Some(clip) = self.clips.get(index) {
+                        if self.selected_clips.contains(&clip.path) {
+                            self.selected_clips.remove(&clip.path);
+                        } else {
+                            self.selected_clips.insert(clip.path.clone());
+                        }
+                        self.invalidate();
+                    }
+                    return;
+                }
                 if card.star.contains(x, y) {
                     if let Some(clip) = self.clips.get(index) {
                         let fav = self.favorites.toggle(&clip.file_name);
@@ -2073,6 +2439,17 @@ impl App {
                             ));
                         }
                         self.refresh_shown();
+                        self.invalidate();
+                    }
+                    return;
+                }
+                if self.active_album.is_some() && key_down(VK_CONTROL.0) {
+                    if let Some(clip) = self.clips.get(index) {
+                        if self.selected_clips.contains(&clip.path) {
+                            self.selected_clips.remove(&clip.path);
+                        } else {
+                            self.selected_clips.insert(clip.path.clone());
+                        }
                         self.invalidate();
                     }
                     return;
@@ -2091,6 +2468,9 @@ impl App {
         self.settings_section = section;
         self.popup = None;
         self.ctx_menu = None;
+        self.tag_edit = None;
+        self.album_modal = None;
+        self.album_pick = None;
         self.search_focus = false;
         if section == Section::Recording {
             self.mic_devices = list_microphones();
@@ -2413,7 +2793,13 @@ impl App {
 
     fn on_double_click(&mut self, x: f32, y: f32) {
         self.mouse = (x, y);
-        if self.view == View::Main && self.popup.is_none() && self.ctx_menu.is_none() && self.rename.is_none() {
+        if self.view == View::Main
+            && self.popup.is_none()
+            && self.ctx_menu.is_none()
+            && self.rename.is_none()
+            && self.tag_edit.is_none()
+            && self.album_modal.is_none()
+        {
             let l = compute(self);
             if let Some(card) = l.main.cards.iter().find(|c| c.rect.contains(x, y)) {
                 if !card.star.contains(x, y) {
@@ -2441,7 +2827,19 @@ impl App {
         let l = compute(self);
         match self.view {
             View::Main => {
-                if self.popup.is_some() || self.ctx_menu.is_some() || self.rename.is_some() {
+                if self.popup.is_some()
+                    || self.ctx_menu.is_some()
+                    || self.rename.is_some()
+                    || self.tag_edit.is_some()
+                    || self.album_modal.is_some()
+                {
+                    return;
+                }
+                if l.main.albums_area.contains(self.mouse.0, self.mouse.1) {
+                    let step = 30.0 * self.scale;
+                    self.album_scroll = (self.album_scroll - (delta as f32 / 120.0) * step)
+                        .clamp(0.0, l.main.max_album_scroll);
+                    self.invalidate();
                     return;
                 }
                 if !l.main.cards_area.contains(self.mouse.0, self.mouse.1) {
@@ -2564,7 +2962,531 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Albums, tags and import
+    // ------------------------------------------------------------------
+
+    fn open_new_album(&mut self, assign_paths: Vec<PathBuf>) {
+        self.tag_edit = None;
+        self.popup = None;
+        self.ctx_menu = None;
+        self.search_focus = false;
+        self.album_modal = Some(AlbumModalState {
+            rename_from: None,
+            buffer: String::new(),
+            assign_paths,
+        });
+        self.invalidate();
+    }
+
+    fn open_rename_album(&mut self) {
+        let Some(name) = self.active_album.clone() else {
+            return;
+        };
+        self.tag_edit = None;
+        self.popup = None;
+        self.ctx_menu = None;
+        self.album_modal = Some(AlbumModalState {
+            rename_from: Some(name.clone()),
+            buffer: name,
+            assign_paths: Vec::new(),
+        });
+        self.invalidate();
+    }
+
+    fn commit_album_modal(&mut self) {
+        let Some(mut state) = self.album_modal.take() else {
+            return;
+        };
+        let name = state.buffer.trim().to_string();
+        if name.is_empty() {
+            self.album_modal = Some(state);
+            self.set_notice("Enter an album name.");
+            return;
+        }
+        if let Some(old) = state.rename_from.clone() {
+            match self.library.rename_album(&old, &name) {
+                Ok(()) => {
+                    if self
+                        .active_album
+                        .as_ref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(&old))
+                    {
+                        self.active_album = self
+                            .library
+                            .album_names()
+                            .iter()
+                            .find(|a| a.eq_ignore_ascii_case(&name))
+                            .cloned();
+                    }
+                    self.save_library();
+                    log::info(&format!("Album renamed: {} -> {}", old, name));
+                    self.notice = None;
+                }
+                Err(e) => {
+                    state.buffer = name;
+                    self.album_modal = Some(state);
+                    self.set_notice(e);
+                    return;
+                }
+            }
+        } else {
+            match self.library.add_album(&name) {
+                Some(canonical) => {
+                    for path in &state.assign_paths {
+                        self.library.add_clip_to_album(path, &canonical);
+                    }
+                    self.save_library();
+                    log::info(&format!("Album created: {canonical}"));
+                    self.notice = None;
+                }
+                None => {
+                    state.buffer = name;
+                    self.album_modal = Some(state);
+                    self.set_notice("Enter a valid album name.");
+                    return;
+                }
+            }
+        }
+        self.refresh_shown();
+        self.invalidate();
+    }
+
+    fn delete_active_album(&mut self) {
+        let Some(name) = self.active_album.clone() else {
+            return;
+        };
+        if self.library.delete_album(&name) {
+            log::info(&format!("Album deleted: {name}"));
+            self.active_album = None;
+            self.selected_clips.clear();
+            self.save_library();
+            self.reload_gallery();
+            self.notice = Some(format!("Album deleted: {name}. Clips are kept."));
+            self.invalidate();
+        }
+    }
+
+    fn assign_paths_to_album(&mut self, paths: &[PathBuf], album: &str) {
+        let Some(canonical) = self.library.add_album(album) else {
+            return;
+        };
+        let mut added = 0usize;
+        for path in paths {
+            if self.library.add_clip_to_album(path, &canonical) {
+                added += 1;
+            }
+        }
+        self.save_library();
+        if added > 0 {
+            log::info(&format!("Added {added} clip(s) to album {canonical}"));
+        }
+        self.selected_clips.clear();
+        self.refresh_shown();
+        self.invalidate();
+    }
+
+    fn remove_paths_from_active_album(&mut self, paths: &[PathBuf]) {
+        let Some(album) = self.active_album.clone() else {
+            return;
+        };
+        for path in paths {
+            self.library.remove_clip_from_album(path, &album);
+            self.selected_clips.remove(path);
+        }
+        self.save_library();
+        log::info(&format!("Removed {} clip(s) from album {}", paths.len(), album));
+        self.refresh_shown();
+        self.invalidate();
+    }
+
+    fn open_album_picker(&mut self, anchor: Rect, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let options: Vec<(String, String, bool)> = self
+            .library
+            .album_names()
+            .iter()
+            .map(|name| (name.clone(), name.clone(), false))
+            .chain(std::iter::once((
+                "New album…".to_string(),
+                "__new__".to_string(),
+                false,
+            )))
+            .collect();
+        self.album_pick = Some(AlbumPickState { paths });
+        self.build_popup(PopupKind::AlbumPick, anchor, options);
+    }
+
+    fn remove_from_library(&mut self, index: usize) {
+        let Some(clip) = self.clips.get(index).cloned() else {
+            return;
+        };
+        self.library.remove_clip(&clip.path);
+        self.selected_clips.remove(&clip.path);
+        self.save_library();
+        log::info(&format!(
+            "Removed from library (file not deleted): {}",
+            clip.path.display()
+        ));
+        self.reload_gallery();
+        self.notice = Some(format!("Removed from library: {}", clip.file_name));
+        self.invalidate();
+    }
+
+    fn open_tag_edit(&mut self, index: usize) {
+        let Some(clip) = self.clips.get(index) else {
+            return;
+        };
+        self.tag_edit = Some(TagEditState {
+            path: clip.path.clone(),
+            buffer: String::new(),
+        });
+        self.album_modal = None;
+        self.popup = None;
+        self.ctx_menu = None;
+        self.search_focus = false;
+        self.invalidate();
+    }
+
+    fn commit_tag_buffer(&mut self) {
+        let Some((path, buffer)) = self
+            .tag_edit
+            .as_ref()
+            .map(|s| (s.path.clone(), s.buffer.clone()))
+        else {
+            return;
+        };
+        let additions = library::parse_tags(&buffer);
+        if let Some(state) = self.tag_edit.as_mut() {
+            state.buffer.clear();
+        }
+        if additions.is_empty() {
+            self.invalidate();
+            return;
+        }
+        let mut tags = self.library.tags_for(&path).to_vec();
+        for tag in additions {
+            if !tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+                tags.push(tag);
+            }
+        }
+        self.library.set_tags(&path, &tags);
+        self.save_library();
+        self.refresh_shown();
+        self.invalidate();
+    }
+
+    fn add_tag_to_edit(&mut self, tag: &str) {
+        let Some(path) = self.tag_edit.as_ref().map(|s| s.path.clone()) else {
+            return;
+        };
+        let mut tags = self.library.tags_for(&path).to_vec();
+        if let Some(tag) = library::normalize_tag(tag) {
+            if !tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+                tags.push(tag);
+                self.library.set_tags(&path, &tags);
+                self.save_library();
+                self.refresh_shown();
+            }
+        }
+        self.invalidate();
+    }
+
+    fn remove_tag_in_edit(&mut self, tag: &str) {
+        let Some(path) = self.tag_edit.as_ref().map(|s| s.path.clone()) else {
+            return;
+        };
+        let tags: Vec<String> = self
+            .library
+            .tags_for(&path)
+            .iter()
+            .filter(|t| !t.eq_ignore_ascii_case(tag))
+            .cloned()
+            .collect();
+        self.library.set_tags(&path, &tags);
+        let all_tags = self.library.all_tags();
+        self.tag_filter
+            .retain(|t| all_tags.iter().any(|x| x.eq_ignore_ascii_case(t)));
+        self.save_library();
+        self.refresh_shown();
+        self.invalidate();
+    }
+
+    fn close_tag_edit(&mut self) {
+        // Commit a remaining tag in the input, then close.
+        self.commit_tag_buffer();
+        self.tag_edit = None;
+        self.invalidate();
+    }
+
+    fn choose_import_files(&mut self) -> Vec<PathBuf> {
+        let result = (|| -> Result<Vec<PathBuf>> {
+            unsafe {
+                let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
+                let opts = dialog.GetOptions()?;
+                dialog.SetOptions(
+                    opts | FOS_ALLOWMULTISELECT
+                        | FOS_FORCEFILESYSTEM
+                        | FOS_PATHMUSTEXIST
+                        | FOS_FILEMUSTEXIST,
+                )?;
+                dialog.SetTitle(w!("Import clips"))?;
+                dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+                    pszName: w!("Video clips"),
+                    pszSpec: w!("*.mp4;*.mkv;*.mov;*.webm;*.avi;*.m4v"),
+                }])?;
+                if dialog.Show(self.hwnd).is_err() {
+                    return Err(anyhow!("selection cancelled"));
+                }
+                let items = dialog.GetResults()?;
+                let count = items.GetCount()?;
+                let mut out = Vec::new();
+                for i in 0..count {
+                    if let Ok(item) = items.GetItemAt(i) {
+                        if let Ok(name) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+                            if let Ok(text) = name.to_string() {
+                                CoTaskMemFree(Some(name.0 as *const c_void));
+                                out.push(PathBuf::from(text));
+                            }
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        })();
+        result.unwrap_or_default()
+    }
+
+    fn start_import_dialog(&mut self) {
+        let paths = self.choose_import_files();
+        if !paths.is_empty() {
+            self.start_import(paths);
+        }
+    }
+
+    fn start_medal_import(&mut self) {
+        let dir = library::medal_dir();
+        if !dir.is_dir() {
+            self.set_notice(format!("Medal folder not found: {}", dir.display()));
+            return;
+        }
+        self.start_import(vec![dir]);
+    }
+
+    fn start_import(&mut self, sources: Vec<PathBuf>) {
+        if self.import.is_some() {
+            self.set_notice("An import is already running.");
+            return;
+        }
+        if sources.is_empty() {
+            return;
+        }
+        let scan = library::collect_import_files(&sources);
+        let skipped_unsupported = scan.unsupported.len();
+        for p in scan.unsupported.iter().take(20) {
+            log::warn(&format!("Skipped unsupported file: {}", p.display()));
+        }
+        if skipped_unsupported > 20 {
+            log::warn(&format!(
+                "Skipped {} more unsupported files.",
+                skipped_unsupported - 20
+            ));
+        }
+        let medal_root = library::medal_dir();
+        let medal_lower = medal_root.to_string_lossy().to_lowercase();
+        let items: VecDeque<ImportItem> = scan
+            .files
+            .into_iter()
+            .map(|source| {
+                let source_lower = source.to_string_lossy().to_lowercase();
+                let game_tag = if source_lower.starts_with(&medal_lower) {
+                    library::game_tag_from_path(&source, &medal_root)
+                } else {
+                    None
+                };
+                ImportItem { source, game_tag }
+            })
+            .collect();
+        let total = items.len();
+        if total == 0 {
+            let msg = format!("0 imported, {skipped_unsupported} skipped.");
+            log::warn(&format!("Import: {msg}"));
+            self.notice = Some(msg);
+            self.invalidate();
+            return;
+        }
+        log::info(&format!(
+            "Import started: {total} file(s), {skipped_unsupported} unsupported skipped."
+        ));
+        self.import = Some(ImportJob {
+            queue: items,
+            total,
+            processed: 0,
+            imported: 0,
+            skipped_duplicates: 0,
+            skipped_unsupported,
+            failed: 0,
+            album: self.active_album.clone(),
+            current_name: String::new(),
+            imported_paths: Vec::new(),
+        });
+        self.popup = None;
+        self.ctx_menu = None;
+        self.search_focus = false;
+        self.notice = None;
+        self.invalidate();
+        unsafe {
+            let _ = PostMessageW(self.hwnd, WM_IMPORT_STEP, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    fn import_step(&mut self) {
+        let dir = self.config.resolved_save_dir();
+        let album = match self.import.as_ref() {
+            Some(job) => job.album.clone(),
+            None => return,
+        };
+        let Some(item) = self.import.as_mut().and_then(|job| job.queue.pop_front()) else {
+            self.finish_import();
+            return;
+        };
+        let name = item
+            .source
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| item.source.display().to_string());
+        if let Some(job) = self.import.as_mut() {
+            job.current_name = name.clone();
+        }
+        // Show the progress line before a possibly large copy starts.
+        self.flush_paint();
+        let result = library::import_one(&item.source, &dir);
+        match result {
+            Ok(library::ImportCopy::Imported(dest)) => {
+                let size = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+                let albums: Vec<String> = album
+                    .clone()
+                    .into_iter()
+                    .filter(|a| self.library.album_exists(a))
+                    .collect();
+                let tags: Vec<String> = item.game_tag.clone().into_iter().collect();
+                self.library.add_clip(&dest, true, &albums, &tags, size);
+                log::info(&format!(
+                    "Imported: {} -> {}",
+                    item.source.display(),
+                    dest.display()
+                ));
+                if let Some(job) = self.import.as_mut() {
+                    job.processed += 1;
+                    job.imported += 1;
+                    job.imported_paths.push(dest);
+                    job.current_name.clear();
+                }
+            }
+            Ok(library::ImportCopy::Duplicate) => {
+                log::info(&format!("Skipped duplicate: {}", item.source.display()));
+                if let Some(job) = self.import.as_mut() {
+                    job.processed += 1;
+                    job.skipped_duplicates += 1;
+                    job.current_name.clear();
+                }
+            }
+            Err(e) => {
+                log::warn(&format!(
+                    "Import failed for {}: {e:#}",
+                    item.source.display()
+                ));
+                if let Some(job) = self.import.as_mut() {
+                    job.processed += 1;
+                    job.failed += 1;
+                    job.current_name.clear();
+                }
+            }
+        }
+        let done = self
+            .import
+            .as_ref()
+            .map(|j| j.queue.is_empty())
+            .unwrap_or(true);
+        if done {
+            self.finish_import();
+        } else {
+            self.invalidate();
+            unsafe {
+                let _ = PostMessageW(self.hwnd, WM_IMPORT_STEP, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn finish_import(&mut self) {
+        let Some(job) = self.import.take() else {
+            return;
+        };
+        let skipped = job.skipped_duplicates + job.skipped_unsupported + job.failed;
+        log::info(&format!(
+            "Import finished: {} imported, {skipped} skipped ({} duplicate, {} unsupported, {} failed).",
+            job.imported, job.skipped_duplicates, job.skipped_unsupported, job.failed
+        ));
+        for path in job.imported_paths {
+            self.thumb_queue.push_back(path);
+        }
+        self.save_library();
+        self.reload_gallery();
+        self.notice = Some(format!("{} imported, {skipped} skipped.", job.imported));
+        self.invalidate();
+    }
+
+    fn cancel_import(&mut self) {
+        let Some(job) = self.import.take() else {
+            return;
+        };
+        let skipped = job.skipped_duplicates + job.skipped_unsupported + job.failed;
+        log::info(&format!(
+            "Import cancelled: {} imported, {skipped} skipped.",
+            job.imported
+        ));
+        for path in job.imported_paths {
+            self.thumb_queue.push_back(path);
+        }
+        self.save_library();
+        self.reload_gallery();
+        self.notice = Some(format!("Import cancelled. {} imported, {skipped} skipped.", job.imported));
+        self.invalidate();
+    }
+
+    fn handle_drop(&mut self, hdrop: HDROP) {
+        let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+        let mut paths = Vec::new();
+        for i in 0..count {
+            let len = unsafe { DragQueryFileW(hdrop, i, None) } as usize;
+            if len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u16; len + 1];
+            let copied = unsafe { DragQueryFileW(hdrop, i, Some(&mut buf)) } as usize;
+            if copied > 0 {
+                let text = String::from_utf16_lossy(&buf[..copied]);
+                paths.push(PathBuf::from(text));
+            }
+        }
+        unsafe {
+            DragFinish(hdrop);
+        }
+        self.start_import(paths);
+    }
+
     fn tick(&mut self) {
+        // Thumbnails of imported clips: one per tick, sequential and cheap.
+        if let Some(path) = self.thumb_queue.pop_front() {
+            match thumbs::save_shell_thumb(&path) {
+                Ok(true) => log::info(&format!("Thumbnail created: {}", path.display())),
+                Ok(false) => {}
+                Err(e) => log::warn(&format!("Thumbnail failed for {}: {e}", path.display())),
+            }
+            self.invalidate();
+        }
         let st = match self.status.lock() {
             Ok(s) => s.clone(),
             Err(_) => return,
@@ -2670,6 +3592,9 @@ impl App {
 
     fn cleanup(&mut self) {
         self.unregister_all();
+        if self.import.is_some() || !self.thumb_queue.is_empty() {
+            let _ = self.library.save();
+        }
         self.popup = None;
         if let Some(tray) = self.tray.as_mut() {
             tray.remove();
@@ -2904,6 +3829,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             app.show_window();
             LRESULT(0)
         }
+        WM_IMPORT_STEP => {
+            app.import_step();
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            app.handle_drop(HDROP(wparam.0 as *mut c_void));
+            LRESULT(0)
+        }
         WM_PLAYER_FRAME => {
             if let Some(p) = &app.player {
                 if let Some(frame) = p.take_frame() {
@@ -2960,6 +3893,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             app.popup = None;
             app.ctx_menu = None;
             app.rename = None;
+            app.tag_edit = None;
+            app.album_modal = None;
+            app.album_pick = None;
             if app.fullscreen {
                 app.toggle_fullscreen();
             }
@@ -3005,6 +3941,7 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
     let save_dir = config.resolved_save_dir();
     let mut clips = gallery::list_clips(&save_dir);
     gallery::sort_clips(&mut clips, SortOrder::Newest);
+    let library = Library::load();
 
     let mut app = Box::new(App {
         hwnd: HWND::default(),
@@ -3040,6 +3977,16 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         hotkeys: Vec::new(),
         hotkey_target: None,
         favorites: Favorites::load(),
+        library,
+        active_album: None,
+        tag_filter: Vec::new(),
+        selected_clips: HashSet::new(),
+        album_scroll: 0.0,
+        import: None,
+        thumb_queue: VecDeque::new(),
+        tag_edit: None,
+        album_modal: None,
+        album_pick: None,
         sort_order: SortOrder::Newest,
         filter: Filter::All,
         tab: Tab::Library,
@@ -3083,6 +4030,10 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
     }
     .context("Could not create the main window")?;
     app.hwnd = hwnd;
+    unsafe {
+        DragAcceptFiles(hwnd, true);
+    }
+    app.reload_gallery();
 
     // Size: 1280 x 800 logical pixels, scaled with the window DPI and fitted
     // to the work area.

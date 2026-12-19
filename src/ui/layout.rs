@@ -36,6 +36,26 @@ pub struct Card {
     pub rect: Rect,
     pub thumb: Rect,
     pub star: Rect,
+    /// Selection box in the top left corner (album view multi-select).
+    pub select: Rect,
+}
+
+#[derive(Debug, Clone)]
+pub struct AlbumRow {
+    pub name: String,
+    pub rect: Rect,
+    pub count: usize,
+    pub is_all: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TagEditLayout {
+    pub panel: Rect,
+    pub input: Rect,
+    pub ok: Rect,
+    pub cancel: Rect,
+    pub chips: Vec<(String, Rect)>,
+    pub suggestions: Vec<(String, Rect)>,
 }
 
 pub struct CtxLayout {
@@ -55,6 +75,20 @@ pub struct MainLayout {
     pub logo: Rect,
     pub nav_library: Rect,
     pub nav_favorites: Rect,
+    pub albums_title: Rect,
+    pub albums_area: Rect,
+    pub max_album_scroll: f32,
+    pub new_album: Rect,
+    pub album_rows: Vec<AlbumRow>,
+    pub import_clips: Rect,
+    pub import_medal: Rect,
+    pub album_select_all: Rect,
+    pub album_assign: Rect,
+    pub album_rename: Rect,
+    pub album_delete: Rect,
+    pub tag_filters: Vec<(String, Rect)>,
+    pub import_row: Option<Rect>,
+    pub import_cancel: Option<Rect>,
     pub storage: Rect,
     pub version: Rect,
     pub gear: Rect,
@@ -77,11 +111,14 @@ pub struct MainLayout {
     pub scrollbar: Option<(Rect, Rect)>,
     pub ctx: Option<CtxLayout>,
     pub rename: Option<ModalLayout>,
+    pub tag_edit: Option<TagEditLayout>,
+    pub album_modal: Option<ModalLayout>,
 }
 
 pub struct PlayerLayout {
     pub back: Rect,
     pub title: Rect,
+    pub tags: Rect,
     pub star: Rect,
     pub folder: Rect,
     pub delete: Rect,
@@ -204,6 +241,49 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
     let cw = (w - cx - px(22.0, s)).max(px(200.0, s));
     let content = Rect::new(cx, px(18.0, s), cw, h - px(36.0, s));
 
+    // Albums in the sidebar: "All clips" plus all named albums.
+    let albums_title = Rect::new(px(18.0, s), px(142.0, s), side_w - px(36.0, s), px(18.0, s));
+    let new_album = Rect::new(px(10.0, s), px(162.0, s), side_w - px(20.0, s), px(28.0, s));
+    let albums_area = Rect::new(
+        px(6.0, s),
+        px(196.0, s),
+        side_w - px(12.0, s),
+        (storage.y - px(8.0, s) - px(196.0, s)).max(px(24.0, s)),
+    );
+    let row_h = px(28.0, s);
+    let row_gap = px(2.0, s);
+    let row_step = row_h + row_gap;
+    let mut album_names: Vec<(String, bool)> = vec![(crate::library::ALL_CLIPS.to_string(), true)];
+    for name in app.library.album_names() {
+        album_names.push((name.clone(), false));
+    }
+    let visible_rows = (((albums_area.h + row_gap) / row_step).floor() as usize).max(1);
+    let max_album_scroll =
+        (album_names.len().saturating_sub(visible_rows)) as f32 * row_step;
+    let album_scroll = app.album_scroll.clamp(0.0, max_album_scroll);
+    let first_row = (album_scroll / row_step).floor() as usize;
+    let mut album_rows = Vec::new();
+    for (i, (name, is_all)) in album_names.iter().enumerate().skip(first_row).take(visible_rows + 1) {
+        let y = albums_area.y + i as f32 * row_step - album_scroll;
+        if y + row_h <= albums_area.y || y >= albums_area.bottom() {
+            continue;
+        }
+        let count = if *is_all {
+            app.clips.len()
+        } else {
+            app.clips
+                .iter()
+                .filter(|c| app.library.clip_in_album(&c.path, name))
+                .count()
+        };
+        album_rows.push(AlbumRow {
+            name: name.clone(),
+            rect: Rect::new(albums_area.x, y, albums_area.w, row_h),
+            count,
+            is_all: *is_all,
+        });
+    }
+
     // Recorder panel
     let panel = Rect::new(content.x, content.y, content.w, px(136.0, s));
     let pad = px(16.0, s);
@@ -245,13 +325,61 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         fx += fw + px(6.0, s);
     }
 
+    // Library toolbar: import buttons and album actions.
+    let tool_y = hy + hh + px(8.0, s);
+    let tool_h = px(28.0, s);
+    let import_clips = Rect::new(content.x, tool_y, px(104.0, s), tool_h);
+    let import_medal = Rect::new(import_clips.right() + px(8.0, s), tool_y, px(142.0, s), tool_h);
+    let mut album_select_all = Rect::default();
+    let mut album_assign = Rect::default();
+    let mut album_rename = Rect::default();
+    let mut album_delete = Rect::default();
+    if app.active_album.is_some() {
+        let mut ax = import_medal.right() + px(16.0, s);
+        album_select_all = Rect::new(ax, tool_y, px(84.0, s), tool_h);
+        ax = album_select_all.right() + px(6.0, s);
+        album_assign = Rect::new(ax, tool_y, px(132.0, s), tool_h);
+        ax = album_assign.right() + px(6.0, s);
+        album_rename = Rect::new(ax, tool_y, px(70.0, s), tool_h);
+        ax = album_rename.right() + px(6.0, s);
+        album_delete = Rect::new(ax, tool_y, px(64.0, s), tool_h);
+    }
+    let mut body_y = tool_y + tool_h + px(8.0, s);
+
+    // Tag filter row (only tags that occur in the library).
+    let mut tag_filters: Vec<(String, Rect)> = Vec::new();
+    let all_tags = app.library.all_tags();
+    if !all_tags.is_empty() {
+        let tag_h = px(22.0, s);
+        let mut tx = content.x;
+        for tag in all_tags {
+            let tw = px(18.0, s) + tag.chars().count() as f32 * px(6.0, s);
+            if tx + tw > content.right() {
+                break;
+            }
+            tag_filters.push((tag.clone(), Rect::new(tx, body_y, tw, tag_h)));
+            tx += tw + px(6.0, s);
+        }
+        body_y += tag_h + px(8.0, s);
+    }
+
+    // Import progress row.
+    let (import_row, import_cancel) = if app.import.is_some() {
+        let r = Rect::new(content.x, body_y, content.w, px(26.0, s));
+        let c = Rect::new(r.right() - px(72.0, s), body_y + px(1.0, s), px(72.0, s), px(24.0, s));
+        body_y += px(26.0, s) + px(8.0, s);
+        (Some(r), Some(c))
+    } else {
+        (None, None)
+    };
+
     // Cards grid
     let gap = px(14.0, s);
     let cards_area = Rect::new(
         content.x,
-        hy + hh + px(12.0, s),
+        body_y,
         content.w,
-        (h - px(18.0, s) - (hy + hh + px(12.0, s))).max(px(60.0, s)),
+        (h - px(18.0, s) - body_y).max(px(60.0, s)),
     );
     let min_card = px(226.0, s);
     let cols = (((cards_area.w + gap) / (min_card + gap)).floor() as usize).max(1);
@@ -276,11 +404,13 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         let rect = Rect::new(x, y, card_w, card_h);
         let thumb = Rect::new(x, y, card_w, thumb_h);
         let star = Rect::new(thumb.right() - px(34.0, s), thumb.y + px(8.0, s), px(26.0, s), px(24.0, s));
+        let select = Rect::new(thumb.x + px(8.0, s), thumb.y + px(8.0, s), px(22.0, s), px(22.0, s));
         cards.push(Card {
             index,
             rect,
             thumb,
             star,
+            select,
         });
     }
     let scrollbar = if max_scroll > 0.5 {
@@ -295,19 +425,37 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
     // Context menu (right click on a card)
     let ctx = app.ctx_menu.as_ref().map(|m| {
         let item_h = px(30.0, s);
-        let panel_w = px(150.0, s);
-        let panel_h = 4.0 * item_h + px(8.0, s);
+        let panel_w = px(170.0, s);
+        let mut entries: Vec<(&'static str, CtxAct)> = Vec::new();
+        if let Some(clip) = app.clips.get(m.index) {
+            if clip.missing {
+                entries.push(("Open folder", CtxAct::Folder));
+            } else {
+                entries.push(("Play", CtxAct::Play));
+                entries.push(("Open folder", CtxAct::Folder));
+                entries.push(("Rename", CtxAct::Rename));
+            }
+            entries.push(("Add to album", CtxAct::AddToAlbum));
+            if app
+                .active_album
+                .as_ref()
+                .is_some_and(|a| app.library.clip_in_album(&clip.path, a))
+            {
+                entries.push(("Remove from album", CtxAct::RemoveFromAlbum));
+            }
+            entries.push(("Edit tags…", CtxAct::EditTags));
+            if clip.missing {
+                entries.push(("Remove from library", CtxAct::RemoveFromLibrary));
+            } else {
+                entries.push(("Delete", CtxAct::Delete));
+            }
+        }
+        let panel_h = entries.len() as f32 * item_h + px(8.0, s);
         let mx = m.x;
         let my = m.y;
         let px0 = mx.clamp(px(6.0, s), (w - panel_w - px(6.0, s)).max(px(6.0, s)));
         let py0 = my.clamp(px(6.0, s), (h - panel_h - px(6.0, s)).max(px(6.0, s)));
         let panel = Rect::new(px0, py0, panel_w, panel_h);
-        let entries: [(&'static str, CtxAct); 4] = [
-            ("Play", CtxAct::Play),
-            ("Open folder", CtxAct::Folder),
-            ("Rename", CtxAct::Rename),
-            ("Delete", CtxAct::Delete),
-        ];
         let items = entries
             .iter()
             .enumerate()
@@ -337,11 +485,87 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         ModalLayout { panel, input, ok, cancel }
     });
 
+    let album_modal = app.album_modal.as_ref().map(|_| {
+        let pw = px(420.0, s).min(w - px(40.0, s));
+        let ph = px(132.0, s);
+        let panel = Rect::new(((w - pw) * 0.5).max(0.0), ((h - ph) * 0.5).max(0.0), pw, ph);
+        let input = Rect::new(panel.x + px(18.0, s), panel.y + px(48.0, s), panel.w - px(36.0, s), px(32.0, s));
+        let ok = Rect::new(input.right() - px(160.0, s), panel.y + px(90.0, s), px(76.0, s), px(28.0, s));
+        let cancel = Rect::new(input.right() - px(78.0, s), panel.y + px(90.0, s), px(78.0, s), px(28.0, s));
+        ModalLayout { panel, input, ok, cancel }
+    });
+
+    let tag_edit = app.tag_edit.as_ref().map(|state| {
+        let pw = px(520.0, s).min(w - px(40.0, s));
+        let ph = px(350.0, s).min(h - px(24.0, s));
+        let panel = Rect::new(
+            ((w - pw) * 0.5).max(0.0),
+            ((h - ph) * 0.5).max(0.0),
+            pw,
+            ph,
+        );
+        let mut chips = Vec::new();
+        let tags = app.library.tags_for(&state.path);
+        let mut chip_x = panel.x + px(18.0, s);
+        let mut chip_y = panel.y + px(46.0, s);
+        for tag in tags {
+            let cw = px(18.0, s) + tag.chars().count() as f32 * px(6.2, s);
+            if chip_x + cw > panel.right() - px(18.0, s) {
+                chip_x = panel.x + px(18.0, s);
+                chip_y += px(27.0, s);
+            }
+            if chip_y + px(22.0, s) > panel.y + px(96.0, s) {
+                break;
+            }
+            chips.push((tag.clone(), Rect::new(chip_x, chip_y, cw, px(22.0, s))));
+            chip_x += cw + px(6.0, s);
+        }
+        let input = Rect::new(panel.x + px(18.0, s), panel.y + px(104.0, s), panel.w - px(36.0, s), px(32.0, s));
+        let existing = app.library.all_tags();
+        let suggestions = crate::library::suggest_tags(&state.buffer, &existing, tags);
+        let mut sug_rects = Vec::new();
+        let mut sy = panel.y + px(152.0, s);
+        for tag in suggestions.into_iter().take(5) {
+            if sy + px(23.0, s) > panel.y + px(288.0, s) {
+                break;
+            }
+            sug_rects.push((
+                tag,
+                Rect::new(panel.x + px(18.0, s), sy, panel.w - px(36.0, s), px(23.0, s)),
+            ));
+            sy += px(25.0, s);
+        }
+        let ok = Rect::new(panel.right() - px(174.0, s), panel.bottom() - px(40.0, s), px(76.0, s), px(28.0, s));
+        let cancel = Rect::new(panel.right() - px(92.0, s), panel.bottom() - px(40.0, s), px(74.0, s), px(28.0, s));
+        TagEditLayout {
+            panel,
+            input,
+            ok,
+            cancel,
+            chips,
+            suggestions: sug_rects,
+        }
+    });
+
     MainLayout {
         sidebar,
         logo,
         nav_library,
         nav_favorites,
+        albums_title,
+        albums_area,
+        max_album_scroll,
+        new_album,
+        album_rows,
+        import_clips,
+        import_medal,
+        album_select_all,
+        album_assign,
+        album_rename,
+        album_delete,
+        tag_filters,
+        import_row,
+        import_cancel,
         storage,
         version,
         gear,
@@ -364,6 +588,8 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         scrollbar,
         ctx,
         rename,
+        tag_edit,
+        album_modal,
     }
 }
 
@@ -389,15 +615,17 @@ fn compute_player(s: f32, w: f32, h: f32) -> PlayerLayout {
         (time.x - px(8.0, s) - (plus5.right() + px(10.0, s))).max(px(20.0, s)),
         ctrl_h,
     );
+    let tags = Rect::new(pad, top + px(34.0, s), (w - 2.0 * pad).max(10.0), px(22.0, s));
     let video = Rect::new(
         pad,
-        top + px(30.0, s) + px(12.0, s),
+        tags.bottom() + px(6.0, s),
         (w - 2.0 * pad).max(10.0),
-        (ctrl_y - px(12.0, s) - (top + px(42.0, s))).max(10.0),
+        (ctrl_y - px(12.0, s) - (tags.bottom() + px(6.0, s))).max(10.0),
     );
     PlayerLayout {
         back,
         title,
+        tags,
         star,
         folder,
         delete,
