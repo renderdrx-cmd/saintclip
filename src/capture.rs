@@ -16,9 +16,10 @@ use crate::engine::EngineEvent;
 use crate::log;
 use anyhow::{anyhow, bail, Context, Result};
 use std::mem::ManuallyDrop;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use windows::core::{factory, Interface, IInspectable};
@@ -65,6 +66,37 @@ pub struct CaptureLayout {
     pub label: String,
 }
 
+/// Einmalige Screenshot-Anforderung an den Capture-Thread. Kein Dauerpfad:
+/// solange nichts angefordert ist, kostet es nur einen Atomic-Load pro Frame.
+pub struct ShotControl {
+    pending: AtomicBool,
+    target: Mutex<Option<PathBuf>>,
+}
+
+impl ShotControl {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pending: AtomicBool::new(false),
+            target: Mutex::new(None),
+        })
+    }
+
+    /// Zielpfad setzen und den Capture-Thread bitten, den naechsten Frame zu schreiben.
+    pub fn request(&self, path: PathBuf) {
+        if let Ok(mut t) = self.target.lock() {
+            *t = Some(path);
+            self.pending.store(true, Ordering::Release);
+        }
+    }
+
+    fn take_request(&self) -> Option<PathBuf> {
+        if !self.pending.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        self.target.lock().ok().and_then(|mut t| t.take())
+    }
+}
+
 /// Ein angeschlossener Monitor (fuer die Auswahl in der UI).
 #[derive(Debug, Clone)]
 pub struct MonitorInfo {
@@ -82,6 +114,7 @@ pub fn spawn_capture_worker(
     events: Sender<EngineEvent>,
     stop: Arc<AtomicBool>,
     generation: u32,
+    shot: Arc<ShotControl>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("saintclip-capture".into())
@@ -93,7 +126,7 @@ pub fn spawn_capture_worker(
                     windows::Win32::System::Com::COINIT_MULTITHREADED,
                 );
             }
-            if let Err(e) = capture_main(config, tx, &events, &stop, generation) {
+            if let Err(e) = capture_main(config, tx, &events, &stop, generation, shot) {
                 log::error(&format!("Capture-Fehler: {e:#}"));
                 let _ = events.send(EngineEvent::CaptureError {
                     generation,
@@ -168,6 +201,7 @@ fn capture_main(
     events: &Sender<EngineEvent>,
     stop: &AtomicBool,
     generation: u32,
+    shot: Arc<ShotControl>,
 ) -> Result<()> {
     let mut capturer = Capturer::new(config.capture_cursor, config.monitor)?;
     let target = config.target_dimensions(capturer.source_width, capturer.source_height);
@@ -271,6 +305,27 @@ fn capture_main(
                     secs, capturer.label
                 ));
                 black_logged = false;
+            }
+        }
+
+        // Screenshot nur auf Anforderung: den zuletzt aufgebauten NV12-Frame
+        // einmal aus dem Puffer lesen und als PNG schreiben.
+        if let Some(path) = shot.take_request() {
+            let saved = match &last_buffer {
+                Some(buffer) => save_shot(buffer, out_w, out_h, &path),
+                None => Err(anyhow!("noch kein Frame vorhanden")),
+            };
+            match saved {
+                Ok(()) => {
+                    log::info(&format!("Screenshot gespeichert: {}", path.display()));
+                    let _ = events.send(EngineEvent::ScreenshotSaved { path });
+                }
+                Err(e) => {
+                    log::error(&format!("Screenshot fehlgeschlagen: {e:#}"));
+                    let _ = events.send(EngineEvent::ScreenshotFailed {
+                        message: format!("{e:#}"),
+                    });
+                }
             }
         }
 
@@ -1031,6 +1086,30 @@ impl Capturer {
             src.shutdown();
         }
     }
+}
+
+/// Liest den NV12-Frame aus dem Media-Foundation-Puffer und schreibt ihn
+/// einmal als PNG. Laeuft im Capture-Thread, kein eigener Thread.
+fn save_shot(buffer: &IMFMediaBuffer, width: u32, height: u32, path: &std::path::Path) -> Result<()> {
+    let mut data: *mut u8 = std::ptr::null_mut();
+    let mut len: u32 = 0;
+    unsafe { buffer.Lock(&mut data, Some(&mut len), None) }?;
+    let res = (|| -> Result<()> {
+        let need = (width as usize) * (height as usize) * 3 / 2;
+        if data.is_null() || (len as usize) < need {
+            bail!("Frame-Puffer zu klein ({} < {})", len, need);
+        }
+        let nv12 = unsafe { std::slice::from_raw_parts(data, need) };
+        let bgra = crate::screenshot::nv12_to_bgra(width, height, nv12);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        crate::screenshot::save_png(path, width, height, &bgra)
+    })();
+    unsafe {
+        let _ = buffer.Unlock();
+    }
+    res
 }
 
 /// Prueft stichprobenartig, ob die Y-Ebene (NV12) komplett schwarz ist.
