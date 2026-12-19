@@ -43,6 +43,7 @@ pub struct ClipRowLayout {
     pub delete: Rect,
     pub confirm_yes: Rect,
     pub confirm_no: Rect,
+    pub star: Rect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +52,11 @@ pub enum MenuAction {
     Monitor,
     SaveDir,
     Toast,
-    Hotkey,
+    Hotkeys,
+    ClipLengths,
+    GameMode,
+    AudioApps,
+    Sort,
     Quality,
     Advanced,
 }
@@ -204,6 +209,7 @@ pub fn compute(app: &App) -> Layout {
             delete: Rect::new(px(316.0), btn_y, px(70.0), px(20.0)),
             confirm_yes: Rect::new(px(144.0), btn_y, px(118.0), px(20.0)),
             confirm_no: Rect::new(px(270.0), btn_y, px(78.0), px(20.0)),
+            star: Rect::new(rect.right() - px(40.0), rect.y + px(7.0), px(30.0), px(26.0)),
         });
     }
 
@@ -353,17 +359,21 @@ pub fn compute(app: &App) -> Layout {
     // ---------------- Settings-Menue ----------------
     let menu = if app.settings_open {
         let item_h = px(32.0);
-        let panel_w = px(232.0);
+        let panel_w = px(296.0);
         let panel_x = w - px(24.0) - panel_w;
         let panel_y = px(48.0);
         let pad = px(6.0);
-        let rows: [(&'static str, MenuAction, String); 7] = [
+        let rows: [(&'static str, MenuAction, String); 11] = [
             ("Mikrofon", MenuAction::Microphone, app.microphone_label()),
             ("Monitor", MenuAction::Monitor, app.selected_monitor_short()),
             ("Speicherort", MenuAction::SaveDir, String::new()),
             ("Toast", MenuAction::Toast, toast_position_label(&app.config).to_string()),
-            ("Hotkey", MenuAction::Hotkey, app.config.hotkey.clone()),
+            ("Hotkeys", MenuAction::Hotkeys, app.hotkeys_short()),
+            ("Clip-Längen", MenuAction::ClipLengths, app.clip_lengths_short()),
+            ("Spiel-Erkennung", MenuAction::GameMode, game_mode_label(&app.config.game_mode).to_string()),
+            ("Audio-Apps", MenuAction::AudioApps, app.audio_apps_short()),
             ("Qualität", MenuAction::Quality, quality_label(&app.config.quality).to_string()),
+            ("Sortierung", MenuAction::Sort, sort_label(app.sort_order).to_string()),
             ("Advanced Mode", MenuAction::Advanced, String::new()),
         ];
         let sep_gap = px(9.0);
@@ -472,6 +482,23 @@ pub fn toast_position_label(cfg: &crate::config::Config) -> &'static str {
         "top_left" => "Links oben",
         "bottom_left" => "Links unten",
         _ => "Rechts unten",
+    }
+}
+
+pub fn game_mode_label(m: &str) -> &'static str {
+    match m {
+        "games" => "Nur in Spielen",
+        "toggle" => "Hotkey",
+        _ => "Immer",
+    }
+}
+
+pub fn sort_label(o: crate::gallery::SortOrder) -> &'static str {
+    match o {
+        crate::gallery::SortOrder::Newest => "Neueste",
+        crate::gallery::SortOrder::Oldest => "Älteste",
+        crate::gallery::SortOrder::Largest => "Größte",
+        crate::gallery::SortOrder::Name => "Name",
     }
 }
 
