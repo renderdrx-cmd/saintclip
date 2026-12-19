@@ -10,12 +10,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: python3 apply_clear_hotkeys.py
       - run: |
-          mkdir -p /tmp/fixed
-          cp --parents src/config.rs src/ui/draw.rs src/ui/layout.rs src/ui/mod.rs /tmp/fixed
-          git checkout -f -B main origin/main
-          cp -r /tmp/fixed/. .
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add src/config.rs src/ui/draw.rs src/ui/layout.rs src/ui/mod.rs
-          git commit -m "Allow clearing hotkeys with Esc and keep empty hotkeys unregistered"
-          git push origin HEAD:main
+          git commit -m "Patch: clear hotkeys with Esc"
+          git push
