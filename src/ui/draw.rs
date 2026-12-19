@@ -1262,6 +1262,20 @@ impl Renderer {
                     s,
                 )?;
             }
+            WKind::DimText => {
+                self.text(
+                    &wd.label,
+                    Rect::new(r.x, r.y, r.w, r.h.max(px(14.0))),
+                    10.5,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    t.dimmed,
+                    1.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                    true,
+                    s,
+                )?;
+            }
             WKind::Divider => {
                 self.fill_rect(Rect::new(r.x, r.y + r.h * 0.5, r.w, 1.0_f32.max(s * 0.0 + 1.0)), t.line, 1.0)?;
             }

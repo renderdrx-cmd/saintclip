@@ -98,6 +98,8 @@ pub struct PlayerLayout {
 pub enum WKind {
     Sub,
     Text,
+    /// Small dimmed second line (e.g. game path under the game name).
+    DimText,
     Divider,
     Toggle,
     Segs(Vec<(&'static str, &'static str)>),
@@ -532,6 +534,10 @@ impl<'a> Builder<'a> {
         self.push(WKind::Text, t, "", "", None, 22.0);
     }
 
+    fn dim_text(&mut self, t: &str) {
+        self.push(WKind::DimText, t, "", "", None, 18.0);
+    }
+
     fn divider(&mut self) {
         self.gap(6.0);
         self.push(WKind::Divider, "", "", "", None, 14.0);
@@ -614,6 +620,24 @@ impl<'a> Builder<'a> {
     }
 
     fn section_start(&mut self) {}
+}
+
+/// Shortens a long path for the game list, keeping the end of the path.
+/// Example: `…\\Steam\\steamapps\\common\\Geometry Dash\\GeometryDash.exe`.
+pub fn short_path(path: &str, max_chars: usize) -> String {
+    if path.chars().count() <= max_chars {
+        return path.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let skip = path.chars().count().saturating_sub(keep);
+    let tail: String = path.chars().skip(skip).collect();
+    // Start at a folder boundary when possible, so no file name is cut.
+    if let Some(pos) = tail.find(|c| c == '\\' || c == '/') {
+        if pos + 1 < tail.len() {
+            return format!("…\\{}", &tail[pos + 1..]);
+        }
+    }
+    format!("…{tail}")
 }
 
 fn build_section(b: &mut Builder, app: &super::App) {
@@ -737,8 +761,8 @@ fn build_recording(b: &mut Builder, app: &super::App) {
     let (mw, mh) = app.selected_monitor_size();
     let target = c.target_dimensions(mw.max(2), mh.max(2));
     b.text(&format!(
-        "Current: {}×{} · {} fps · {} kbit/s",
-        target.width, target.height, c.fps, c.bitrate_kbps
+        "Current: {}×{} · {} fps · {} kbit/s · buffer {} MB",
+        target.width, target.height, c.fps, c.bitrate_kbps, c.buffer_mb
     ));
     let res_label = if c.resolution == "source" {
         format!("Source ({}×{})", target.width, target.height)
@@ -848,6 +872,9 @@ fn build_recording(b: &mut Builder, app: &super::App) {
     }
     for (i, g) in c.custom_games.iter().enumerate() {
         let _ = s;
+        if !g.path.is_empty() {
+            b.dim_text(&short_path(&g.path, 64));
+        }
         b.segs_row(
             &format!("{} · recording mode", g.name),
             vec![("clips", "Clips"), ("session", "Session"), ("off", "Off")],

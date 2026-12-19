@@ -1047,11 +1047,10 @@ impl App {
                 return;
             }
         };
+        // Same behaviour as the app start: a hotkey held by another app is
+        // only a warning. All settings are loaded; the other hotkeys register.
         let desired = desired_hotkeys(&loaded);
-        if let Err(e) = self.register_set(&desired) {
-            self.set_notice(format!("Could not load settings: {e}"));
-            return;
-        }
+        let failed_hotkeys = self.register_tolerant(&desired);
         let old_dir = self.config.resolved_save_dir();
         let old_toast = self.config.toast;
         self.config = loaded;
@@ -1072,7 +1071,18 @@ impl App {
         self.mic_test = false;
         self.update_tray_tip();
         log::info(&format!("Settings loaded from {}", path.display()));
-        self.notice = Some(format!("Settings loaded from {}.", path.display()));
+        self.notice = Some(if failed_hotkeys.is_empty() {
+            format!("Settings loaded from {}.", path.display())
+        } else {
+            let names: Vec<String> = failed_hotkeys.iter().map(|hk| hk.display()).collect();
+            let word = if failed_hotkeys.len() == 1 { "hotkey" } else { "hotkeys" };
+            format!(
+                "Settings loaded from {}, but {} {} is in use and could not be registered.",
+                path.display(),
+                word,
+                names.join(", ")
+            )
+        });
         self.invalidate();
     }
 
@@ -1266,6 +1276,41 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Unregisters all old hotkeys and registers each wanted hotkey on its
+    /// own. A hotkey that is already in use is skipped with a warning; the
+    /// other hotkeys and the settings still apply. Returns the failed hotkeys.
+    fn register_tolerant(&mut self, new_set: &[(i32, Hotkey)]) -> Vec<Hotkey> {
+        for (id, _) in self.hotkeys.drain(..) {
+            unsafe {
+                let _ = UnregisterHotKey(self.hwnd, id);
+            }
+        }
+        let mut failed = Vec::new();
+        for (id, hk) in new_set {
+            match unsafe {
+                RegisterHotKey(
+                    self.hwnd,
+                    *id,
+                    HOT_KEY_MODIFIERS(hk.modifiers | MOD_NOREPEAT.0),
+                    hk.vk,
+                )
+            } {
+                Ok(()) => {
+                    self.hotkeys.push((*id, *hk));
+                    log::info(&format!("Global hotkey {} registered.", hk.display()));
+                }
+                Err(e) => {
+                    log::warn(&format!(
+                        "Hotkey {} could not be registered (already in use?): {e}",
+                        hk.display()
+                    ));
+                    failed.push(*hk);
+                }
+            }
+        }
+        failed
     }
 
     /// Unregisters all old hotkeys and registers the new set. Restores the
@@ -3165,5 +3210,25 @@ mod tests {
         c.hotkey = "F9".into();
         let list = desired_hotkeys(&c);
         assert!(list.contains(&(HOTKEY_ID, Hotkey { modifiers: 0, vk: 0x78 })));
+    }
+
+    #[test]
+    fn short_path_keeps_the_file_name() {
+        let long = r"C:\Program Files (x86)\Steam\steamapps\common\Geometry Dash\GeometryDash.exe";
+        let shown = crate::ui::layout::short_path(long, 40);
+        assert!(shown.starts_with('…'));
+        assert!(shown.ends_with("GeometryDash.exe"));
+        assert!(shown.chars().count() <= 42);
+        assert_eq!(crate::ui::layout::short_path(r"C:\Game\a.exe", 40), r"C:\Game\a.exe");
+    }
+
+    #[test]
+    fn profile_summary_shows_buffer() {
+        let c = Config::default();
+        let text = crate::autotune::profile_summary(&c.profiles.balanced, 1920, 1080);
+        assert!(text.contains("1920×1080"));
+        assert!(text.contains("60 fps"));
+        assert!(text.contains("encoder"));
+        assert!(text.contains(&format!("buffer {} MB", c.profiles.balanced.buffer_mb)));
     }
 }
