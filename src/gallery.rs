@@ -30,6 +30,8 @@ pub struct ClipEntry {
     pub duration_secs: Option<f64>,
     pub size_bytes: u64,
     pub kind: MediaKind,
+    /// True for a library entry whose file is missing on disk.
+    pub missing: bool,
 }
 
 /// Long recordings use the file prefix `saintclip_long_`.
@@ -76,7 +78,7 @@ pub fn list_clips(dir: &Path) -> Vec<ClipEntry> {
         }
         let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
         let kind = match ext.as_deref() {
-            Some("mp4") => MediaKind::Video,
+            Some("mp4" | "mkv" | "mov" | "webm" | "avi" | "m4v") => MediaKind::Video,
             Some("png") => MediaKind::Photo,
             _ => continue,
         };
@@ -90,7 +92,9 @@ pub fn list_clips(dir: &Path) -> Vec<ClipEntry> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "clip.mp4".to_string());
-        let duration_secs = if kind == MediaKind::Video {
+        let duration_secs = if kind == MediaKind::Video
+            && matches!(ext.as_deref(), Some("mp4" | "mov" | "m4v"))
+        {
             mp4_duration_secs(&path)
         } else {
             None
@@ -102,6 +106,7 @@ pub fn list_clips(dir: &Path) -> Vec<ClipEntry> {
             duration_secs,
             size_bytes,
             kind,
+            missing: false,
         });
     }
     sort_clips(&mut out, SortOrder::Newest);

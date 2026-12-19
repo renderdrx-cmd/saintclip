@@ -115,6 +115,83 @@ pub fn nv12_to_bgra_scaled(
     out
 }
 
+/// Creates the cached JPEG thumbnail for an imported video with the Windows
+/// shell thumbnail provider. One file at a time; returns Ok(false) when no
+/// thumbnail is available.
+#[cfg(windows)]
+pub fn save_shell_thumb(clip: &Path) -> Result<bool> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::DeleteObject;
+    use windows::Win32::Graphics::Imaging::{
+        IWICImagingFactory, WICBitmapLockRead, WICBitmapUseAlpha, CLSID_WICImagingFactory,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{
+        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK,
+        SIIGBF_THUMBNAILONLY, SIIGBF,
+    };
+
+    let dest = thumb_path_for(clip);
+    if dest.is_file() {
+        return Ok(true);
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).ok();
+    }
+    let wide: Vec<u16> = clip
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let factory = SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(
+            PCWSTR(wide.as_ptr()),
+            None,
+        )?;
+        let hbm = factory.GetImage(
+            SIZE {
+                cx: THUMB_W as i32,
+                cy: THUMB_H as i32,
+            },
+            SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_BIGGERSIZEOK.0),
+        )?;
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let bitmap = wic.CreateBitmapFromHBITMAP(hbm, None, WICBitmapUseAlpha);
+        let _ = DeleteObject(hbm);
+        let bitmap = bitmap?;
+        let (mut w, mut h) = (0u32, 0u32);
+        bitmap.GetSize(&mut w, &mut h)?;
+        if w == 0 || h == 0 {
+            return Ok(false);
+        }
+        let lock = bitmap.Lock(std::ptr::null(), WICBitmapLockRead.0 as u32)?;
+        let stride = lock.GetStride()? as usize;
+        let mut size = 0u32;
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        lock.GetDataPointer(&mut size, &mut ptr)?;
+        if ptr.is_null() || (size as usize) < stride.saturating_mul(h as usize) {
+            return Ok(false);
+        }
+        let row_bytes = w as usize * 4;
+        let mut bgra = vec![0u8; row_bytes * h as usize];
+        for y in 0..h as usize {
+            let row = std::slice::from_raw_parts(ptr.add(y * stride), row_bytes);
+            bgra[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(row);
+        }
+        drop(lock);
+        let ok = crate::screenshot::save_jpeg(&dest, w, h, &bgra).is_ok();
+        Ok(ok)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn save_shell_thumb(_clip: &Path) -> Result<bool> {
+    Ok(false)
+}
+
 /// Writes one small JPEG thumbnail from an NV12 frame. Called once when a clip
 /// is created.
 pub fn save_nv12_thumb(path: &Path, width: u32, height: u32, nv12: &[u8]) -> Result<()> {

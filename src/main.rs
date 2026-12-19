@@ -19,6 +19,7 @@ mod engine;
 mod favorites;
 mod gallery;
 mod game;
+mod library;
 mod log;
 mod mp4;
 mod player;
