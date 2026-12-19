@@ -419,10 +419,7 @@ impl Config {
             self.resolution = "1080p".to_string();
         }
         self.bitrate_kbps = self.bitrate_kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
-        match parse_hotkey_combo(&self.hotkey) {
-            Some(hk) => self.hotkey = hk.display(),
-            None => self.hotkey = "F9".to_string(),
-        }
+        normalize_hotkey(&mut self.hotkey, "F9");
         self.system_volume = self.system_volume.clamp(0.0, 2.0);
         self.microphone_volume = self.microphone_volume.clamp(0.0, 2.0);
         self.microphone = self.microphone.trim().to_string();
@@ -450,6 +447,15 @@ impl Config {
             if extras.len() >= 3 {
                 break;
             }
+            let seconds = e.seconds.clamp(MIN_CLIP_SECONDS, MAX_CLIP_SECONDS);
+            // An empty extra hotkey is kept as "not set".
+            if e.key.trim().is_empty() {
+                extras.push(ExtraHotkey {
+                    key: String::new(),
+                    seconds,
+                });
+                continue;
+            }
             let Some(hk) = parse_hotkey_combo(&e.key) else {
                 continue;
             };
@@ -459,26 +465,14 @@ impl Config {
             }
             extras.push(ExtraHotkey {
                 key,
-                seconds: e.seconds.clamp(MIN_CLIP_SECONDS, MAX_CLIP_SECONDS),
+                seconds,
             });
         }
         self.extra_hotkeys = extras;
-        match parse_hotkey_combo(&self.screenshot_hotkey) {
-            Some(hk) => self.screenshot_hotkey = hk.display(),
-            None => self.screenshot_hotkey = "F11".to_string(),
-        }
-        match parse_hotkey_combo(&self.long_hotkey) {
-            Some(hk) => self.long_hotkey = hk.display(),
-            None => self.long_hotkey = "F12".to_string(),
-        }
-        match parse_hotkey_combo(&self.bookmark_hotkey) {
-            Some(hk) => self.bookmark_hotkey = hk.display(),
-            None => self.bookmark_hotkey = "F8".to_string(),
-        }
-        match parse_hotkey_combo(&self.game_toggle_hotkey) {
-            Some(hk) => self.game_toggle_hotkey = hk.display(),
-            None => self.game_toggle_hotkey = "F7".to_string(),
-        }
+        normalize_hotkey(&mut self.screenshot_hotkey, "F11");
+        normalize_hotkey(&mut self.long_hotkey, "F12");
+        normalize_hotkey(&mut self.bookmark_hotkey, "F8");
+        normalize_hotkey(&mut self.game_toggle_hotkey, "F7");
         self.game_mode = self.game_mode.trim().to_ascii_lowercase();
         if !matches!(self.game_mode.as_str(), "always" | "games" | "toggle") {
             self.game_mode = "always".to_string();
@@ -687,27 +681,6 @@ impl Config {
         })
     }
 
-    pub fn long_combo(&self) -> Hotkey {
-        parse_hotkey_combo(&self.long_hotkey).unwrap_or(Hotkey {
-            modifiers: 0,
-            vk: 0x7B,
-        })
-    }
-
-    pub fn bookmark_combo(&self) -> Hotkey {
-        parse_hotkey_combo(&self.bookmark_hotkey).unwrap_or(Hotkey {
-            modifiers: 0,
-            vk: 0x77,
-        })
-    }
-
-    pub fn game_toggle_combo(&self) -> Hotkey {
-        parse_hotkey_combo(&self.game_toggle_hotkey).unwrap_or(Hotkey {
-            modifiers: 0,
-            vk: 0x76,
-        })
-    }
-
     /// Haupt-Hotkey (clip_seconds) plus zusaetzliche Hotkeys, ohne Doppelungen.
     #[allow(dead_code)]
     pub fn clip_hotkey_list(&self) -> Vec<(Hotkey, u32)> {
@@ -771,6 +744,29 @@ impl Config {
             width: w,
             height: h,
         }
+    }
+}
+
+/// Normalisiert einen gespeicherten Hotkey. Leer bedeutet "nicht belegt" und
+/// bleibt leer; gueltige Kombis werden vereinheitlicht, Unbekanntes faellt auf
+/// den Standard zurueck.
+fn normalize_hotkey(value: &mut String, default: &str) {
+    if value.trim().is_empty() {
+        value.clear();
+        return;
+    }
+    match parse_hotkey_combo(value) {
+        Some(hk) => *value = hk.display(),
+        None => *value = default.to_string(),
+    }
+}
+
+/// Anzeigename fuer einen konfigurierten Hotkey; leer wird als "Not set" gezeigt.
+pub fn hotkey_label(key: &str) -> String {
+    if key.trim().is_empty() {
+        "Not set".to_string()
+    } else {
+        key.to_string()
     }
 }
 
@@ -1138,6 +1134,7 @@ mod tests {
         c.screenshot_hotkey = "Quatsch".into();
         c.long_hotkey = "ctrl+f12".into();
         c.bookmark_hotkey = " ".into();
+        c.hotkey = "Quatsch".into();
         c.game_mode = "NurSpiele".into();
         c.app_volumes = vec![
             AppVolume { name: "  ".into(), volume: 1.0 },
@@ -1150,7 +1147,8 @@ mod tests {
         assert_eq!(c.extra_hotkeys[2], ExtraHotkey { key: "F6".into(), seconds: 5 });
         assert_eq!(c.screenshot_hotkey, "F11");
         assert_eq!(c.long_hotkey, "Ctrl+F12");
-        assert_eq!(c.bookmark_hotkey, "F8");
+        assert_eq!(c.bookmark_hotkey, "");
+        assert_eq!(c.hotkey, "F9");
         assert_eq!(c.game_mode, "always");
         assert_eq!(c.app_volumes, vec![AppVolume { name: "Discord.exe".into(), volume: 2.0 }]);
         let list = c.clip_hotkey_list();
@@ -1174,6 +1172,41 @@ mod tests {
         assert_eq!(c.microphone, "default");
         assert_eq!(c.toast_position, "bottom_right");
         assert_eq!(c.hotkey, "Ctrl+Shift+F8");
+    }
+
+    #[test]
+    fn empty_hotkeys_stay_empty_and_roundtrip() {
+        let mut c = Config::default();
+        c.hotkey.clear();
+        c.extra_hotkeys = vec![
+            ExtraHotkey { key: " ".into(), seconds: 30 },
+            ExtraHotkey { key: "F10".into(), seconds: 60 },
+        ];
+        c.screenshot_hotkey = "".into();
+        c.long_hotkey.clear();
+        c.bookmark_hotkey = "  ".into();
+        c.game_toggle_hotkey.clear();
+        c.sanitize();
+        assert_eq!(c.hotkey, "");
+        assert_eq!(c.screenshot_hotkey, "");
+        assert_eq!(c.long_hotkey, "");
+        assert_eq!(c.bookmark_hotkey, "");
+        assert_eq!(c.game_toggle_hotkey, "");
+        assert_eq!(c.extra_hotkeys.len(), 2);
+        assert_eq!(c.extra_hotkeys[0], ExtraHotkey { key: "".into(), seconds: 30 });
+        assert_eq!(c.extra_hotkeys[1], ExtraHotkey { key: "F10".into(), seconds: 60 });
+        assert_eq!(hotkey_label(&c.hotkey), "Not set");
+        assert_eq!(hotkey_label("F9"), "F9");
+        let path = std::env::temp_dir().join(format!(
+            "saintclip-test-empty-hotkeys-{}.json",
+            std::process::id()
+        ));
+        c.save_to(&path).unwrap();
+        let loaded = Config::load_from(&path).unwrap();
+        assert_eq!(loaded, c);
+        assert_eq!(loaded.hotkey, "");
+        assert_eq!(loaded.extra_hotkeys[0].key, "");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -590,7 +590,11 @@ impl<'a> Builder<'a> {
     }
 
     fn hotkey(&mut self, label: &str, key: &str, capturing: bool, target: HotkeyTarget) {
-        let text = if capturing { "Press a key… (Esc cancels)".to_string() } else { key.to_string() };
+        let text = if capturing {
+            "Press a key… (Esc clears)".to_string()
+        } else {
+            crate::config::hotkey_label(key)
+        };
         self.push(
             WKind::Hotkey { key: text, capturing },
             label,
