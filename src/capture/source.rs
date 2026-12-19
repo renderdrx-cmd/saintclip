@@ -45,7 +45,7 @@ impl FrameSource {
                 SourceTarget::Window(hwnd) => interop.CreateForWindow(hwnd),
             }
             .with_context(|| {
-                format!("{device_name} konnte nicht fuer die Aufnahme geoeffnet werden")
+                format!("{device_name} could not be opened for capture")
             })?;
             let size = item.Size()?;
             let pw = size.Width.max(2);
@@ -60,7 +60,7 @@ impl FrameSource {
                     Height: ph,
                 },
             )
-            .context("WGC-Framepool konnte nicht erstellt werden")?;
+            .context("WGC frame pool could not be created")?;
             let handler =
                 TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
                     let _ = wake_tx.send(());
@@ -136,7 +136,7 @@ impl FrameSource {
         let frame = self
             .held
             .as_ref()
-            .ok_or_else(|| anyhow!("kein WGC-Frame vorhanden"))?;
+            .ok_or_else(|| anyhow!("no WGC frame available"))?;
         unsafe {
             let surface = frame.Surface()?;
             let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;

@@ -51,6 +51,8 @@ pub struct CaptureLayout {
 pub struct ShotControl {
     pending: AtomicBool,
     target: Mutex<Option<PathBuf>>,
+    thumb_pending: AtomicBool,
+    thumb_target: Mutex<Option<PathBuf>>,
 }
 
 impl ShotControl {
@@ -58,7 +60,25 @@ impl ShotControl {
         Arc::new(Self {
             pending: AtomicBool::new(false),
             target: Mutex::new(None),
+            thumb_pending: AtomicBool::new(false),
+            thumb_target: Mutex::new(None),
         })
+    }
+
+    /// Asks the capture thread to write one small JPEG thumbnail of the next
+    /// frame (called once after a clip was saved).
+    pub fn request_thumb(&self, path: PathBuf) {
+        if let Ok(mut t) = self.thumb_target.lock() {
+            *t = Some(path);
+            self.thumb_pending.store(true, Ordering::Release);
+        }
+    }
+
+    fn take_thumb_request(&self) -> Option<PathBuf> {
+        if !self.thumb_pending.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        self.thumb_target.lock().ok().and_then(|mut t| t.take())
     }
 
     /// Zielpfad setzen und den Capture-Thread bitten, den naechsten Frame zu schreiben.
@@ -107,16 +127,16 @@ pub fn spawn_capture_worker(
                 );
             }
             if let Err(e) = capture_main(config, tx, &events, &stop, generation, shot) {
-                log::error(&format!("Capture-Fehler: {e:#}"));
+                log::error(&format!("Capture error: {e:#}"));
                 let _ = events.send(EngineEvent::CaptureError {
                     generation,
                     message: format!("{e:#}"),
                 });
             }
-            log::info("Capture-Thread beendet.");
+            log::info("Capture thread stopped.");
             unsafe { windows::Win32::System::Com::CoUninitialize() };
         })
-        .expect("Capture-Thread konnte nicht gestartet werden")
+        .expect("capture thread could not be started")
 }
 
 fn even(v: u32) -> u32 {
@@ -129,7 +149,7 @@ fn even(v: u32) -> u32 {
 pub fn capture_layout(config: &Config) -> Result<CaptureLayout> {
     let list = enumerate_monitors();
     if list.is_empty() {
-        bail!("Kein Monitor fuer die Aufnahme gefunden");
+        bail!("No monitor found for capture");
     }
     let primary_idx = list.iter().position(|m| m.primary).unwrap_or(0);
     if config.monitor == MONITOR_ALL {
@@ -144,7 +164,7 @@ pub fn capture_layout(config: &Config) -> Result<CaptureLayout> {
             monitor_count: list.len(),
             source_width: w,
             source_height: primary_h,
-            label: format!("Alle Monitore ({}) · {}x{}", list.len(), w, primary_h),
+            label: format!("All monitors ({}) · {}x{}", list.len(), w, primary_h),
         })
     } else {
         let idx = single_index(config.monitor, &list);

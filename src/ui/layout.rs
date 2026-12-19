@@ -1,7 +1,9 @@
-//! Layout (logische Pixel * DPI-Faktor) fuer Haupt- und Erweitert-Ansicht.
-//! Wird sowohl zum Zeichnen als auch fuer die Trefferpruefung der Maus genutzt.
+//! Layout for all views (logical pixels * DPI scale). Used for drawing and
+//! hit testing, so both always agree.
 
-use super::App;
+use super::{Act, CtxAct, Filter, HotkeyTarget, PopupKind, Section, SliderId};
+use crate::config::Config;
+use crate::gallery::SortOrder;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Rect {
@@ -26,438 +28,997 @@ impl Rect {
     }
 }
 
+/// One gallery card.
 #[derive(Debug, Clone)]
-pub struct Segment {
-    pub rect: Rect,
-    pub value: &'static str,
-    pub label: &'static str,
-}
-
-#[derive(Debug, Clone)]
-pub struct ClipRowLayout {
+pub struct Card {
+    /// Index into `app.clips`.
     pub index: usize,
     pub rect: Rect,
     pub thumb: Rect,
-    pub play: Rect,
-    pub explorer: Rect,
-    pub delete: Rect,
-    pub confirm_yes: Rect,
-    pub confirm_no: Rect,
     pub star: Rect,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MenuAction {
-    Microphone,
-    Monitor,
-    SaveDir,
-    Toast,
-    Hotkeys,
-    ClipLengths,
-    GameMode,
-    AudioApps,
-    Sort,
-    Quality,
-    Advanced,
-}
-
-#[derive(Debug, Clone)]
-pub struct MenuEntry {
-    pub rect: Rect,
-    pub action: MenuAction,
-    pub label: &'static str,
-    pub value: String,
-}
-
-/// Aufgeklapptes Settings-Menue rechts oben.
-pub struct MenuLayout {
+pub struct CtxLayout {
     pub panel: Rect,
-    pub items: Vec<MenuEntry>,
-    pub separator_y: f32,
+    pub items: Vec<(&'static str, CtxAct, Rect)>,
 }
 
-/// Grosse Abspielansicht eines Clips.
+pub struct ModalLayout {
+    pub panel: Rect,
+    pub input: Rect,
+    pub ok: Rect,
+    pub cancel: Rect,
+}
+
+pub struct MainLayout {
+    pub sidebar: Rect,
+    pub logo: Rect,
+    pub nav_library: Rect,
+    pub nav_favorites: Rect,
+    pub storage: Rect,
+    pub version: Rect,
+    pub gear: Rect,
+    pub content: Rect,
+    pub panel: Rect,
+    pub status: Rect,
+    pub message: Rect,
+    pub mic_label: Rect,
+    pub mic_bar: Rect,
+    pub quick_clip: Rect,
+    pub quick_long: Rect,
+    pub quick_shot: Rect,
+    pub auto_button: Rect,
+    pub big_clip: Rect,
+    pub search: Rect,
+    pub filters: Vec<(Filter, Rect)>,
+    pub sort: Rect,
+    pub cards_area: Rect,
+    pub cards: Vec<Card>,
+    pub max_scroll: f32,
+    pub scrollbar: Option<(Rect, Rect)>,
+    pub ctx: Option<CtxLayout>,
+    pub rename: Option<ModalLayout>,
+}
+
 pub struct PlayerLayout {
     pub back: Rect,
     pub title: Rect,
+    pub star: Rect,
+    pub folder: Rect,
+    pub delete: Rect,
     pub video: Rect,
     pub play: Rect,
+    pub minus5: Rect,
+    pub plus5: Rect,
     pub timeline: Rect,
     pub time: Rect,
     pub mute: Rect,
 }
 
-pub struct MainLayout {
-    pub logo: Rect,
-    pub gear: Rect,
-    pub status: Rect,
-    pub subline: Rect,
-    pub clip_button: Rect,
-    pub message: Rect,
-    pub clip_label: Rect,
-    pub clip_value: Rect,
-    pub clip_slider: Rect,
-    pub save_label: Rect,
-    pub change_dir: Rect,
-    pub open_folder: Rect,
-    pub path: Rect,
-    pub sys_label: Rect,
-    pub sys_value: Rect,
-    pub sys_slider: Rect,
-    pub mic_label: Rect,
-    pub mic_dropdown: Rect,
-    pub micvol_label: Rect,
-    pub micvol_value: Rect,
-    pub mic_slider: Rect,
-    pub auto_button: Rect,
-    pub auto_summary: Rect,
-    pub gallery_title: Rect,
-    pub gallery_count: Rect,
-    pub gallery_area: Rect,
-    /// (Schiene, Daumen)
-    pub scrollbar: Option<(Rect, Rect)>,
-    pub rows: Vec<ClipRowLayout>,
-    pub max_scroll: f32,
+#[derive(Debug, Clone)]
+pub enum WKind {
+    Heading,
+    Sub,
+    Text,
+    Divider,
+    Toggle,
+    Segs(Vec<(&'static str, &'static str)>),
+    Dropdown,
+    Slider { frac: f32, enabled: bool },
+    Hotkey { key: String, capturing: bool },
+    Button { primary: bool },
+    Meter { level: f32 },
 }
 
-pub struct AdvLayout {
+/// One generic settings widget (drawn and clicked via its action).
+#[derive(Debug, Clone)]
+pub struct Widget {
+    pub rect: Rect,
+    pub kind: WKind,
+    pub label: String,
+    pub value: String,
+    pub active: String,
+    pub act: Option<Act>,
+    /// Row index for per-row controls (e.g. custom game list).
+    pub row: usize,
+}
+
+pub struct SettingsLayout {
+    pub sidebar: Rect,
+    pub logo: Rect,
     pub back: Rect,
-    pub resolution: Vec<Segment>,
-    pub fps: Vec<Segment>,
-    pub bitrate_mode: Vec<Segment>,
-    pub bitrate_slider: Rect,
-    pub quality: Vec<Segment>,
-    pub encoder: Vec<Segment>,
-    pub hotkey: Rect,
-    pub monitor: Rect,
-    pub audio_slider: Rect,
-    pub buffer_slider: Rect,
-    pub toast_mode: Vec<Segment>,
-    pub cursor_mode: Vec<Segment>,
-    pub autostart_mode: Vec<Segment>,
-    pub message: Rect,
+    pub nav: Vec<(Section, Rect)>,
+    pub version: Rect,
+    pub content: Rect,
+    pub widgets: Vec<Widget>,
+    pub max_scroll: f32,
+    pub scrollbar: Option<(Rect, Rect)>,
+    /// Vertical offset applied to all widget rects (scroll).
+    pub scroll: f32,
 }
 
 pub struct Layout {
     pub scale: f32,
     pub main: MainLayout,
-    pub adv: AdvLayout,
-    pub menu: Option<MenuLayout>,
     pub player: PlayerLayout,
-    pub version: Rect,
-    pub quit: Rect,
+    pub settings: SettingsLayout,
 }
 
-const CLIP_MIN: u32 = crate::config::MIN_CLIP_SECONDS;
-const CLIP_MAX: u32 = crate::config::MAX_CLIP_SECONDS;
-
-fn segments(
-    s: f32,
-    x: f32,
-    y: f32,
-    h: f32,
-    item_w: f32,
-    gap: f32,
-    items: &[(&'static str, &'static str)],
-) -> Vec<Segment> {
-    items
-        .iter()
-        .enumerate()
-        .map(|(i, (value, label))| Segment {
-            rect: Rect::new(x + (i as f32) * (item_w + gap) * s, y, item_w * s, h * s),
-            value,
-            label,
-        })
-        .collect()
+pub fn sort_label(o: SortOrder) -> &'static str {
+    match o {
+        SortOrder::Newest => "Newest",
+        SortOrder::Oldest => "Oldest",
+        SortOrder::Largest => "Largest",
+        SortOrder::Name => "Name",
+    }
 }
 
-pub fn compute(app: &App) -> Layout {
+pub fn filter_label(f: Filter) -> &'static str {
+    match f {
+        Filter::All => "All",
+        Filter::Favorites => "Favorites",
+        Filter::Clips => "Clips",
+        Filter::Screenshots => "Screenshots",
+        Filter::Long => "Long Recordings",
+    }
+}
+
+pub fn section_title(sec: Section) -> &'static str {
+    match sec {
+        Section::Recording => "Recording",
+        Section::Storage => "Storage",
+        Section::App => "App",
+    }
+}
+
+fn px(v: f32, s: f32) -> f32 {
+    v * s
+}
+
+pub fn compute(app: &super::App) -> Layout {
     let s = app.scale.max(1.0);
     let w = app.client_w.max(1.0);
     let h = app.client_h.max(1.0);
-    let px = |v: f32| v * s;
-    let right = w - px(28.0);
+    let main = compute_main(app, s, w, h);
+    let player = compute_player(s, w, h);
+    let settings = compute_settings(app, s, w, h);
+    Layout {
+        scale: s,
+        main,
+        player,
+        settings,
+    }
+}
 
-    // ---------------- Hauptansicht ----------------
-    let clip_slider_hit = |y: f32| Rect::new(px(28.0), px(y), px(504.0), px(26.0));
+fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
+    let side_w = px(190.0, s);
+    let sidebar = Rect::new(0.0, 0.0, side_w, h);
+    let logo = Rect::new(px(16.0, s), px(12.0, s), side_w - px(32.0, s), px(32.0, s));
+    let nav_library = Rect::new(px(10.0, s), px(58.0, s), side_w - px(20.0, s), px(36.0, s));
+    let nav_favorites = Rect::new(px(10.0, s), px(98.0, s), side_w - px(20.0, s), px(36.0, s));
+    let gear = Rect::new(px(10.0, s), h - px(46.0, s), side_w - px(20.0, s), px(36.0, s));
+    let version = Rect::new(px(18.0, s), h - px(74.0, s), side_w - px(36.0, s), px(22.0, s));
+    let storage = Rect::new(px(16.0, s), h - px(126.0, s), side_w - px(32.0, s), px(48.0, s));
 
-    let auto_bottom = px(440.0);
-    let footer_y = h - px(28.0);
-    let gallery_top = px(478.0);
-    let gallery_bottom = (footer_y - px(10.0)).max(gallery_top + px(40.0));
-    let gallery_area = Rect::new(px(28.0), gallery_top, px(504.0), (gallery_bottom - gallery_top).max(1.0));
+    let cx = side_w + px(22.0, s);
+    let cw = (w - cx - px(22.0, s)).max(px(200.0, s));
+    let content = Rect::new(cx, px(18.0, s), cw, h - px(36.0, s));
 
-    let row_h = px(70.0);
-    let row_step = px(76.0);
-    let n = app.clips.len();
-    let content_h = if n == 0 { 0.0 } else { n as f32 * row_step - px(6.0) };
-    let max_scroll = (content_h - gallery_area.h).max(0.0);
-    let scroll = app.gallery_scroll.clamp(0.0, max_scroll);
+    // Recorder panel
+    let panel = Rect::new(content.x, content.y, content.w, px(136.0, s));
+    let pad = px(16.0, s);
+    let big_w = px(230.0, s);
+    let left_w = (panel.w - 2.0 * pad - big_w - px(16.0, s)).max(px(120.0, s));
+    let auto_button = Rect::new(panel.right() - pad - px(112.0, s), panel.y + px(12.0, s), px(112.0, s), px(30.0, s));
+    let big_clip = Rect::new(panel.right() - pad - big_w, panel.y + px(52.0, s), big_w, px(70.0, s));
+    let status = Rect::new(panel.x + pad, panel.y + px(12.0, s), left_w, px(26.0, s));
+    let message = Rect::new(panel.x + pad, panel.y + px(38.0, s), left_w, px(18.0, s));
+    let mic_label = Rect::new(panel.x + pad, panel.y + px(60.0, s), px(30.0, s), px(16.0, s));
+    let mic_bar = Rect::new(panel.x + pad + px(36.0, s), panel.y + px(65.0, s), px(120.0, s), px(6.0, s));
+    let qy = panel.y + px(88.0, s);
+    let qh = px(32.0, s);
+    let quick_clip = Rect::new(panel.x + pad, qy, px(74.0, s), qh);
+    let quick_long = Rect::new(quick_clip.right() + px(8.0, s), qy, px(124.0, s), qh);
+    let quick_shot = Rect::new(quick_long.right() + px(8.0, s), qy, px(100.0, s), qh);
 
-    let mut rows = Vec::with_capacity(n);
-    for i in 0..n {
-        let y = gallery_top - scroll + i as f32 * row_step;
-        let rect = Rect::new(px(28.0), y, px(504.0), row_h);
-        let thumb = Rect::new(rect.x + px(8.0), rect.y + px(8.0), px(96.0), px(54.0));
-        let btn_y = rect.y + px(45.0);
-        rows.push(ClipRowLayout {
-            index: i,
-            rect,
-            thumb,
-            play: Rect::new(px(144.0), btn_y, px(40.0), px(20.0)),
-            explorer: Rect::new(px(190.0), btn_y, px(120.0), px(20.0)),
-            delete: Rect::new(px(316.0), btn_y, px(70.0), px(20.0)),
-            confirm_yes: Rect::new(px(144.0), btn_y, px(118.0), px(20.0)),
-            confirm_no: Rect::new(px(270.0), btn_y, px(78.0), px(20.0)),
-            star: Rect::new(rect.right() - px(40.0), rect.y + px(7.0), px(30.0), px(26.0)),
-        });
+    // Gallery header
+    let hy = panel.bottom() + px(16.0, s);
+    let hh = px(32.0, s);
+    let search = Rect::new(content.x, hy, px(210.0, s), hh);
+    let sort = Rect::new(content.right() - px(128.0, s), hy, px(128.0, s), hh);
+    let mut filters: Vec<(Filter, Rect)> = Vec::new();
+    let mut fx = search.right() + px(10.0, s);
+    for f in [
+        Filter::All,
+        Filter::Favorites,
+        Filter::Clips,
+        Filter::Screenshots,
+        Filter::Long,
+    ] {
+        let label = filter_label(f);
+        let fw = px(22.0, s) + label.chars().count() as f32 * px(6.3, s);
+        let r = Rect::new(fx, hy, fw, hh);
+        if r.right() > sort.x - px(6.0, s) && !filters.is_empty() {
+            // Not enough room: stop adding pills (min window width prevents this).
+            break;
+        }
+        filters.push((f, r));
+        fx += fw + px(6.0, s);
     }
 
+    // Cards grid
+    let gap = px(14.0, s);
+    let cards_area = Rect::new(
+        content.x,
+        hy + hh + px(12.0, s),
+        content.w,
+        (h - px(18.0, s) - (hy + hh + px(12.0, s))).max(px(60.0, s)),
+    );
+    let min_card = px(226.0, s);
+    let cols = (((cards_area.w + gap) / (min_card + gap)).floor() as usize).max(1);
+    let card_w = ((cards_area.w - gap * (cols as f32 - 1.0)) / cols as f32).max(px(80.0, s));
+    let thumb_h = card_w * 9.0 / 16.0;
+    let card_h = thumb_h + px(48.0, s);
+    let n = app.shown.len();
+    let rows = n.div_ceil(cols.max(1));
+    let content_h = if n == 0 {
+        0.0
+    } else {
+        rows as f32 * (card_h + gap) - gap
+    };
+    let max_scroll = (content_h - cards_area.h).max(0.0);
+    let scroll = app.gallery_scroll.clamp(0.0, max_scroll);
+    let mut cards = Vec::with_capacity(n);
+    for (pos, &index) in app.shown.iter().enumerate() {
+        let col = pos % cols;
+        let row = pos / cols;
+        let x = cards_area.x + col as f32 * (card_w + gap);
+        let y = cards_area.y - scroll + row as f32 * (card_h + gap);
+        let rect = Rect::new(x, y, card_w, card_h);
+        let thumb = Rect::new(x, y, card_w, thumb_h);
+        let star = Rect::new(thumb.right() - px(34.0, s), thumb.y + px(8.0, s), px(26.0, s), px(24.0, s));
+        cards.push(Card {
+            index,
+            rect,
+            thumb,
+            star,
+        });
+    }
     let scrollbar = if max_scroll > 0.5 {
-        let track = Rect::new(w - px(22.0), gallery_top, px(3.0), gallery_area.h);
-        let thumb_h = ((gallery_area.h / content_h) * track.h).max(px(22.0)).min(track.h);
+        let track = Rect::new(w - px(10.0, s), cards_area.y, px(3.0, s), cards_area.h);
+        let thumb_h = ((cards_area.h / content_h) * track.h).max(px(24.0, s)).min(track.h);
         let thumb_y = track.y + (scroll / max_scroll) * (track.h - thumb_h);
         Some((track, Rect::new(track.x, thumb_y, track.w, thumb_h)))
     } else {
         None
     };
 
-    let main = MainLayout {
-        logo: Rect::new(px(28.0), px(15.0), px(120.0), px(28.0)),
-        gear: Rect::new(px(500.0), px(13.0), px(34.0), px(30.0)),
-        status: Rect::new(px(226.0), px(15.0), px(264.0), px(28.0)),
-        subline: Rect::new(px(28.0), px(42.0), px(504.0), px(18.0)),
-        clip_button: Rect::new(px(28.0), px(68.0), px(504.0), px(54.0)),
-        message: Rect::new(px(28.0), px(130.0), px(504.0), px(18.0)),
-        clip_label: Rect::new(px(28.0), px(160.0), px(300.0), px(18.0)),
-        clip_value: Rect::new(right - px(90.0), px(160.0), px(90.0), px(18.0)),
-        clip_slider: clip_slider_hit(178.0),
-        save_label: Rect::new(px(28.0), px(214.0), px(220.0), px(18.0)),
-        change_dir: Rect::new(right - px(140.0), px(211.0), px(48.0), px(24.0)),
-        open_folder: Rect::new(right - px(86.0), px(211.0), px(86.0), px(24.0)),
-        path: Rect::new(px(28.0), px(233.0), px(504.0), px(18.0)),
-        sys_label: Rect::new(px(28.0), px(260.0), px(300.0), px(18.0)),
-        sys_value: Rect::new(right - px(90.0), px(260.0), px(90.0), px(18.0)),
-        sys_slider: clip_slider_hit(278.0),
-        mic_label: Rect::new(px(28.0), px(308.0), px(120.0), px(28.0)),
-        mic_dropdown: Rect::new(right - px(212.0), px(308.0), px(212.0), px(28.0)),
-        micvol_label: Rect::new(px(28.0), px(346.0), px(300.0), px(18.0)),
-        micvol_value: Rect::new(right - px(90.0), px(346.0), px(90.0), px(18.0)),
-        mic_slider: clip_slider_hit(364.0),
-        auto_button: Rect::new(px(28.0), px(398.0), px(118.0), px(30.0)),
-        auto_summary: Rect::new(px(158.0), px(394.0), (w - px(28.0)) - px(158.0), px(38.0)),
-        gallery_title: Rect::new(px(28.0), px(449.0), px(300.0), px(20.0)),
-        gallery_count: Rect::new(right - px(100.0), px(449.0), px(100.0), px(20.0)),
-        gallery_area,
-        scrollbar,
-        rows,
-        max_scroll,
-    };
-    let _ = auto_bottom;
-
-    // ---------------- Erweitert ----------------
-    let cx = px(214.0);
-    let cy = |y: f32| y * s;
-
-    let adv = AdvLayout {
-        back: Rect::new(right - px(72.0), px(15.0), px(72.0), px(26.0)),
-        resolution: segments(
-            s,
-            cx,
-            cy(64.0),
-            28.0,
-            61.0,
-            2.0,
-            &[
-                ("source", "Quelle"),
-                ("1440p", "1440p"),
-                ("1080p", "1080p"),
-                ("720p", "720p"),
-                ("480p", "480p"),
-            ],
-        ),
-        fps: segments(
-            s,
-            cx,
-            cy(102.0),
-            28.0,
-            70.0,
-            4.0,
-            &[("30", "30 fps"), ("60", "60 fps")],
-        ),
-        bitrate_mode: segments(
-            s,
-            cx,
-            cy(138.0),
-            26.0,
-            84.0,
-            4.0,
-            &[("auto", "Automatisch"), ("manual", "Manuell")],
-        ),
-        bitrate_slider: Rect::new(px(28.0), cy(170.0), px(504.0), px(26.0)),
-        quality: segments(
-            s,
-            cx,
-            cy(206.0),
-            28.0,
-            76.0,
-            4.0,
-            &[
-                ("low", "Niedrig"),
-                ("medium", "Mittel"),
-                ("high", "Hoch"),
-                ("ultra", "Ultra"),
-            ],
-        ),
-        encoder: segments(
-            s,
-            cx,
-            cy(242.0),
-            28.0,
-            102.0,
-            4.0,
-            &[
-                ("auto", "Auto"),
-                ("hardware", "Hardware"),
-                ("software", "Software"),
-            ],
-        ),
-        hotkey: Rect::new(px(214.0), cy(278.0), px(318.0), px(30.0)),
-        monitor: Rect::new(px(214.0), cy(318.0), px(318.0), px(28.0)),
-        audio_slider: Rect::new(px(28.0), cy(366.0), px(504.0), px(26.0)),
-        buffer_slider: Rect::new(px(28.0), cy(422.0), px(504.0), px(26.0)),
-        toast_mode: segments(
-            s,
-            cx,
-            cy(462.0),
-            28.0,
-            60.0,
-            4.0,
-            &[("on", "Ein"), ("off", "Aus")],
-        ),
-        cursor_mode: segments(
-            s,
-            cx,
-            cy(498.0),
-            28.0,
-            60.0,
-            4.0,
-            &[("on", "Ein"), ("off", "Aus")],
-        ),
-        autostart_mode: segments(
-            s,
-            cx,
-            cy(534.0),
-            28.0,
-            60.0,
-            4.0,
-            &[("on", "Ein"), ("off", "Aus")],
-        ),
-        message: Rect::new(px(28.0), cy(576.0), px(504.0), px(38.0)),
-    };
-
-    // ---------------- Settings-Menue ----------------
-    let menu = if app.settings_open {
-        let item_h = px(32.0);
-        let panel_w = px(296.0);
-        let panel_x = w - px(24.0) - panel_w;
-        let panel_y = px(48.0);
-        let pad = px(6.0);
-        let rows: [(&'static str, MenuAction, String); 11] = [
-            ("Mikrofon", MenuAction::Microphone, app.microphone_label()),
-            ("Monitor", MenuAction::Monitor, app.selected_monitor_short()),
-            ("Speicherort", MenuAction::SaveDir, String::new()),
-            ("Toast", MenuAction::Toast, toast_position_label(&app.config).to_string()),
-            ("Hotkeys", MenuAction::Hotkeys, app.hotkeys_short()),
-            ("Clip-Längen", MenuAction::ClipLengths, app.clip_lengths_short()),
-            ("Spiel-Erkennung", MenuAction::GameMode, game_mode_label(&app.config.game_mode).to_string()),
-            ("Audio-Apps", MenuAction::AudioApps, app.audio_apps_short()),
-            ("Qualität", MenuAction::Quality, quality_label(&app.config.quality).to_string()),
-            ("Sortierung", MenuAction::Sort, sort_label(app.sort_order).to_string()),
-            ("Advanced Mode", MenuAction::Advanced, String::new()),
+    // Context menu (right click on a card)
+    let ctx = app.ctx_menu.as_ref().map(|m| {
+        let item_h = px(30.0, s);
+        let panel_w = px(150.0, s);
+        let panel_h = 4.0 * item_h + px(8.0, s);
+        let mx = m.x;
+        let my = m.y;
+        let px0 = mx.clamp(px(6.0, s), (w - panel_w - px(6.0, s)).max(px(6.0, s)));
+        let py0 = my.clamp(px(6.0, s), (h - panel_h - px(6.0, s)).max(px(6.0, s)));
+        let panel = Rect::new(px0, py0, panel_w, panel_h);
+        let entries: [(&'static str, CtxAct); 4] = [
+            ("Play", CtxAct::Play),
+            ("Open folder", CtxAct::Folder),
+            ("Rename", CtxAct::Rename),
+            ("Delete", CtxAct::Delete),
         ];
-        let sep_gap = px(9.0);
-        let n = rows.len();
-        let panel_h = pad * 2.0 + n as f32 * item_h + px(32.0) + sep_gap;
-        let panel = Rect::new(panel_x, panel_y, panel_w, panel_h);
-        let mut items = Vec::with_capacity(n);
-        let mut y = panel_y + pad;
-        let mut separator_y = 0.0;
-        for (label, action, value) in rows.into_iter() {
-            if action == MenuAction::Advanced {
-                separator_y = y + sep_gap * 0.5;
-                y += sep_gap;
-            }
-            items.push(MenuEntry {
-                rect: Rect::new(panel_x + pad, y, panel_w - pad * 2.0, item_h),
-                action,
-                label,
-                value,
-            });
-            y += item_h;
-        }
-        Some(MenuLayout {
-            panel,
-            items,
-            separator_y,
-        })
-    } else {
-        None
-    };
+        let items = entries
+            .iter()
+            .enumerate()
+            .map(|(i, (label, act))| {
+                (
+                    *label,
+                    *act,
+                    Rect::new(
+                        panel.x + px(4.0, s),
+                        panel.y + px(4.0, s) + i as f32 * item_h,
+                        panel.w - px(8.0, s),
+                        item_h - px(2.0, s),
+                    ),
+                )
+            })
+            .collect();
+        CtxLayout { panel, items }
+    });
 
-    // ---------------- Abspielansicht ----------------
-    let pm = px(20.0);
-    let ctrl_y = h - px(68.0);
-    let ctrl_h = px(36.0);
-    let mute = Rect::new(w - pm - px(92.0), ctrl_y, px(92.0), ctrl_h);
-    let time = Rect::new(mute.x - px(8.0) - px(116.0), ctrl_y, px(116.0), ctrl_h);
-    let play = Rect::new(pm, ctrl_y, ctrl_h, ctrl_h);
-    let timeline = Rect::new(
-        play.right() + px(8.0),
-        ctrl_y,
-        (time.x - px(8.0) - (play.right() + px(8.0))).max(10.0),
-        ctrl_h,
-    );
-    let player = PlayerLayout {
-        back: Rect::new(pm, px(14.0), px(86.0), px(28.0)),
-        title: Rect::new(px(112.0), px(14.0), (w - px(112.0) - pm).max(10.0), px(28.0)),
-        video: Rect::new(
-            pm,
-            px(52.0),
-            (w - 2.0 * pm).max(10.0),
-            (ctrl_y - px(12.0) - px(52.0)).max(10.0),
-        ),
-        play,
-        timeline,
-        time,
-        mute,
-    };
+    let rename = app.rename.as_ref().map(|_| {
+        let pw = px(420.0, s).min(w - px(40.0, s));
+        let ph = px(132.0, s);
+        let panel = Rect::new(((w - pw) * 0.5).max(0.0), ((h - ph) * 0.5).max(0.0), pw, ph);
+        let input = Rect::new(panel.x + px(18.0, s), panel.y + px(48.0, s), panel.w - px(36.0, s), px(32.0, s));
+        let ok = Rect::new(input.right() - px(160.0, s), panel.y + px(90.0, s), px(76.0, s), px(28.0, s));
+        let cancel = Rect::new(input.right() - px(78.0, s), panel.y + px(90.0, s), px(78.0, s), px(28.0, s));
+        ModalLayout { panel, input, ok, cancel }
+    });
 
-    let version = Rect::new(px(28.0), footer_y, px(60.0), px(22.0));
-    let quit = Rect::new(right - px(66.0), footer_y, px(66.0), px(22.0));
-
-    Layout {
-        scale: s,
-        main,
-        adv,
-        menu,
-        player,
+    MainLayout {
+        sidebar,
+        logo,
+        nav_library,
+        nav_favorites,
+        storage,
         version,
-        quit,
+        gear,
+        content,
+        panel,
+        status,
+        message,
+        mic_label,
+        mic_bar,
+        quick_clip,
+        quick_long,
+        quick_shot,
+        auto_button,
+        big_clip,
+        search,
+        filters,
+        sort,
+        cards_area,
+        cards,
+        max_scroll,
+        scrollbar,
+        ctx,
+        rename,
     }
 }
 
-/// Hilfsfunktion: Slider-Wert 0..1 aus der Mausposition (mit Knopf-Einstand).
-pub fn slider_fraction(rect: Rect, scale: f32, mx: f32) -> f32 {
-    let inset = 8.0 * scale;
-    let usable = (rect.w - 2.0 * inset).max(1.0);
-    ((mx - (rect.x + inset)) / usable).clamp(0.0, 1.0)
+fn compute_player(s: f32, w: f32, h: f32) -> PlayerLayout {
+    let pad = px(20.0, s);
+    let top = px(14.0, s);
+    let back = Rect::new(pad, top, px(92.0, s), px(30.0, s));
+    let delete = Rect::new(w - pad - px(76.0, s), top, px(76.0, s), px(30.0, s));
+    let folder = Rect::new(delete.x - px(8.0, s) - px(104.0, s), top, px(104.0, s), px(30.0, s));
+    let star = Rect::new(folder.x - px(6.0, s) - px(34.0, s), top, px(34.0, s), px(30.0, s));
+    let title = Rect::new(back.right() + px(12.0, s), top, (star.x - px(10.0, s) - (back.right() + px(12.0, s))).max(10.0), px(30.0, s));
+
+    let ctrl_h = px(38.0, s);
+    let ctrl_y = h - pad - ctrl_h;
+    let play = Rect::new(pad, ctrl_y, px(84.0, s), ctrl_h);
+    let minus5 = Rect::new(play.right() + px(8.0, s), ctrl_y, px(52.0, s), ctrl_h);
+    let plus5 = Rect::new(minus5.right() + px(6.0, s), ctrl_y, px(52.0, s), ctrl_h);
+    let mute = Rect::new(w - pad - px(96.0, s), ctrl_y, px(96.0, s), ctrl_h);
+    let time = Rect::new(mute.x - px(8.0, s) - px(112.0, s), ctrl_y, px(112.0, s), ctrl_h);
+    let timeline = Rect::new(
+        plus5.right() + px(10.0, s),
+        ctrl_y,
+        (time.x - px(8.0, s) - (plus5.right() + px(10.0, s))).max(px(20.0, s)),
+        ctrl_h,
+    );
+    let video = Rect::new(
+        pad,
+        top + px(30.0, s) + px(12.0, s),
+        (w - 2.0 * pad).max(10.0),
+        (ctrl_y - px(12.0, s) - (top + px(42.0, s))).max(10.0),
+    );
+    PlayerLayout {
+        back,
+        title,
+        star,
+        folder,
+        delete,
+        video,
+        play,
+        minus5,
+        plus5,
+        timeline,
+        time,
+        mute,
+    }
 }
 
-/// Position des Slider-Knopfs fuer einen Wert 0..1.
-pub fn slider_knob_x(rect: Rect, scale: f32, frac: f32) -> f32 {
-    let inset = 8.0 * scale;
-    rect.x + inset + frac.clamp(0.0, 1.0) * (rect.w - 2.0 * inset).max(1.0)
+fn compute_settings(app: &super::App, s: f32, w: f32, h: f32) -> SettingsLayout {
+    let side_w = px(190.0, s);
+    let sidebar = Rect::new(0.0, 0.0, side_w, h);
+    let logo = Rect::new(px(16.0, s), px(12.0, s), side_w - px(32.0, s), px(32.0, s));
+    let back = Rect::new(px(10.0, s), px(56.0, s), side_w - px(20.0, s), px(34.0, s));
+    let version = Rect::new(px(18.0, s), h - px(34.0, s), side_w - px(36.0, s), px(22.0, s));
+    let mut nav = Vec::new();
+    for (i, sec) in [Section::Recording, Section::Storage, Section::App].into_iter().enumerate() {
+        nav.push((
+            sec,
+            Rect::new(
+                px(10.0, s),
+                px(104.0, s) + i as f32 * px(40.0, s),
+                side_w - px(20.0, s),
+                px(34.0, s),
+            ),
+        ));
+    }
+    let cx = side_w + px(24.0, s);
+    let cw = (w - cx - px(24.0, s)).max(px(240.0, s));
+    let content = Rect::new(cx, px(16.0, s), cw, h - px(32.0, s));
+    let top = content.y + px(44.0, s); // below the page heading
+    let mut b = Builder::new(app, s, content.x, content.w, top);
+    b.section_start();
+    build_section(&mut b, app);
+    let total_h = b.y - top;
+    let view_h = (h - px(28.0, s) - top).max(px(40.0, s));
+    let max_scroll = (total_h - view_h + px(16.0, s)).max(0.0);
+    let idx = match app.settings_section {
+        Section::Recording => 0,
+        Section::Storage => 1,
+        Section::App => 2,
+    };
+    let scroll = app.settings_scroll[idx].clamp(0.0, max_scroll);
+    let mut widgets = b.widgets;
+    for wd in &mut widgets {
+        wd.rect.y -= scroll;
+    }
+    let area = Rect::new(cx, top, cw, view_h);
+    let scrollbar = if max_scroll > 0.5 {
+        let track = Rect::new(w - px(10.0, s), area.y, px(3.0, s), area.h);
+        let thumb_h = ((area.h / (total_h + px(16.0, s))) * track.h)
+            .max(px(24.0, s))
+            .min(track.h);
+        let thumb_y = track.y + (scroll / max_scroll) * (track.h - thumb_h);
+        Some((track, Rect::new(track.x, thumb_y, track.w, thumb_h)))
+    } else {
+        None
+    };
+    SettingsLayout {
+        sidebar,
+        logo,
+        back,
+        nav,
+        version,
+        content: Rect::new(cx, top, cw, view_h),
+        widgets,
+        max_scroll,
+        scrollbar,
+        scroll,
+    }
+}
+
+// ----------------------------------------------------------------------
+// Settings widget builder
+// ----------------------------------------------------------------------
+
+struct Builder<'a> {
+    app: &'a super::App,
+    s: f32,
+    x: f32,
+    w: f32,
+    y: f32,
+    widgets: Vec<Widget>,
+}
+
+impl<'a> Builder<'a> {
+    fn new(app: &'a super::App, s: f32, x: f32, w: f32, top: f32) -> Self {
+        Self {
+            app,
+            s,
+            x,
+            w,
+            y: top,
+            widgets: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, kind: WKind, label: &str, value: &str, active: &str, act: Option<Act>, h: f32) {
+        let rect = Rect::new(self.x, self.y, self.w, px(h, self.s));
+        self.y += px(h, self.s);
+        self.widgets.push(Widget {
+            rect,
+            kind,
+            label: label.to_string(),
+            value: value.to_string(),
+            active: active.to_string(),
+            act,
+            row: 0,
+        });
+    }
+
+    fn push_row(&mut self, mut w: Widget, row: usize) {
+        w.row = row;
+        self.widgets.push(w);
+    }
+
+    fn gap(&mut self, h: f32) {
+        self.y += px(h, self.s);
+    }
+
+    fn heading(&mut self, t: &str) {
+        self.gap(8.0);
+        self.push(WKind::Heading, t, "", "", None, 38.0);
+    }
+
+    fn sub(&mut self, t: &str, hint: &str) {
+        self.gap(6.0);
+        self.push(WKind::Sub, t, "", "", None, 26.0);
+        if !hint.is_empty() {
+            self.push(WKind::Text, hint, "", "", None, 20.0);
+        }
+    }
+
+    fn text(&mut self, t: &str) {
+        self.push(WKind::Text, t, "", "", None, 22.0);
+    }
+
+    fn divider(&mut self) {
+        self.gap(6.0);
+        self.push(WKind::Divider, "", "", "", None, 14.0);
+    }
+
+    fn toggle(&mut self, label: &str, on: bool, act: Act) {
+        self.push(
+            WKind::Toggle,
+            label,
+            if on { "on" } else { "off" },
+            if on { "on" } else { "off" },
+            Some(act),
+            40.0,
+        );
+    }
+
+    fn segs(&mut self, label: &str, options: Vec<(&'static str, &'static str)>, active: &str, key: &'static str) {
+        let h = if label.is_empty() { 36.0 } else { 56.0 };
+        self.push(WKind::Segs(options), label, "", active, Some(Act::SetKey(key, None)), h);
+        self.gap(4.0);
+    }
+
+    fn segs_row(&mut self, label: &str, options: Vec<(&'static str, &'static str)>, active: &str, key: &'static str, row: usize) {
+        let h = if label.is_empty() { 36.0 } else { 56.0 };
+        let rect = Rect::new(self.x, self.y, self.w, px(h, self.s));
+        self.y += px(h, self.s);
+        self.push_row(
+            Widget {
+                rect,
+                kind: WKind::Segs(options),
+                label: label.to_string(),
+                value: String::new(),
+                active: active.to_string(),
+                act: Some(Act::SetRow(key, row)),
+                row,
+            },
+            row,
+        );
+        self.gap(4.0);
+    }
+
+    fn dropdown(&mut self, label: &str, value: &str, act: Act) {
+        self.push(WKind::Dropdown, label, value, "", Some(act), 42.0);
+    }
+
+    fn slider(&mut self, label: &str, value: &str, frac: f32, enabled: bool, id: SliderId) {
+        self.push(
+            WKind::Slider { frac, enabled },
+            label,
+            value,
+            "",
+            Some(Act::Slider(id)),
+            50.0,
+        );
+        self.gap(2.0);
+    }
+
+    fn hotkey(&mut self, label: &str, key: &str, capturing: bool, target: HotkeyTarget) {
+        let text = if capturing { "Press a key… (Esc cancels)".to_string() } else { key.to_string() };
+        self.push(
+            WKind::Hotkey { key: text, capturing },
+            label,
+            "",
+            "",
+            Some(Act::Hotkey(target)),
+            42.0,
+        );
+    }
+
+    fn button(&mut self, label: &str, primary: bool, act: Act) {
+        self.push(WKind::Button { primary }, label, "", "", Some(act), 40.0);
+    }
+
+    fn meter(&mut self, label: &str, level: f32) {
+        self.push(WKind::Meter { level }, label, "", "", None, 30.0);
+    }
+
+    fn section_start(&mut self) {}
+}
+
+fn build_section(b: &mut Builder, app: &super::App) {
+    match b.app.settings_section {
+        Section::Recording => build_recording(b, app),
+        Section::Storage => build_storage(b, app),
+        Section::App => build_app(b, app),
+    }
+}
+
+fn build_recording(b: &mut Builder, app: &super::App) {
+    let c = &app.config;
+    let s = b.s;
+
+    b.heading("Recording");
+
+    // ---------------- Clip settings ----------------
+    b.sub("Clip settings", "Clip hotkeys and lengths, screenshots and game detection");
+    b.toggle(
+        "Capture clips",
+        c.clips_enabled,
+        Act::SetKey("clips_enabled", None),
+    );
+    b.hotkey(
+        "Clip 1 hotkey",
+        &c.hotkey,
+        app.hotkey_target == Some(HotkeyTarget::Main),
+        HotkeyTarget::Main,
+    );
+    b.slider(
+        "Clip 1 length",
+        &format!("{} s", c.clip_seconds),
+        frac_u32(c.clip_seconds, crate::config::MIN_CLIP_SECONDS, crate::config::MAX_CLIP_SECONDS),
+        true,
+        SliderId::MainClip,
+    );
+    for (i, e) in c.extra_hotkeys.iter().enumerate() {
+        b.hotkey(
+            &format!("Clip {} hotkey", i + 2),
+            &e.key,
+            app.hotkey_target == Some(HotkeyTarget::Extra(i)),
+            HotkeyTarget::Extra(i),
+        );
+        b.slider(
+            &format!("Clip {} length", i + 2),
+            &format!("{} s", e.seconds),
+            frac_u32(e.seconds, crate::config::MIN_CLIP_SECONDS, crate::config::MAX_CLIP_SECONDS),
+            true,
+            SliderId::ExtraClip(i),
+        );
+        b.button("Remove this clip hotkey", false, Act::RemoveExtraHotkey(i));
+    }
+    if c.extra_hotkeys.len() < 3 {
+        b.button("Add clip hotkey", false, Act::AddExtraHotkey);
+    }
+    b.divider();
+    b.hotkey(
+        "Long recording hotkey",
+        &c.long_hotkey,
+        app.hotkey_target == Some(HotkeyTarget::Long),
+        HotkeyTarget::Long,
+    );
+    b.hotkey(
+        "Bookmark hotkey",
+        &c.bookmark_hotkey,
+        app.hotkey_target == Some(HotkeyTarget::Bookmark),
+        HotkeyTarget::Bookmark,
+    );
+    b.hotkey(
+        "Screenshot hotkey",
+        &c.screenshot_hotkey,
+        app.hotkey_target == Some(HotkeyTarget::Screenshot),
+        HotkeyTarget::Screenshot,
+    );
+    b.toggle(
+        "Game detection",
+        c.game_detection,
+        Act::SetKey("game_detection", None),
+    );
+
+    // ---------------- Recorder ----------------
+    b.sub("Recorder", "When the recorder captures");
+    b.segs(
+        "Recording mode",
+        vec![
+            ("always", "Always"),
+            ("games", "Only in games"),
+            ("toggle", "Hotkey on/off"),
+        ],
+        &c.game_mode,
+        "game_mode",
+    );
+    if c.game_mode == "toggle" {
+        b.hotkey(
+            "Toggle recording hotkey",
+            &c.game_toggle_hotkey,
+            app.hotkey_target == Some(HotkeyTarget::GameToggle),
+            HotkeyTarget::GameToggle,
+        );
+    }
+
+    // ---------------- Quality ----------------
+    b.sub("Quality", "Presets or custom resolution, frame rate, bitrate and encoder");
+    let qp = c.quality_preset();
+    b.segs(
+        "Preset",
+        vec![
+            ("low", "Low 360p"),
+            ("standard", "Standard 720p"),
+            ("high", "High 1080p"),
+            ("ultra", "Ultra 1440p"),
+            ("custom", "Custom"),
+        ],
+        qp,
+        "quality_preset",
+    );
+    if qp == "custom" {
+        let res_label = if c.resolution == "source" { "Source".to_string() } else { c.resolution.clone() };
+        b.dropdown("Resolution", &res_label, Act::Popup(PopupKind::Resolution));
+        b.segs(
+            "Frame rate",
+            vec![("24", "24"), ("30", "30"), ("60", "60"), ("120", "120")],
+            &c.fps.to_string(),
+            "fps",
+        );
+        let auto_bps = {
+            let (mw, mh) = app.selected_monitor_size();
+            let mut tmp = c.clone();
+            tmp.bitrate_mbps = None;
+            let target = tmp.target_dimensions(mw, mh);
+            tmp.bitrate_bps(target.width, target.height)
+        };
+        let (bitrate_text, frac, enabled) = match c.bitrate_mbps {
+            Some(m) => (format!("{m} Mbit/s"), frac_u32(m, 1, 40), true),
+            None => (format!("Auto · {:.1} Mbit/s", auto_bps as f64 / 1_000_000.0), ((auto_bps as f64 / 1_000_000.0 - 1.0) / 39.0) as f32, false),
+        };
+        b.slider("Bitrate", &bitrate_text, frac.clamp(0.0, 1.0), enabled, SliderId::Bitrate);
+        b.button("Bitrate: Auto", !enabled, Act::SetKey("bitrate_auto", None));
+        let enc = if c.encoder == "software" { "cpu" } else { "gpu" };
+        b.segs(
+            "Encoder",
+            vec![("gpu", "GPU"), ("cpu", "CPU")],
+            enc,
+            "encoder",
+        );
+    } else {
+        b.text(&format!(
+            "{} · {} fps · {} kbit/s",
+            if c.resolution == "source" { "Source".to_string() } else { c.resolution.clone() },
+            c.fps,
+            {
+                let (mw, mh) = app.selected_monitor_size();
+                let target = c.target_dimensions(mw, mh);
+                c.bitrate_bps(target.width, target.height) / 1000
+            }
+        ));
+    }
+
+    // ---------------- Audio ----------------
+    b.sub("Audio", "PC audio, app volumes and microphone");
+    b.segs(
+        "PC audio",
+        vec![("all", "All PC audio"), ("apps", "Specific apps")],
+        &c.audio_mode,
+        "audio_mode",
+    );
+    if c.audio_mode == "all" {
+        b.slider(
+            "PC audio volume",
+            &format!("{} %", (c.system_volume * 100.0).round() as u32),
+            c.system_volume / 2.0,
+            true,
+            SliderId::SystemVolume,
+        );
+    } else {
+        if app.audio_apps.is_empty() {
+            b.text("No active audio apps found. Start an app that plays audio.");
+        }
+        let mut names: Vec<String> = app.audio_apps.clone();
+        for a in &c.app_volumes {
+            if !names.iter().any(|n| n.eq_ignore_ascii_case(&a.name)) {
+                names.push(a.name.clone());
+            }
+        }
+        for name in names {
+            let v = c
+                .app_volumes
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(&name))
+                .map(|a| a.volume)
+                .unwrap_or(1.0);
+            b.dropdown(
+                &name,
+                &format!("{} %", (v * 100.0).round() as i32),
+                Act::SetKey("app_volume", Some(name.clone())),
+            );
+        }
+        b.text("Click an app to switch between 100 / 70 / 50 / 35 / 0 / 150 %.");
+    }
+    b.divider();
+    let mic_value = app.mic_selected_value();
+    b.dropdown("Microphone", &app.microphone_label(), Act::Popup(PopupKind::Microphone));
+    let _ = mic_value;
+    b.slider(
+        "Microphone input level",
+        &format!("{} %", (c.microphone_volume * 100.0).round() as u32),
+        c.microphone_volume / 2.0,
+        !app.microphone_is_off(),
+        SliderId::MicVolume,
+    );
+    let test_on = app.mic_test;
+    b.toggle("Mic test (live level)", test_on, Act::SetKey("mic_test", None));
+    if test_on {
+        b.meter("Input level", app.mic_level());
+        b.text("Speak into the microphone: the bar should move.");
+    }
+
+    // ---------------- Monitor ----------------
+    b.sub("Monitor", "Primary monitor, all monitors side by side or a single monitor");
+    b.dropdown(
+        &app.selected_monitor_label(),
+        "Choose monitor",
+        Act::Popup(PopupKind::Monitor),
+    );
+
+    // ---------------- Custom game settings ----------------
+    b.sub("Custom game settings", "Per game: recording mode and own quality");
+    if c.custom_games.is_empty() {
+        b.text("No custom game settings. All games use the settings above.");
+    }
+    for (i, g) in c.custom_games.iter().enumerate() {
+        let _ = s;
+        b.segs_row(
+            &format!("{} · recording mode", g.name),
+            vec![("clips", "Clips"), ("session", "Session"), ("off", "Off")],
+            &g.mode,
+            "game_mode_row",
+            i,
+        );
+        b.segs_row(
+            &format!("{} · quality", g.name),
+            vec![
+                ("default", "Default"),
+                ("low", "Low"),
+                ("standard", "Standard"),
+                ("high", "High"),
+                ("ultra", "Ultra"),
+            ],
+            &g.quality,
+            "game_quality_row",
+            i,
+        );
+        b.button("Remove game", false, Act::RemoveGame(i));
+    }
+    if app.new_game.is_some() || true {
+        let label = match &app.new_game {
+            Some(buf) => format!("Game name: {}_", buf),
+            None => "Add game (process name, e.g. cs2.exe)".to_string(),
+        };
+        b.button(&label, false, Act::Button("add_game"));
+    }
+    b.gap(20.0);
+}
+
+fn build_storage(b: &mut Builder, app: &super::App) {
+    let c = &app.config;
+    b.heading("Storage");
+
+    b.sub("Capture folder", "Where clips and screenshots are saved");
+    b.text(&c.resolved_save_dir().to_string_lossy());
+    let used = app.used_bytes();
+    let drive = app.drive_label();
+    b.text(&format!("Clips: {} · Drive: {}", crate::storage::format_bytes(used), drive));
+    b.button("Change folder", false, Act::Button("change_folder"));
+    b.button("Open folder", false, Act::Button("open_folder"));
+
+    b.sub("Storage limit", "Oldest files are deleted after saving a clip when the limit is reached");
+    let lim = c.storage_limit_gb;
+    let is_preset = crate::config::STORAGE_LIMIT_PRESETS.contains(&lim);
+    b.segs(
+        "Limit",
+        vec![
+            ("0", "No limit"),
+            ("1", "1 GB"),
+            ("5", "5 GB"),
+            ("10", "10 GB"),
+            ("25", "25 GB"),
+            ("50", "50 GB"),
+            ("100", "100 GB"),
+            ("200", "200 GB"),
+        ],
+        &if is_preset { lim.to_string() } else { String::new() },
+        "storage_limit",
+    );
+    b.segs(
+        "Custom limit",
+        vec![("custom", "Custom")],
+        if is_preset { "" } else { "custom" },
+        "storage_limit_custom",
+    );
+    if !is_preset || lim > 200 {
+        b.slider(
+            "Custom limit",
+            &format!("{lim} GB"),
+            (lim.min(500) as f32) / 500.0,
+            true,
+            SliderId::StorageLimit,
+        );
+    }
+    b.toggle(
+        "Only delete long recordings",
+        c.only_delete_long,
+        Act::SetKey("only_delete_long", None),
+    );
+    b.toggle(
+        "Use recycle bin",
+        c.use_recycle_bin,
+        Act::SetKey("use_recycle_bin", None),
+    );
+    b.text("When on, Delete moves files to the Windows recycle bin.");
+    b.gap(20.0);
+}
+
+fn build_app(b: &mut Builder, app: &super::App) {
+    let c = &app.config;
+    b.heading("App");
+
+    b.sub("Sound alerts", "Short quiet sound on clip, bookmark and screenshot");
+    b.toggle("Sound alerts", c.sound_alerts, Act::SetKey("sound_alerts", None));
+
+    b.sub("Overlay", "Small toast when a clip is saved; shown above fullscreen games");
+    b.toggle("Toast", c.toast, Act::SetKey("toast", None));
+    let pos = if c.toast { c.toast_position.as_str() } else { "" };
+    b.segs(
+        "Toast corner",
+        vec![
+            ("top_left", "Top left"),
+            ("top_right", "Top right"),
+            ("bottom_left", "Bottom left"),
+            ("bottom_right", "Bottom right"),
+        ],
+        pos,
+        "toast_pos",
+    );
+
+    b.sub("Windows", "Startup behavior");
+    b.toggle(
+        "Start with Windows",
+        app.autostart,
+        Act::SetKey("autostart", None),
+    );
+    b.toggle(
+        "Start minimized to tray",
+        c.start_minimized,
+        Act::SetKey("start_minimized", None),
+    );
+
+    b.sub("Advanced", "Fine tuning");
+    b.toggle(
+        "Capture mouse cursor",
+        c.capture_cursor,
+        Act::SetKey("capture_cursor", None),
+    );
+    b.segs(
+        "Aspect ratio",
+        vec![
+            ("monitor", "Monitor"),
+            ("16:9", "16:9"),
+            ("16:10", "16:10"),
+            ("4:3", "4:3"),
+        ],
+        &c.aspect_ratio,
+        "aspect_ratio",
+    );
+    b.slider(
+        "Audio bitrate",
+        &format!("{} kbit/s", c.audio_bitrate_kbps),
+        frac_u32(
+            c.audio_bitrate_kbps,
+            crate::config::MIN_AUDIO_BITRATE_KBPS,
+            crate::config::MAX_AUDIO_BITRATE_KBPS,
+        ),
+        true,
+        SliderId::AudioBitrate,
+    );
+    b.slider(
+        "Buffer size (RAM)",
+        &format!("{} MB", c.buffer_mb),
+        frac_u32(c.buffer_mb, crate::config::MIN_BUFFER_MB, crate::config::MAX_BUFFER_MB),
+        true,
+        SliderId::Buffer,
+    );
+    b.button("Open logs folder", false, Act::Button("open_logs"));
+    b.button("Copy log", false, Act::Button("copy_log"));
+
+    b.sub("Help", "Support");
+    b.button("Report a bug", false, Act::Button("report_bug"));
+    b.button("Open logs", false, Act::Button("open_logs"));
+    b.text("Report a bug opens an email to renderdrx@gmail.com.");
+    b.gap(20.0);
 }
 
 pub fn frac_u32(v: u32, min: u32, max: u32) -> f32 {
@@ -468,45 +1029,26 @@ pub fn frac_u32(v: u32, min: u32, max: u32) -> f32 {
     }
 }
 
-pub fn clip_frac(v: u32) -> f32 {
-    frac_u32(v, CLIP_MIN, CLIP_MAX)
+/// Slider value 0..1 from the mouse x position.
+pub fn slider_fraction(rect: Rect, scale: f32, mx: f32) -> f32 {
+    let inset = 8.0 * scale;
+    let usable = (rect.w - 2.0 * inset).max(1.0);
+    ((mx - (rect.x + inset)) / usable).clamp(0.0, 1.0)
 }
 
-/// Kurzer Text fuer die Toast-Einstellung (Menue und Untermenue).
-pub fn toast_position_label(cfg: &crate::config::Config) -> &'static str {
-    if !cfg.toast {
-        return "Aus";
-    }
-    match cfg.toast_position.as_str() {
-        "top_right" => "Rechts oben",
-        "top_left" => "Links oben",
-        "bottom_left" => "Links unten",
-        _ => "Rechts unten",
-    }
+/// Knob x position for a slider value 0..1.
+pub fn slider_knob_x(rect: Rect, scale: f32, frac: f32) -> f32 {
+    let inset = 8.0 * scale;
+    rect.x + inset + frac.clamp(0.0, 1.0) * (rect.w - 2.0 * inset).max(1.0)
 }
 
-pub fn game_mode_label(m: &str) -> &'static str {
-    match m {
-        "games" => "Nur in Spielen",
-        "toggle" => "Hotkey",
-        _ => "Immer",
-    }
-}
-
-pub fn sort_label(o: crate::gallery::SortOrder) -> &'static str {
-    match o {
-        crate::gallery::SortOrder::Newest => "Neueste",
-        crate::gallery::SortOrder::Oldest => "Älteste",
-        crate::gallery::SortOrder::Largest => "Größte",
-        crate::gallery::SortOrder::Name => "Name",
-    }
-}
-
-pub fn quality_label(q: &str) -> &'static str {
-    match q {
-        "low" => "Niedrig",
-        "medium" => "Mittel",
-        "ultra" => "Ultra",
-        _ => "Hoch",
-    }
+ /// Default settings hint text (kept small for callers that show config summaries).
+#[allow(dead_code)]
+pub fn config_summary(cfg: &Config) -> String {
+    format!(
+        "{} · {} fps · {}",
+        if cfg.resolution == "source" { "Source".to_string() } else { cfg.resolution.clone() },
+        cfg.fps,
+        cfg.encoder
+    )
 }

@@ -1,7 +1,7 @@
-//! Konfiguration (`%APPDATA%\saintclip\config.json`).
+//! Configuration (`%APPDATA%\saintclip\config.json`).
 //!
-//! Alle Felder haben Standardwerte. Unbekannte Felder werden ignoriert,
-//! fehlende Felder mit dem Standardwert ergaenzt.
+//! Every field has a default. Unknown fields are ignored and missing fields
+//! are filled with their default.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "saintclip";
 
-/// Standardmaessige Clip-Laenge in Sekunden (Haupt-Hotkey F9 = 30 s).
+/// Default clip length in seconds (main hotkey F9 = 30 s).
 pub const DEFAULT_CLIP_SECONDS: u32 = 30;
 pub const MIN_CLIP_SECONDS: u32 = 5;
 pub const MAX_CLIP_SECONDS: u32 = 120;
@@ -30,13 +30,37 @@ pub struct ExtraHotkey {
     pub seconds: u32,
 }
 
-/// Lautstaerke fuer eine App (Prozessname, z. B. "Discord.exe"), die im Clip
-/// skaliert wird, ohne die Windows-Lautstaerke zu aendern.
+/// Volume for one app (process name, e.g. "Discord.exe") scaled in the clip
+/// without changing the Windows volume.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppVolume {
     pub name: String,
     pub volume: f32,
 }
+
+/// Per-game override for the recorder. `mode`: "clips" | "session" | "off".
+/// `quality`: "default" | "low" | "standard" | "high" | "ultra".
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GameSetting {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_game_mode")]
+    pub mode: String,
+    #[serde(default = "default_game_quality")]
+    pub quality: String,
+}
+
+pub fn default_game_mode() -> String {
+    "clips".to_string()
+}
+
+pub fn default_game_quality() -> String {
+    "default".to_string()
+}
+
+/// Storage limit presets in GB (0 = no limit).
+pub const STORAGE_LIMIT_PRESETS: &[u32] = &[0, 1, 5, 10, 25, 50, 100, 200];
+pub const MAX_STORAGE_LIMIT_GB: u32 = 10_000;
 
 /// Modifikator-Bits fuer Hotkeys (identisch zu den Win32-MOD_*-Werten).
 pub const HK_MOD_ALT: u32 = 0x0001;
@@ -47,7 +71,7 @@ pub const HK_MOD_WIN: u32 = 0x0008;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
-    /// Laenge des Clips in Sekunden (5..120).
+    /// Clip length in seconds (5..120).
     pub clip_seconds: u32,
     /// Zielordner. Leer = `%USERPROFILE%\Videos\saintclip`.
     pub save_dir: String,
@@ -60,7 +84,7 @@ pub struct Config {
     pub quality: String,
     /// "source" | "1080p" | "720p" | "480p" | "360p" (oder jede andere Hoehe in p)
     pub resolution: String,
-    /// Ziel-Bildrate (15..60). Frames, die schneller ankommen, werden verworfen.
+    /// Target frame rate (15..120). Frames that arrive faster are dropped.
     pub fps: u32,
     /// Globaler Hotkey, z. B. "F9" oder "Ctrl+Shift+F9".
     pub hotkey: String,
@@ -95,8 +119,28 @@ pub struct Config {
     pub game_toggle_hotkey: String,
     /// Spiel-Erkennung: "always" | "games" | "toggle".
     pub game_mode: String,
-    /// Lautstaerke pro App im Mix (0.0..2.0).
+    /// Volume per app in the mix (0.0..2.0).
     pub app_volumes: Vec<AppVolume>,
+    /// Clip capture on/off. When off, clip hotkeys and the clip button do nothing.
+    pub clips_enabled: bool,
+    /// Game detection on/off (used for "Only in games" and the status line).
+    pub game_detection: bool,
+    /// "all" = all PC audio, "apps" = specific apps only (app_volumes).
+    pub audio_mode: String,
+    /// Storage limit in GB. 0 = no limit.
+    pub storage_limit_gb: u32,
+    /// When the storage limit is exceeded, only delete long recordings.
+    pub only_delete_long: bool,
+    /// Delete clips to the Windows recycle bin instead of removing them.
+    pub use_recycle_bin: bool,
+    /// Quiet sound alerts for clip, bookmark and screenshot (default off).
+    pub sound_alerts: bool,
+    /// Start minimized to the tray.
+    pub start_minimized: bool,
+    /// "monitor" (full monitor), "16:9", "16:10" or "4:3".
+    pub aspect_ratio: String,
+    /// Per-game recorder overrides (empty by default).
+    pub custom_games: Vec<GameSetting>,
 }
 
 impl Default for Config {
@@ -106,7 +150,7 @@ impl Default for Config {
             save_dir: String::new(),
             microphone: "default".to_string(),
             encoder: "auto".to_string(),
-            quality: "high".to_string(),
+            quality: "medium".to_string(),
             resolution: "720p".to_string(),
             fps: 30,
             hotkey: "F9".to_string(),
@@ -129,6 +173,16 @@ impl Default for Config {
             game_toggle_hotkey: "F7".to_string(),
             game_mode: "always".to_string(),
             app_volumes: Vec::new(),
+            clips_enabled: true,
+            game_detection: true,
+            audio_mode: "all".to_string(),
+            storage_limit_gb: 0,
+            only_delete_long: false,
+            use_recycle_bin: true,
+            sound_alerts: false,
+            start_minimized: false,
+            aspect_ratio: "monitor".to_string(),
+            custom_games: Vec::new(),
         }
     }
 }
@@ -167,13 +221,13 @@ impl Config {
             let cfg = Self::default();
             let mut warning = None;
             if let Err(e) = cfg.save_to(&path) {
-                warning = Some(format!("Konfiguration konnte nicht angelegt werden: {e}"));
+                warning = Some(format!("Could not create the configuration: {e}"));
             }
             return (cfg, warning);
         }
         match fs::read_to_string(&path)
-            .with_context(|| format!("lesen von {}", path.display()))
-            .and_then(|text| serde_json::from_str::<Config>(&text).context("JSON ungueltig"))
+            .with_context(|| format!("reading {}", path.display()))
+            .and_then(|text| serde_json::from_str::<Config>(&text).context("invalid JSON"))
         {
             Ok(mut cfg) => {
                 cfg.sanitize();
@@ -183,7 +237,7 @@ impl Config {
             Err(e) => (
                 Self::default(),
                 Some(format!(
-                    "config.json konnte nicht gelesen werden ({e}). Standardwerte aktiv."
+                    "Could not read config.json ({e}). Defaults are active."
                 )),
             ),
         }
@@ -201,7 +255,7 @@ impl Config {
     /// Setzt Werte in gueltige Bereiche und normalisiert Textfelder.
     pub fn sanitize(&mut self) {
         self.clip_seconds = self.clip_seconds.clamp(MIN_CLIP_SECONDS, MAX_CLIP_SECONDS);
-        self.fps = self.fps.clamp(15, 60);
+        self.fps = self.fps.clamp(15, 120);
         self.encoder = self.encoder.trim().to_ascii_lowercase();
         if !matches!(
             self.encoder.as_str(),
@@ -211,7 +265,7 @@ impl Config {
         }
         self.quality = self.quality.trim().to_ascii_lowercase();
         if !matches!(self.quality.as_str(), "low" | "medium" | "high" | "ultra") {
-            self.quality = "high".to_string();
+            self.quality = "medium".to_string();
         }
         self.resolution = self.resolution.trim().to_ascii_lowercase();
         if self.resolution.is_empty() {
@@ -301,9 +355,111 @@ impl Config {
             });
         }
         self.app_volumes = apps;
+        self.audio_mode = self.audio_mode.trim().to_ascii_lowercase();
+        if !matches!(self.audio_mode.as_str(), "all" | "apps") {
+            self.audio_mode = "all".to_string();
+        }
+        self.storage_limit_gb = self.storage_limit_gb.min(MAX_STORAGE_LIMIT_GB);
+        self.aspect_ratio = self.aspect_ratio.trim().to_ascii_lowercase();
+        if !matches!(self.aspect_ratio.as_str(), "monitor" | "16:9" | "16:10" | "4:3") {
+            self.aspect_ratio = "monitor".to_string();
+        }
+        let mut games: Vec<GameSetting> = Vec::new();
+        for g in self.custom_games.drain(..) {
+            if games.len() >= 32 {
+                break;
+            }
+            let name = g.name.trim().to_string();
+            if name.is_empty() || games.iter().any(|x| x.name.eq_ignore_ascii_case(&name)) {
+                continue;
+            }
+            let mode = g.mode.trim().to_ascii_lowercase();
+            let mode = if matches!(mode.as_str(), "clips" | "session" | "off") {
+                mode
+            } else {
+                "clips".to_string()
+            };
+            let quality = g.quality.trim().to_ascii_lowercase();
+            let quality = if matches!(quality.as_str(), "low" | "standard" | "high" | "ultra") {
+                quality
+            } else {
+                "default".to_string()
+            };
+            games.push(GameSetting {
+                name,
+                mode,
+                quality,
+            });
+        }
+        self.custom_games = games;
     }
 
-    /// Aufgeloester Speicherordner.
+    /// Escapes a process name for matching (`foo.exe` and `foo` are equal).
+    pub fn game_rule(&self, exe: &str) -> Option<&GameSetting> {
+        let stem = |s: &str| {
+            let l = s.trim().to_ascii_lowercase();
+            l.strip_suffix(".exe").unwrap_or(&l).to_string()
+        };
+        let want = stem(exe);
+        self.custom_games
+            .iter()
+            .find(|g| stem(&g.name) == want || g.name.trim().eq_ignore_ascii_case(exe.trim()))
+    }
+
+    /// Copies this config and applies the quality preset of a game rule.
+    pub fn for_game(&self, rule: &GameSetting) -> Config {
+        let mut cfg = self.clone();
+        if rule.quality != "default" {
+            cfg.apply_quality_preset(&rule.quality);
+        }
+        cfg
+    }
+
+    /// Active quality preset: "low" | "standard" | "high" | "ultra" | "custom".
+    pub fn quality_preset(&self) -> &'static str {
+        match (self.quality.as_str(), self.resolution.as_str()) {
+            ("low", "360p") => "low",
+            ("medium", "720p") => "standard",
+            ("high", "1080p") => "high",
+            ("ultra", "1440p") => "ultra",
+            _ => "custom",
+        }
+    }
+
+    /// Applies one of the quality presets ("low" | "standard" | "high" | "ultra").
+    pub fn apply_quality_preset(&mut self, preset: &str) {
+        match preset {
+            "low" => {
+                self.quality = "low".to_string();
+                self.resolution = "360p".to_string();
+            }
+            "standard" => {
+                self.quality = "medium".to_string();
+                self.resolution = "720p".to_string();
+            }
+            "high" => {
+                self.quality = "high".to_string();
+                self.resolution = "1080p".to_string();
+            }
+            "ultra" => {
+                self.quality = "ultra".to_string();
+                self.resolution = "1440p".to_string();
+            }
+            _ => {}
+        }
+    }
+
+    /// Aspect ratio as (width, height) when not "monitor".
+    pub fn aspect_ratio_pair(&self) -> Option<(u32, u32)> {
+        match self.aspect_ratio.as_str() {
+            "16:9" => Some((16, 9)),
+            "16:10" => Some((16, 10)),
+            "4:3" => Some((4, 3)),
+            _ => None,
+        }
+    }
+
+    /// Capture folder with environment variables resolved.
     pub fn resolved_save_dir(&self) -> PathBuf {
         if self.save_dir.trim().is_empty() {
             let home = std::env::var_os("USERPROFILE")
@@ -433,7 +589,16 @@ impl Config {
         };
         let mut h = cap_h & !1;
         let mut w = ((src_w as u64 * h as u64) / src_h as u64) as u32;
+        if let Some((aw, ah)) = self.aspect_ratio_pair() {
+            // Fit the output into the requested aspect ratio (center crop).
+            if (w as u64) * (ah as u64) > (h as u64) * (aw as u64) {
+                w = ((h as u64 * aw as u64) / ah as u64) as u32;
+            } else {
+                h = ((w as u64 * ah as u64) / aw as u64) as u32;
+            }
+        }
         w &= !1;
+        h &= !1;
         if w < 2 {
             w = 2;
         }
@@ -625,6 +790,8 @@ mod tests {
         let c = Config::default();
         assert_eq!(c.clip_seconds, 30);
         assert_eq!(c.fps, 30);
+        assert_eq!(c.quality, "medium");
+        assert_eq!(c.quality_preset(), "standard");
         assert_eq!(c.encoder, "auto");
         assert_eq!(c.audio_bitrate_kbps, 192);
         assert_eq!(c.buffer_mb, 256);
@@ -639,6 +806,16 @@ mod tests {
         assert_eq!(c.bookmark_hotkey, "F8");
         assert_eq!(c.game_mode, "always");
         assert!(c.app_volumes.is_empty());
+        assert!(c.clips_enabled);
+        assert!(c.game_detection);
+        assert_eq!(c.audio_mode, "all");
+        assert_eq!(c.storage_limit_gb, 0);
+        assert!(!c.only_delete_long);
+        assert!(c.use_recycle_bin);
+        assert!(!c.sound_alerts);
+        assert!(!c.start_minimized);
+        assert_eq!(c.aspect_ratio, "monitor");
+        assert!(c.custom_games.is_empty());
         assert_eq!(parse_hotkey("F9"), Some(0x78));
         assert_eq!(parse_hotkey("f1"), Some(0x70));
         assert!(parse_hotkey("F13").is_none());
@@ -659,6 +836,52 @@ mod tests {
         src.resolution = "source".into();
         let d = src.target_dimensions(1366, 768);
         assert_eq!((d.width, d.height), (1366, 768));
+        src.aspect_ratio = "4:3".into();
+        src.resolution = "1080p".into();
+        let d = src.target_dimensions(1920, 1080);
+        assert_eq!((d.width, d.height), (1440, 1080));
+    }
+
+    #[test]
+    fn quality_presets_and_game_rules() {
+        let mut c = Config::default();
+        for (preset, res, q) in [
+            ("low", "360p", "low"),
+            ("standard", "720p", "medium"),
+            ("high", "1080p", "high"),
+            ("ultra", "1440p", "ultra"),
+        ] {
+            c.apply_quality_preset(preset);
+            assert_eq!(c.resolution, res);
+            assert_eq!(c.quality, q);
+            assert_eq!(c.quality_preset(), preset);
+        }
+        c.resolution = "480p".into();
+        assert_eq!(c.quality_preset(), "custom");
+        c.custom_games = vec![
+            GameSetting { name: " cs2.exe ".into(), mode: "session".into(), quality: "low".into() },
+            GameSetting { name: "".into(), mode: "clips".into(), quality: "default".into() },
+            GameSetting { name: "CS2".into(), mode: "off".into(), quality: "bogus".into() },
+            GameSetting { name: "Valorant".into(), mode: "weird".into(), quality: "ultra".into() },
+        ];
+        c.audio_mode = "Nope".into();
+        c.aspect_ratio = "21:9".into();
+        c.storage_limit_gb = 999_999;
+        c.sanitize();
+        assert_eq!(c.audio_mode, "all");
+        assert_eq!(c.aspect_ratio, "monitor");
+        assert_eq!(c.storage_limit_gb, MAX_STORAGE_LIMIT_GB);
+        assert_eq!(c.custom_games.len(), 2);
+        assert_eq!(c.custom_games[0].name, "cs2.exe");
+        assert_eq!(c.custom_games[0].mode, "session");
+        assert_eq!(c.custom_games[1].mode, "clips");
+        assert_eq!(c.custom_games[1].quality, "ultra");
+        let rule = c.game_rule("CS2.exe").unwrap();
+        assert_eq!(rule.mode, "session");
+        assert!(c.game_rule("other.exe").is_none());
+        let low = c.for_game(rule);
+        assert_eq!(low.resolution, "360p");
+        assert_eq!(low.quality, "low");
     }
 
     #[test]

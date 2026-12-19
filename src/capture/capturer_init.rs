@@ -19,7 +19,7 @@ impl Capturer {
         let winrt_device: IDirect3DDevice = inspectable.cast()?;
 
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-            .context("Windows Graphics Capture nicht verfuegbar (Windows 10 1903+ noetig)")?;
+            .context("Windows Graphics Capture not available (Windows 10 1903+ required)")?;
         let mut all_monitors = false;
         let mut sources: Vec<FrameSource> = Vec::new();
         let label;
@@ -29,22 +29,22 @@ impl Capturer {
             let mut src = FrameSource::create(
                 &interop,
                 SourceTarget::Window(hwnd),
-                "Spiel-Fenster",
+                "Game window",
                 &winrt_device,
                 include_cursor,
             )
-            .context("Fenster konnte nicht fuer die Aufnahme geoeffnet werden")?;
+            .context("window could not be opened for capture")?;
             composite_h = even(src.pool_h as u32);
             src.logical_x = 0;
             src.logical_w = even(src.pool_w as u32);
             composite_w = even(src.pool_w as u32);
-            label = "Spiel-Fenster".to_string();
+            label = "Game window".to_string();
             sources.push(src);
         } else {
             let monitor = monitor.unwrap_or(MONITOR_PRIMARY);
             let monitors = monitors_with_handles();
             if monitors.is_empty() {
-                return Err(anyhow!("Kein Monitor fuer die Aufnahme gefunden"));
+                return Err(anyhow!("No monitor found for capture"));
             }
             let primary_idx = monitors.iter().position(|(_, m)| m.primary).unwrap_or(0);
             all_monitors = monitor == MONITOR_ALL;
@@ -69,7 +69,7 @@ impl Capturer {
                     &winrt_device,
                     include_cursor,
                 )
-                .with_context(|| format!("Monitor {} konnte nicht gestartet werden", idx + 1))?;
+                .with_context(|| format!("monitor {} could not be started", idx + 1))?;
                 if all_monitors {
                     src.logical_x = logical_x;
                     src.logical_w = scaled_width(
@@ -96,7 +96,7 @@ impl Capturer {
             };
         }
         log::info(&format!(
-            "WGC-Quelle: {} — {} Stream(s), Komposition {}x{}",
+            "WGC source: {} — {} stream(s), composition {}x{}",
             label,
             sources.len(),
             composite_w,
@@ -165,6 +165,7 @@ impl Capturer {
             interop,
             winrt_device,
             include_cursor,
+            aspect: None,
             label,
         })
     }

@@ -14,12 +14,14 @@
 use crate::audio::{start_audio, AudioPipeline, AudioStats, VolumeControl};
 use crate::buffer::{EncodedSample, SampleRing};
 use crate::capture::{monitor_size, spawn_capture_worker, ShotControl};
-use crate::clip::{assemble_clip, write_clip, ClipInput};
+use crate::clip::{assemble_clip, write_clip, write_long_clip, ClipInput};
 use crate::config::Config;
 use crate::encoder::{
     spawn_audio_worker, spawn_video_worker, AvcConfig, RawAudioBlock, RawVideoFrame, VideoParams,
 };
 use crate::log;
+use crate::storage;
+use crate::thumbs;
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,8 +32,8 @@ use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Media::MediaFoundation::{MFStartup, MFSTARTUP_FULL, MF_VERSION};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
-/// Gemeinsamer Zustand fuer die UI-Anzeige.
-#[derive(Debug, Clone)]
+/// Shared state for the UI.
+#[derive(Clone)]
 pub struct Status {
     /// "Startet ...", "Laeuft", "Fehler"
     pub state: String,
@@ -47,9 +49,17 @@ pub struct Status {
     pub clip_count: u32,
     /// Aktuelle Groesse der Ringpuffer (Video + Audio) in Bytes.
     pub buffer_bytes: usize,
-    /// True, solange eine lange Aufnahme laeuft.
+    /// True while a long recording is running.
     pub long_recording: bool,
     pub error: Option<String>,
+    /// Name of the detected game (None when no game is active).
+    pub game: Option<String>,
+    /// Last saved item: "clip" | "long" | "screenshot" | "bookmark" | "error".
+    pub last_kind: String,
+    /// Counter that increases on every bookmark (for sound alerts / UI).
+    pub last_event: u32,
+    /// Live audio statistics of the running audio pipeline (mic test meter).
+    pub mic_stats: Option<Arc<AudioStats>>,
 }
 
 impl Default for Status {
@@ -58,13 +68,17 @@ impl Default for Status {
             state: "Startet ...".to_string(),
             encoder: "-".to_string(),
             capture: "-".to_string(),
-            audio: "wartet".to_string(),
-            message: "Bereit.".to_string(),
+            audio: "waiting".to_string(),
+            message: "Ready.".to_string(),
             last_clip: None,
             clip_count: 0,
             buffer_bytes: 0,
             long_recording: false,
             error: None,
+            game: None,
+            last_kind: String::new(),
+            last_event: 0,
+            mic_stats: None,
         }
     }
 }
@@ -188,7 +202,7 @@ pub fn start_engine(config: Config) -> (EngineHandle, SharedStatus) {
     let join = thread::Builder::new()
         .name("saintclip-engine".into())
         .spawn(move || engine_thread_main(config, status_for_thread, rx, tx_for_thread))
-        .expect("Engine-Thread konnte nicht gestartet werden");
+        .expect("engine thread could not be started");
     (
         EngineHandle {
             tx,
@@ -212,9 +226,9 @@ fn engine_thread_main(
 ) {
     if let Err(e) = run_engine(config, &status, rx, tx) {
         let msg = format!("{e:#}");
-        log::error(&format!("Engine-Fehler: {msg}"));
+        log::error(&format!("Engine error: {msg}"));
         set_status(&status, |s| {
-            s.state = "Fehler".to_string();
+            s.state = "Error".to_string();
             s.error = Some(msg.clone());
             s.message = msg;
         });
@@ -242,12 +256,12 @@ impl VideoPipeline {
         shot: Arc<ShotControl>,
     ) -> Result<Self> {
         let (src_w, src_h) =
-            monitor_size(config.monitor).context("Monitor konnte nicht ermittelt werden")?;
+            monitor_size(config.monitor).context("monitor size could not be determined")?;
         let target = config.target_dimensions(src_w, src_h);
         let bitrate = config.bitrate_bps(target.width, target.height);
         let gop = config.fps.max(1);
         log::info(&format!(
-            "Video-Pipeline startet: Monitor {} {}x{} -> {}x{}, {} fps, {} kbit/s, Encoder '{}', Qualitaet '{}'",
+            "Video pipeline starting: monitor {} {}x{} -> {}x{}, {} fps, {} kbit/s, encoder '{}', quality '{}'",
             config.monitor,
             src_w,
             src_h,
@@ -335,29 +349,35 @@ fn start_audio_state(
     let pipeline = match start_audio(config, pcm_tx.clone(), volumes, stats.clone()) {
         Ok(p) => {
             let label = match &p.microphone_label {
-                Some(mic) => format!("Systemton ({}) + Mikrofon ({})", p.system_label, mic),
-                None => format!("Systemton ({})", p.system_label),
+                Some(mic) => format!("PC audio ({}) + microphone ({})", p.system_label, mic),
+                None => format!("PC audio ({})", p.system_label),
             };
             log::info(&format!(
-                "Audioquellen: Systemton=ja ({}), Mikrofon={}",
+                "Audio sources: PC audio=yes ({}), microphone={}",
                 p.system_label,
                 match &p.microphone_label {
                     Some(mic) => format!("ja ({mic})"),
-                    None => "nein (in Konfiguration aus oder nicht verfuegbar)".to_string(),
+                    None => "no (off in the configuration or not available)".to_string(),
                 }
             ));
-            log::info(&format!("Audio bereit: {label}"));
-            set_status(status, |s| s.audio = label);
+            log::info(&format!("Audio ready: {label}"));
+            set_status(status, |s| {
+                s.audio = label;
+                s.mic_stats = Some(stats.clone());
+            });
             system_label = Some(p.system_label.clone());
             microphone_label = p.microphone_label.clone();
             Some(p)
         }
         Err(e) => {
-            let msg = format!("Audio nicht verfuegbar: {e:#}");
+            let msg = format!("Audio not available: {e:#}");
             log::warn(&format!(
-                "Audioquellen: Systemton=nein, Mikrofon=nein ({msg})"
+                "Audio sources: PC audio=no, microphone=no ({msg})"
             ));
-            set_status(status, |s| s.audio = msg);
+            set_status(status, |s| {
+                s.audio = msg;
+                s.mic_stats = Some(stats.clone());
+            });
             None
         }
     };
@@ -388,7 +408,7 @@ fn run_engine(
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         MFStartup(MF_VERSION, MFSTARTUP_FULL)
-            .context("Media Foundation konnte nicht gestartet werden")?;
+            .context("Media Foundation could not be started")?;
     }
     config.sanitize();
 
@@ -401,14 +421,14 @@ fn run_engine(
     let mut audio_gen: u32 = 1;
 
     log::info(&format!(
-        "Engine startet: Clip {} s, Puffer {} MB, Audio {} kbit/s",
+        "Engine starting: clip {} s, buffer {} MB, audio {} kbit/s",
         config.clip_seconds,
         config.buffer_mb,
         config.audio_bitrate_kbps
     ));
     set_status(status, |s| {
         s.state = "Startet ...".to_string();
-        s.capture = "startet ...".to_string();
+        s.capture = "starting ...".to_string();
     });
 
     let shot = ShotControl::new();
@@ -421,21 +441,31 @@ fn run_engine(
     let mut next_game_check = Instant::now() + Duration::from_secs(5);
     let mut avc: Option<AvcConfig> = None;
     let mut shutting_down = false;
+    // State of the per-game override scene: "off" | "session" | "clips".
+    let mut scene: String;
+    let mut rule_session = false;
+    let mut scene_quality: Option<(String, String, u32, Option<u32>)>;
+    let needs_game_check = |cfg: &Config| {
+        cfg.game_detection && (cfg.game_mode == "games" || !cfg.custom_games.is_empty())
+    };
+    if needs_game_check(&config) && !config.custom_games.is_empty() {
+        next_game_check = Instant::now();
+    }
 
-    if config.game_mode == "games" {
+    if config.game_mode == "games" && config.game_detection {
         match crate::game::detect() {
             Some(g) => {
-                log::info(&format!("Spiel erkannt: {} ({})", g.name, g.exe));
+                log::info(&format!("Game detected: {} ({})", g.name, g.exe));
                 last_game = Some(g.name);
                 let v = VideoPipeline::start(&config, tx.clone(), video_gen, shot.clone())
-                    .context("Video-Pipeline konnte nicht gestartet werden")?;
+                    .context("video pipeline could not be started")?;
                 set_status(status, |s| {
                     s.capture = format!(
                         "{}x{} -> {}x{} @ max. {} fps",
                         v.source_width, v.source_height, v.width, v.height, config.fps
                     );
                     s.encoder = format!(
-                        "wartet ({} kbit/s)",
+                        "waiting ({} kbit/s)",
                         config.bitrate_bps(v.width, v.height) / 1000
                     );
                 });
@@ -449,27 +479,27 @@ fn run_engine(
                 ));
             }
             None => {
-                log::info("Spiel-Erkennung: kein Spiel aktiv, Capture wartet (Encoder frei).");
+                log::info("Game detection: no game active, capture waits (encoder idle).");
                 paused = true;
                 set_status(status, |s| {
-                    s.state = "Pausiert".to_string();
+                    s.state = "Paused".to_string();
                     s.capture = "pausiert".to_string();
                     s.encoder = "-".to_string();
                     s.audio = "pausiert".to_string();
-                    s.message = "Kein Spiel aktiv – Aufnahme pausiert.".to_string();
+                    s.message = "No game active – capture paused.".to_string();
                 });
             }
         }
     } else {
         let v = VideoPipeline::start(&config, tx.clone(), video_gen, shot.clone())
-            .context("Video-Pipeline konnte nicht gestartet werden")?;
+            .context("video pipeline could not be started")?;
         set_status(status, |s| {
             s.capture = format!(
                 "{}x{} -> {}x{} @ max. {} fps",
                 v.source_width, v.source_height, v.width, v.height, config.fps
             );
             s.encoder = format!(
-                "wartet ({} kbit/s)",
+                "waiting ({} kbit/s)",
                 config.bitrate_bps(v.width, v.height) / 1000
             );
         });
@@ -483,90 +513,227 @@ fn run_engine(
         ));
     }
 
-    // --- Event-Schleife ---
+    // Scene state matches the pipelines that are already running.
+    scene = if long.is_some() {
+        "session".to_string()
+    } else if video.is_some() {
+        "clips".to_string()
+    } else {
+        "off".to_string()
+    };
+    scene_quality = Some((
+        config.quality.clone(),
+        config.resolution.clone(),
+        config.fps,
+        config.bitrate_mbps,
+    ));
+
+    // --- Event loop ---
     loop {
-        // Spiel-Erkennung: nur im Modus "games", hoechstens alle 5 s, im
-        // bestehenden Engine-Thread (kein zusaetzlicher Timer oder Thread).
-        if config.game_mode == "games" && Instant::now() >= next_game_check {
+        // Game detection: at most every 5 s, inside the existing engine thread
+        // (no extra timer or thread). Used for "Only in games" and per-game rules.
+        if needs_game_check(&config) && Instant::now() >= next_game_check {
             next_game_check = Instant::now() + Duration::from_secs(5);
             let found = crate::game::detect();
-            match &found {
-                Some(g) => {
-                    if last_game.as_deref() != Some(g.name.as_str()) {
-                        log::info(&format!("Spiel erkannt: {} ({})", g.name, g.exe));
-                        last_game = Some(g.name.clone());
-                    }
-                    if video.is_none() && long.is_none() {
-                        video_ring.clear();
-                        audio_ring.clear();
-                        avc = None;
-                        video_gen = video_gen.wrapping_add(1).max(1);
-                        match VideoPipeline::start(&config, tx.clone(), video_gen, shot.clone()) {
-                            Ok(v) => {
-                                log::info("Capture wieder gestartet (Spiel laeuft).");
-                                paused = false;
-                                set_status(status, |s| {
-                                    s.state = "Startet ...".to_string();
-                                    s.error = None;
-                                    s.capture = format!(
-                                        "{}x{} -> {}x{} @ max. {} fps",
-                                        v.source_width, v.source_height, v.width, v.height, config.fps
-                                    );
-                                    s.encoder = format!(
-                                        "wartet ({} kbit/s)",
-                                        config.bitrate_bps(v.width, v.height) / 1000
-                                    );
-                                    s.message = "Einstellungen werden uebernommen ...".to_string();
-                                });
-                                video = Some(v);
-                                audio_gen = audio_gen.wrapping_add(1).max(1);
-                                audio = Some(start_audio_state(
-                                    &config,
-                                    tx.clone(),
-                                    volumes.clone(),
-                                    audio_gen,
-                                    status,
-                                ));
-                            }
-                            Err(e) => {
-                                let msg = format!("{e:#}");
-                                log::error(&format!("Video-Start fehlgeschlagen: {msg}"));
-                                set_status(status, |s| {
-                                    s.state = "Fehler".to_string();
-                                    s.error = Some(msg.clone());
-                                    s.message = format!("Video: {msg}");
-                                });
-                            }
+            let game_name = found.as_ref().map(|g| g.name.clone());
+            let game_exe = found.as_ref().map(|g| g.exe.clone());
+            if last_game != game_name {
+                match &found {
+                    Some(g) => log::info(&format!("Game detected: {} ({})", g.name, g.exe)),
+                    None => {
+                        if last_game.is_some() {
+                            log::info("Game ended.");
                         }
                     }
                 }
+                set_status(status, |s| s.game = game_name.clone());
+                last_game = game_name.clone();
+            }
+            let rule = game_exe
+                .as_deref()
+                .and_then(|e| config.game_rule(e))
+                .cloned();
+            let desired = match &rule {
+                Some(r) => r.mode.clone(),
                 None => {
-                    if video.is_some() && long.is_none() {
-                        log::info("Spiel beendet, Capture pausiert.");
-                        if let Some(v) = video.take() {
-                            v.stop();
-                        }
-                        if let Some(a) = audio.take() {
-                            a.stop();
-                        }
-                        video_ring.clear();
-                        audio_ring.clear();
-                        avc = None;
-                        paused = true;
-                        set_status(status, |s| {
-                            s.state = "Pausiert".to_string();
-                            s.capture = "pausiert".to_string();
-                            s.encoder = "-".to_string();
-                            s.audio = "pausiert".to_string();
-                            s.message = "Kein Spiel aktiv – Aufnahme pausiert.".to_string();
-                        });
+                    if config.game_mode == "games" && found.is_none() {
+                        "off".to_string()
+                    } else {
+                        "clips".to_string()
                     }
-                    last_game = None;
                 }
+            };
+            let eff = match &rule {
+                Some(r) => config.for_game(r),
+                None => config.clone(),
+            };
+            let eff_key = (
+                eff.quality.clone(),
+                eff.resolution.clone(),
+                eff.fps,
+                eff.bitrate_mbps,
+            );
+            let quality_changed = scene_quality.as_ref() != Some(&eff_key);
+            let scene_changed = desired != scene;
+            if scene_changed || quality_changed {
+                match desired.as_str() {
+                    "off" => {
+                        if rule_session {
+                            if let Some(l) = long.take() {
+                                finalize_long(l, &config, status);
+                            }
+                            rule_session = false;
+                        }
+                        if video.is_some() || audio.is_some() {
+                            log::info("Scene: capture paused.");
+                            if let Some(v) = video.take() {
+                                v.stop();
+                            }
+                            if let Some(a) = audio.take() {
+                                a.stop();
+                            }
+                            video_ring.clear();
+                            audio_ring.clear();
+                            avc = None;
+                            paused = true;
+                            set_status(status, |s| {
+                                s.state = "Paused".to_string();
+                                s.capture = "paused".to_string();
+                                s.encoder = "-".to_string();
+                                s.audio = "paused".to_string();
+                                s.mic_stats = None;
+                                s.message = "No game active – capture paused.".to_string();
+                            });
+                        }
+                    }
+                    "session" => {
+                        if long.is_none() {
+                            if let Some(v) = video.take() {
+                                v.stop();
+                            }
+                            if let Some(a) = audio.take() {
+                                a.stop();
+                            }
+                            video_ring.clear();
+                            audio_ring.clear();
+                            avc = None;
+                            long_gen = long_gen.wrapping_add(2).max(1);
+                            let l_vg = long_gen;
+                            let l_ag = long_gen.wrapping_add(1).max(1);
+                            match VideoPipeline::start(&eff, tx.clone(), l_vg, shot.clone()) {
+                                Ok(v) => {
+                                    let width = v.width;
+                                    let height = v.height;
+                                    let audio_state = start_audio_state(
+                                        &eff,
+                                        tx.clone(),
+                                        volumes.clone(),
+                                        l_ag,
+                                        status,
+                                    );
+                                    log::info(&format!(
+                                        "Game session recording started: {}x{} @ max. {} fps",
+                                        width, height, eff.fps
+                                    ));
+                                    long = Some(LongRec {
+                                        video: v,
+                                        audio: audio_state,
+                                        video_samples: Vec::new(),
+                                        audio_samples: Vec::new(),
+                                        avc: None,
+                                        start_pts: None,
+                                        end_pts: 0,
+                                        width,
+                                        height,
+                                        marks: Vec::new(),
+                                        video_gen: l_vg,
+                                        audio_gen_id: l_ag,
+                                    });
+                                    rule_session = true;
+                                    paused = false;
+                                    set_status(status, |s| {
+                                        s.state = "Starting ...".to_string();
+                                        s.long_recording = true;
+                                        s.message = "Game session recording ...".to_string();
+                                        s.error = None;
+                                    });
+                                }
+                                Err(e) => {
+                                    let msg = format!("Session recording could not start: {e:#}");
+                                    log::error(&msg);
+                                    set_status(status, |s| {
+                                        s.last_kind = "error".to_string();
+                                        s.error = Some(msg.clone());
+                                        s.message = msg;
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        if rule_session {
+                            if let Some(l) = long.take() {
+                                finalize_long(l, &config, status);
+                            }
+                            rule_session = false;
+                        }
+                        if video.is_none() || paused || quality_changed {
+                            if let Some(v) = video.take() {
+                                v.stop();
+                            }
+                            if let Some(a) = audio.take() {
+                                a.stop();
+                            }
+                            video_ring.clear();
+                            audio_ring.clear();
+                            avc = None;
+                            video_gen = video_gen.wrapping_add(1).max(1);
+                            match VideoPipeline::start(&eff, tx.clone(), video_gen, shot.clone()) {
+                                Ok(v) => {
+                                    log::info("Capture started (game scene).");
+                                    paused = false;
+                                    set_status(status, |s| {
+                                        s.state = "Starting ...".to_string();
+                                        s.error = None;
+                                        s.capture = format!(
+                                            "{}x{} -> {}x{} @ max. {} fps",
+                                            v.source_width, v.source_height, v.width, v.height, eff.fps
+                                        );
+                                        s.encoder = format!(
+                                            "waiting ({} kbit/s)",
+                                            eff.bitrate_bps(v.width, v.height) / 1000
+                                        );
+                                        s.message = "Applying settings ...".to_string();
+                                    });
+                                    video = Some(v);
+                                    audio_gen = audio_gen.wrapping_add(1).max(1);
+                                    audio = Some(start_audio_state(
+                                        &eff,
+                                        tx.clone(),
+                                        volumes.clone(),
+                                        audio_gen,
+                                        status,
+                                    ));
+                                }
+                                Err(e) => {
+                                    let msg = format!("{e:#}");
+                                    log::error(&format!("Video start failed: {msg}"));
+                                    set_status(status, |s| {
+                                        s.state = "Error".to_string();
+                                        s.error = Some(msg.clone());
+                                        s.message = format!("Video: {msg}");
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                scene = desired;
+                scene_quality = Some(eff_key);
             }
         }
 
-        let event = if config.game_mode == "games" {
+        let event = if needs_game_check(&config) {
             let wait = next_game_check
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(20));
@@ -594,7 +761,7 @@ fn run_engine(
                             if let Some(c) = cfg {
                                 l.avc = Some(c);
                             }
-                            log::info(&format!("Lange Aufnahme: Encoder bereit ({label})."));
+                            log::info(&format!("Long recording: encoder ready ({label})."));
                         }
                     }
                     continue;
@@ -614,7 +781,7 @@ fn run_engine(
                 }
                 set_status(status, |s| {
                     s.encoder = label;
-                    if s.error.is_some() && s.state == "Fehler" {
+                    if s.error.is_some() && s.state == "Error" {
                         s.error = None;
                     }
                 });
@@ -651,7 +818,7 @@ fn run_engine(
                 if generation != video_gen {
                     let is_long = long.as_ref().is_some_and(|l| l.video_gen == generation);
                     if is_long {
-                        log::error(&format!("Lange Aufnahme: Encoder-Fehler: {message}"));
+                        log::error(&format!("Long recording: encoder error: {message}"));
                         if let Some(l) = long.take() {
                             finalize_long(l, &config, status);
                         }
@@ -660,8 +827,8 @@ fn run_engine(
                 }
                 log::error(&format!("Video-Encoder: {message}"));
                 set_status(status, |s| {
-                    s.encoder = "Fehler".to_string();
-                    s.state = "Fehler".to_string();
+                    s.encoder = "Error".to_string();
+                    s.state = "Error".to_string();
                     s.error = Some(message.clone());
                     s.message = format!("Video: {message}");
                 });
@@ -671,7 +838,7 @@ fn run_engine(
                     continue;
                 }
                 log::warn(&format!(
-                    "Audio: {message} -> Audiospur fehlt im Clip (Systemton und Mikrofon nicht enthalten)."
+                    "Audio: {message} -> audio track missing in the clip (no PC audio and no microphone)."
                 ));
                 audio_ring.clear();
                 set_status(status, |s| s.audio = message);
@@ -701,11 +868,11 @@ fn run_engine(
                     s.capture =
                         format!("{source_width}x{source_height} -> {width}x{height} @ max. {fps} fps");
                     if s.state == "Startet ..." {
-                        s.state = "Laeuft".to_string();
+                        s.state = "Recording".to_string();
                         s.error = None;
                     }
                     s.message =
-                        format!("Aufnahme laeuft. {hotkey} speichert die letzten {clip} s.");
+                        format!("Recording. {hotkey} saves the last {clip} s.");
                 });
             }
             EngineEvent::CaptureError { generation, message } => {
@@ -714,13 +881,17 @@ fn run_engine(
                 }
                 log::error(&format!("Capture: {message}"));
                 set_status(status, |s| {
-                    s.state = "Fehler".to_string();
+                    s.state = "Error".to_string();
                     s.error = Some(message.clone());
                     s.message = format!("Capture: {message}");
                 });
             }
             EngineEvent::Save { seconds } => {
-                if let Some(v) = video.as_ref() {
+                if !config.clips_enabled {
+                    set_status(status, |s| {
+                        s.message = "Clip capture is turned off.".to_string();
+                    });
+                } else if let Some(v) = video.as_ref() {
                     let secs = seconds.unwrap_or(config.clip_seconds);
                     handle_save(
                         &config,
@@ -732,10 +903,11 @@ fn run_engine(
                         audio.as_ref(),
                         status,
                         secs,
+                        &shot,
                     );
                 } else {
                     set_status(status, |s| {
-                        s.message = "Speichern nicht moeglich: Aufnahme pausiert.".to_string();
+                        s.message = "Cannot save: capture is paused.".to_string();
                     });
                 }
             }
@@ -744,35 +916,38 @@ fn run_engine(
                     let dir = config.resolved_save_dir();
                     let _ = std::fs::create_dir_all(&dir);
                     let path = crate::screenshot::unique_png_path(&dir, SystemTime::now());
-                    log::info(&format!("Screenshot angefordert: {}", path.display()));
+                    log::info(&format!("Screenshot requested: {}", path.display()));
                     v.shot.request(path);
                     set_status(status, |s| s.message = "Screenshot ...".to_string());
                 } else {
                     set_status(status, |s| {
-                        s.message = "Screenshot nicht moeglich: Aufnahme pausiert.".to_string();
+                        s.message = "Cannot take a screenshot: capture is paused.".to_string();
                     });
                 }
             }
             EngineEvent::ScreenshotSaved { path } => {
-                log::info(&format!("Screenshot gespeichert: {}", path.display()));
+                log::info(&format!("Screenshot saved: {}", path.display()));
+                storage::enforce_limit(&config);
                 set_status(status, |s| {
                     s.last_clip = Some(path.clone());
                     s.clip_count = s.clip_count.saturating_add(1);
-                    s.message = "Screenshot gespeichert".to_string();
+                    s.last_kind = "screenshot".to_string();
+                    s.message = "Screenshot saved".to_string();
                     s.error = None;
                 });
             }
             EngineEvent::ScreenshotFailed { message } => {
-                let msg = format!("Screenshot fehlgeschlagen: {message}");
+                let msg = format!("Screenshot failed: {message}");
                 log::error(&msg);
                 set_status(status, |s| {
+                    s.last_kind = "error".to_string();
                     s.message = msg.clone();
                     s.error = Some(msg);
                 });
             }
             EngineEvent::LongToggle => {
                 if let Some(l) = long.take() {
-                    log::info("Lange Aufnahme wird beendet ...");
+                    log::info("Stopping long recording ...");
                     finalize_long(l, &config, status);
                 } else {
                     long_gen = long_gen.wrapping_add(2).max(1);
@@ -790,7 +965,7 @@ fn run_engine(
                                 status,
                             );
                             log::info(&format!(
-                                "Lange Aufnahme gestartet (normale Datei, kein Ringpuffer): {}x{} @ max. {} fps",
+                                "Long recording started (normal file, no ring buffer): {}x{} @ max. {} fps",
                                 width, height, config.fps
                             ));
                             long = Some(LongRec {
@@ -809,12 +984,12 @@ fn run_engine(
                             });
                             set_status(status, |s| {
                                 s.long_recording = true;
-                                s.message = "Lange Aufnahme laeuft ...".to_string();
+                                s.message = "Long recording running ...".to_string();
                                 s.error = None;
                             });
                         }
                         Err(e) => {
-                            let msg = format!("Lange Aufnahme konnte nicht starten: {e:#}");
+                            let msg = format!("Long recording could not start: {e:#}");
                             log::error(&msg);
                             set_status(status, |s| {
                                 s.message = msg.clone();
@@ -829,23 +1004,25 @@ fn run_engine(
                     let secs = l.elapsed_secs();
                     l.marks.push(secs);
                     let n = l.marks.len();
-                    log::info(&format!("Bookmark gesetzt: {} (Marke {n})", fmt_mark(secs)));
+                    log::info(&format!("Bookmark set: {} (mark {n})", fmt_mark(secs)));
                     set_status(status, |s| {
-                        s.message = format!("Marke {n} bei {} gesetzt", fmt_mark(secs));
+                        s.message = format!("Bookmark {n} set at {}", fmt_mark(secs));
+                        s.last_kind = "bookmark".to_string();
+                        s.last_event = s.last_event.wrapping_add(1);
                     });
                 } else {
                     set_status(status, |s| {
-                        s.message = "Bookmark nur waehrend langer Aufnahme".to_string();
+                        s.message = "Bookmark works only during a long recording".to_string();
                     });
                 }
             }
             EngineEvent::GameToggle => {
                 if config.game_mode != "toggle" {
                     set_status(status, |s| {
-                        s.message = "Hotkey-Schalter ist nur im Modus \"An/Aus per Hotkey\" aktiv.".to_string();
+                        s.message = "The toggle hotkey works only in \"Hotkey on/off\" mode.".to_string();
                     });
                 } else if video.is_some() || long.is_some() {
-                    log::info("Aufnahme per Hotkey pausiert.");
+                    log::info("Recording paused by hotkey.");
                     if let Some(v) = video.take() {
                         v.stop();
                     }
@@ -857,14 +1034,14 @@ fn run_engine(
                     avc = None;
                     paused = true;
                     set_status(status, |s| {
-                        s.state = "Pausiert".to_string();
+                        s.state = "Paused".to_string();
                         s.capture = "pausiert".to_string();
                         s.encoder = "-".to_string();
                         s.audio = "pausiert".to_string();
-                        s.message = "Aufnahme pausiert (Hotkey).".to_string();
+                        s.message = "Recording paused (hotkey).".to_string();
                     });
                 } else {
-                    log::info("Aufnahme per Hotkey fortgesetzt.");
+                    log::info("Recording resumed by hotkey.");
                     video_ring.clear();
                     audio_ring.clear();
                     avc = None;
@@ -880,10 +1057,10 @@ fn run_engine(
                                     v.source_width, v.source_height, v.width, v.height, config.fps
                                 );
                                 s.encoder = format!(
-                                    "wartet ({} kbit/s)",
+                                    "waiting ({} kbit/s)",
                                     config.bitrate_bps(v.width, v.height) / 1000
                                 );
-                                s.message = "Aufnahme fortgesetzt.".to_string();
+                                s.message = "Recording resumed.".to_string();
                             });
                             video = Some(v);
                             audio_gen = audio_gen.wrapping_add(1).max(1);
@@ -899,7 +1076,7 @@ fn run_engine(
                             let msg = format!("Video-Start fehlgeschlagen: {e:#}");
                             log::error(&msg);
                             set_status(status, |s| {
-                                s.state = "Fehler".to_string();
+                                s.state = "Error".to_string();
                                 s.error = Some(msg.clone());
                                 s.message = msg;
                             });
@@ -922,7 +1099,9 @@ fn run_engine(
                     || new.capture_cursor != config.capture_cursor;
                 let audio_changed = new.microphone != config.microphone
                     || new.audio_bitrate_kbps != config.audio_bitrate_kbps;
-                let mode_changed = new.game_mode != config.game_mode;
+                let mode_changed = new.game_mode != config.game_mode
+                    || new.game_detection != config.game_detection
+                    || new.custom_games != config.custom_games;
                 if video_changed
                     || audio_changed
                     || mode_changed
@@ -931,7 +1110,7 @@ fn run_engine(
                     || new.toast != config.toast
                 {
                     log::info(&format!(
-                        "Konfiguration uebernommen: Clip {} s, {} fps, Aufloesung '{}', Encoder '{}', Bitrate {:?} Mbit/s, Puffer {} MB, Audio {} kbit/s, Hotkey {}",
+                        "Configuration applied: clip {} s, {} fps, resolution '{}', encoder '{}', bitrate {:?} Mbit/s, buffer {} MB, audio {} kbit/s, hotkey {}",
                         new.clip_seconds,
                         new.fps,
                         new.resolution,
@@ -943,7 +1122,7 @@ fn run_engine(
                     ));
                 }
                 if long.is_some() && (video_changed || audio_changed) {
-                    log::info("Lange Aufnahme wird wegen Einstellungswechsel beendet und gespeichert ...");
+                    log::info("Long recording is stopped and saved because settings changed ...");
                     if let Some(l) = long.take() {
                         finalize_long(l, &config, status);
                     }
@@ -966,9 +1145,9 @@ fn run_engine(
                     set_status(status, |s| {
                         s.state = "Startet ...".to_string();
                         s.error = None;
-                        s.encoder = "wartet".to_string();
-                        s.capture = "startet ...".to_string();
-                        s.message = "Einstellungen werden uebernommen ...".to_string();
+                        s.encoder = "waiting".to_string();
+                        s.capture = "starting ...".to_string();
+                        s.message = "Applying settings ...".to_string();
                     });
                                         match VideoPipeline::start(&config, tx.clone(), video_gen, shot.clone()) {
                         Ok(v) => {
@@ -978,7 +1157,7 @@ fn run_engine(
                                     v.source_width, v.source_height, v.width, v.height, config.fps
                                 );
                                 s.encoder = format!(
-                                    "wartet ({} kbit/s)",
+                                    "waiting ({} kbit/s)",
                                     config.bitrate_bps(v.width, v.height) / 1000
                                 );
                             });
@@ -988,7 +1167,7 @@ fn run_engine(
                             let msg = format!("{e:#}");
                             log::error(&format!("Video-Neustart fehlgeschlagen: {msg}"));
                             set_status(status, |s| {
-                                s.state = "Fehler".to_string();
+                                s.state = "Error".to_string();
                                 s.encoder = "-".to_string();
                                 s.capture = "-".to_string();
                                 s.error = Some(msg.clone());
@@ -1012,6 +1191,7 @@ fn run_engine(
                     ));
                 }
                 if mode_changed {
+                    next_game_check = Instant::now();
                     match config.game_mode.as_str() {
                         "games" => {
                             next_game_check = Instant::now();
@@ -1034,7 +1214,7 @@ fn run_engine(
                                                 v.source_width, v.source_height, v.width, v.height, config.fps
                                             );
                                             s.encoder = format!(
-                                                "wartet ({} kbit/s)",
+                                                "waiting ({} kbit/s)",
                                                 config.bitrate_bps(v.width, v.height) / 1000
                                             );
                                         });
@@ -1052,7 +1232,7 @@ fn run_engine(
                                         let msg = format!("{e:#}");
                                         log::error(&format!("Video-Start fehlgeschlagen: {msg}"));
                                         set_status(status, |s| {
-                                            s.state = "Fehler".to_string();
+                                            s.state = "Error".to_string();
                                             s.error = Some(msg.clone());
                                             s.message = format!("Video: {msg}");
                                         });
@@ -1073,11 +1253,11 @@ fn run_engine(
 
     // --- Aufraeumen ---
     if !shutting_down {
-        log::warn("Event-Kanal geschlossen; Engine wird beendet.");
+        log::warn("Event channel closed; engine is stopping.");
     }
-    log::info("Engine wird beendet ...");
+    log::info("Engine stopping ...");
     if let Some(l) = long.take() {
-        log::info("Lange Aufnahme wird beim Beenden gespeichert ...");
+        log::info("Long recording is saved on exit ...");
         finalize_long(l, &config, status);
     }
     if let Some(v) = video.take() {
@@ -1087,7 +1267,7 @@ fn run_engine(
         a.stop();
     }
     drop(tx);
-    log::info("Engine beendet.");
+    log::info("Engine stopped.");
     Ok(())
 }
 
@@ -1139,12 +1319,13 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
         marks,
         ..
     } = long;
+    let shot = video.shot.clone();
     video.stop();
     audio.stop();
     let result = (|| -> Result<(PathBuf, f64)> {
-        let avc = avc.ok_or_else(|| anyhow!("noch keine Videodaten (SPS/PPS fehlen)"))?;
+        let avc = avc.ok_or_else(|| anyhow!("no video data yet (SPS/PPS missing)"))?;
         if video_samples.is_empty() {
-            bail!("keine Videodaten aufgezeichnet");
+            bail!("no video data recorded");
         }
         let audio_opt = if audio_samples.is_empty() {
             None
@@ -1162,18 +1343,20 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
             audio_bitrate_bps: config.audio_bitrate_bps(),
         })?;
         let save_dir = config.resolved_save_dir();
-        let path = write_clip(&save_dir, &bytes, SystemTime::now())?;
+        let path = write_long_clip(&save_dir, &bytes, SystemTime::now())?;
+        shot.request_thumb(thumbs::thumb_path_for(&path));
+        storage::enforce_limit(config);
         if !marks.is_empty() {
             let sidecar = path.with_extension("bookmarks.txt");
             let mut text = String::new();
             for (i, m) in marks.iter().enumerate() {
-                text.push_str(&format!("{}  Marke {}\r\n", fmt_mark(*m), i + 1));
+                text.push_str(&format!("{}  Bookmark {}\r\n", fmt_mark(*m), i + 1));
             }
             if let Err(e) = std::fs::write(&sidecar, text) {
-                log::warn(&format!("Marken-Datei konnte nicht geschrieben werden: {e}"));
+                log::warn(&format!("Bookmark file could not be written: {e}"));
             } else {
                 log::info(&format!(
-                    "Marken gespeichert: {} ({} Marken)",
+                    "Bookmarks saved: {} ({} bookmarks)",
                     sidecar.display(),
                     marks.len()
                 ));
@@ -1188,7 +1371,7 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
     match result {
         Ok((path, secs)) => {
             log::info(&format!(
-                "Lange Aufnahme gespeichert: {} ({:.1} s, {:.2} MB)",
+                "Long recording saved: {} ({:.1} s, {:.2} MB)",
                 path.display(),
                 secs,
                 std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as f64 / (1024.0 * 1024.0)
@@ -1197,12 +1380,13 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
                 s.last_clip = Some(path.clone());
                 s.clip_count = s.clip_count.saturating_add(1);
                 s.long_recording = false;
-                s.message = format!("Lange Aufnahme gespeichert · {:.1} s", secs);
+                s.last_kind = "long".to_string();
+                s.message = format!("Long recording saved · {:.1} s", secs);
                 s.error = None;
             });
         }
         Err(e) => {
-            let msg = format!("Lange Aufnahme fehlgeschlagen: {e:#}");
+            let msg = format!("Long recording failed: {e:#}");
             log::error(&msg);
             set_status(status, |s| {
                 s.long_recording = false;
@@ -1230,14 +1414,15 @@ fn handle_save(
     audio: Option<&AudioState>,
     status: &SharedStatus,
     seconds: u32,
+    shot: &Arc<ShotControl>,
 ) {
-    set_status(status, |s| s.message = "Speichere Clip ...".to_string());
+    set_status(status, |s| s.message = "Saving clip ...".to_string());
 
     let result = (|| -> Result<(PathBuf, f64, usize, usize, usize, f64)> {
-        let avc = avc.ok_or_else(|| anyhow!("noch keine Videodaten (SPS/PPS fehlen)"))?;
+        let avc = avc.ok_or_else(|| anyhow!("no video data yet (SPS/PPS missing)"))?;
         let (video_samples, range) = video_ring
             .samples_for_clip(seconds as i64 * 10_000_000)
-            .ok_or_else(|| anyhow!("noch kein Keyframe im Puffer"))?;
+            .ok_or_else(|| anyhow!("no keyframe in the buffer yet"))?;
         let audio_samples = audio_ring.audio_for_clip(range.start_pts, range.end_pts);
         let audio_opt = if audio_samples.is_empty() {
             None
@@ -1260,6 +1445,8 @@ fn handle_save(
         let audio_seconds = audio_count as f64 * 1024.0 / 48_000.0;
         let save_dir = config.resolved_save_dir();
         let path = write_clip(&save_dir, &bytes, SystemTime::now())?;
+        shot.request_thumb(thumbs::thumb_path_for(&path));
+        storage::enforce_limit(config);
         let seconds = (range.end_pts - range.start_pts) as f64 / 10_000_000.0;
         Ok((path, seconds, size, video_count, audio_count, audio_seconds))
     })();
@@ -1268,7 +1455,7 @@ fn handle_save(
         Ok((path, seconds, size, video_count, audio_count, audio_seconds)) => {
             // Genau diese Zeile steht auch in Konsole und Logdatei.
             log::info(&format!(
-                "gespeichert: {} ({:.1} s, {:.2} MB, ohne Nachkodieren)",
+                "saved: {} ({:.1} s, {:.2} MB, without re-encoding)",
                 path.display(),
                 seconds,
                 size as f64 / (1024.0 * 1024.0)
@@ -1279,7 +1466,7 @@ fn handle_save(
                 0.0
             };
             log::info(&format!(
-                "Videospur im Clip: {video_count} Frames in {:.2} s ({:.1} fps), Zeitstempel aus QPC.",
+                "Video track in the clip: {video_count} frames in {:.2} s ({:.1} fps), timestamps from QPC.",
                 seconds, achieved_fps
             ));
             // Klar protokollieren, ob und welche Audioquellen in der Spur sind.
@@ -1287,14 +1474,14 @@ fn handle_save(
             let mic_label = audio.and_then(|a| a.microphone_label.as_deref());
             if audio_count == 0 {
                 log::warn(&format!(
-                    "Audiospur im Clip: NEIN (keine AAC-Pakete im Zeitfenster). Systemton: {}, Mikrofon: {}",
+                    "Audio track in the clip: NO (no AAC packets in the time window). PC audio: {}, microphone: {}",
                     match system_label {
-                        Some(l) => format!("ja ({l})"),
-                        None => "nein".to_string(),
+                        Some(l) => format!("yes ({l})"),
+                        None => "no".to_string(),
                     },
                     match mic_label {
-                        Some(l) => format!("ja ({l})"),
-                        None => "nein".to_string(),
+                        Some(l) => format!("yes ({l})"),
+                        None => "no".to_string(),
                     }
                 ));
             } else {
@@ -1310,30 +1497,32 @@ fn handle_save(
                     None => (0, 0, 0, 0.0, 0.0),
                 };
                 log::info(&format!(
-                    "Audiospur im Clip: JA, {audio_count} AAC-Frames ({audio_seconds:.2} s). Systemton: {} [{}] (Signal in {sys_sig}/{blocks} Bloecken, Peak {sys_peak:.3}); Mikrofon: {} [{}] (Signal in {mic_sig}/{blocks} Bloecken, Peak {mic_peak:.3}); Messwerte seit Aufnahmestart.",
+                    "Audio track in the clip: YES, {audio_count} AAC frames ({audio_seconds:.2} s). PC audio: {} [{}] (signal in {sys_sig}/{blocks} blocks, peak {sys_peak:.3}); microphone: {} [{}] (signal in {mic_sig}/{blocks} blocks, peak {mic_peak:.3}); measurements since capture start.",
                     match system_label {
-                        Some(_) => "ja",
-                        None => "nein",
+                        Some(_) => "yes",
+                        None => "no",
                     },
-                    system_label.unwrap_or("aus/nicht verfuegbar"),
+                    system_label.unwrap_or("off/not available"),
                     match mic_label {
-                        Some(_) => "ja",
-                        None => "nein",
+                        Some(_) => "yes",
+                        None => "no",
                     },
-                    mic_label.unwrap_or("aus/nicht verfuegbar"),
+                    mic_label.unwrap_or("off/not available"),
                 ));
             }
             set_status(status, |s| {
                 s.last_clip = Some(path.clone());
                 s.clip_count = s.clip_count.saturating_add(1);
-                s.message = format!("Gespeichert · {:.1} s", seconds);
+                s.last_kind = "clip".to_string();
+                s.message = format!("Saved · {:.1} s", seconds);
                 s.error = None;
             });
         }
         Err(e) => {
-            let msg = format!("Speichern fehlgeschlagen: {e:#}");
+            let msg = format!("Saving failed: {e:#}");
             log::error(&msg);
             set_status(status, |s| {
+                s.last_kind = "error".to_string();
                 s.message = msg.clone();
                 s.error = Some(msg);
             });

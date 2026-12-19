@@ -1,7 +1,7 @@
 //! Capture-Schleife: Takt, Frame-Versand, Schwarz-Erkennung/Fallback.
 
 use super::fallback::{Fallback, Switch};
-use super::frame_helper::{handle_shot, log_stats, pick_frame};
+use super::frame_helper::{handle_shot, handle_thumb, log_stats, pick_frame};
 use super::helpers::qpc_now_100ns;
 use super::prelude::*;
 use super::*;
@@ -16,17 +16,18 @@ pub(crate) fn capture_main(
     shot: Arc<ShotControl>,
 ) -> Result<()> {
     let mut capturer = Capturer::new(config.capture_cursor, config.monitor)?;
+    capturer.aspect = config.aspect_ratio_pair();
     let target = config.target_dimensions(capturer.source_width, capturer.source_height);
     capturer.configure_output(target.width, target.height)?;
     let out_w = target.width;
     let out_h = target.height;
     log::info(&format!(
-        "Capture gestartet: {} -> NV12 {}x{} @ max. {} fps, Mauszeiger {}",
+        "Capture started: {} -> NV12 {}x{} @ max. {} fps, mouse cursor {}",
         capturer.label,
         out_w,
         out_h,
         config.fps,
-        if config.capture_cursor { "an" } else { "aus" }
+        if config.capture_cursor { "on" } else { "off" }
     ));
     let _ = events.send(EngineEvent::CaptureStarted {
         generation,
@@ -114,6 +115,7 @@ pub(crate) fn capture_main(
         }
 
         handle_shot(&shot, events, &last_buffer, out_w, out_h);
+        handle_thumb(&shot, &last_buffer, out_w, out_h);
 
         match tx.try_send(RawVideoFrame {
             pts,
@@ -154,7 +156,7 @@ pub(crate) fn capture_main(
     }
     capturer.close();
     log::info(&format!(
-        "Capture beendet: {} Frames gesendet ({} frisch, {} wiederholt, {} schwarz, {} verworfen).",
+        "Capture stopped: {} frames sent ({} fresh, {} repeated, {} black, {} dropped).",
         sent,
         fresh_count,
         repeat_count,

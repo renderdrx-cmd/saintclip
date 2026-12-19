@@ -18,7 +18,7 @@ pub(super) unsafe fn read_back(
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     context
         .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-        .context("NV12-Staging-Textur konnte nicht gelesen werden")?;
+        .context("NV12 staging texture could not be read")?;
     let w = width as usize;
     let h = height as usize;
     let len = w * h * 3 / 2;

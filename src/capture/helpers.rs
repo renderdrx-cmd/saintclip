@@ -42,7 +42,7 @@ pub(super) fn save_shot(buffer: &IMFMediaBuffer, width: u32, height: u32, path: 
     let res = (|| -> Result<()> {
         let need = (width as usize) * (height as usize) * 3 / 2;
         if data.is_null() || (len as usize) < need {
-            bail!("Frame-Puffer zu klein ({} < {})", len, need);
+            bail!("frame buffer too small ({} < {})", len, need);
         }
         let nv12 = unsafe { std::slice::from_raw_parts(data, need) };
         let bgra = crate::screenshot::nv12_to_bgra(width, height, nv12);

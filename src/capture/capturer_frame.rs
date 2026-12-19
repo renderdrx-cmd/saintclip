@@ -29,7 +29,7 @@ impl Capturer {
                     if needs_rebuild {
                         if let Err(e) = self.rebuild_source(i) {
                             log::warn(&format!(
-                                "Capture: Neuaufbau von '{}' fehlgeschlagen: {e:#}",
+                                "Capture: rebuild of '{}' failed: {e:#}",
                                 self.sources[i].device_name
                             ));
                         }
@@ -37,12 +37,12 @@ impl Capturer {
                 }
                 Err(e) => {
                     log::warn(&format!(
-                        "Capture: Frame von '{}' nicht lesbar ({e:#}); baue neu auf.",
+                        "Capture: frame from '{}' not readable ({e:#}); rebuilding.",
                         self.sources[i].device_name
                     ));
                     if let Err(e2) = self.rebuild_source(i) {
                         log::warn(&format!(
-                            "Capture: Neuaufbau von '{}' fehlgeschlagen: {e2:#}",
+                            "Capture: rebuild of '{}' failed: {e2:#}",
                             self.sources[i].device_name
                         ));
                     }
@@ -56,7 +56,7 @@ impl Capturer {
             let out_view = self
                 .out_view
                 .as_ref()
-                .ok_or_else(|| anyhow!("Ausgabe-View fuer Videoprozessor fehlt"))?;
+                .ok_or_else(|| anyhow!("video processor output view missing"))?;
             unsafe {
                 // Pro Quelle eine Eingabe-View auf die gehaltene WGC-Textur.
                 let mut views: Vec<ID3D11VideoProcessorInputView> = Vec::with_capacity(self.sources.len());
@@ -75,7 +75,7 @@ impl Capturer {
                     let mut in_view: Option<ID3D11VideoProcessorInputView> = None;
                     self.video_device
                         .CreateVideoProcessorInputView(&tex, &self.processor_enum, &iv_desc, Some(&mut in_view))
-                        .context("Eingabe-View fuer Videoprozessor fehlgeschlagen")?;
+                        .context("video processor input view failed")?;
                     views.push(in_view.ok_or_else(|| anyhow!("Eingabe-View fehlt"))?);
                 }
 
@@ -106,7 +106,7 @@ impl Capturer {
                     let _ = ManuallyDrop::take(&mut stream.pInputSurface);
                     let _ = ManuallyDrop::take(&mut stream.pInputSurfaceRight);
                 }
-                blt.context("VideoProcessorBlt fehlgeschlagen")?;
+                blt.context("VideoProcessorBlt failed")?;
 
                 let (sample, buffer, is_black) = read_back(
                     &self.context,

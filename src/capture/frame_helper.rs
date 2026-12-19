@@ -15,15 +15,15 @@ pub(super) fn handle_shot(
     if let Some(path) = shot.take_request() {
         let saved = match last_buffer {
             Some(buffer) => super::helpers::save_shot(buffer, out_w, out_h, &path),
-            None => Err(anyhow!("noch kein Frame vorhanden")),
+            None => Err(anyhow!("no frame available yet")),
         };
         match saved {
             Ok(()) => {
-                log::info(&format!("Screenshot gespeichert: {}", path.display()));
+                log::info(&format!("Screenshot saved: {}", path.display()));
                 let _ = events.send(EngineEvent::ScreenshotSaved { path });
             }
             Err(e) => {
-                log::error(&format!("Screenshot fehlgeschlagen: {e:#}"));
+                log::error(&format!("Screenshot failed: {e:#}"));
                 let _ = events.send(EngineEvent::ScreenshotFailed {
                     message: format!("{e:#}"),
                 });
@@ -58,7 +58,42 @@ pub(super) fn pick_frame(
     }
 }
 
-/// Sekunden-Statistik der Aufnahme ins Log schreiben.
+/// Writes one small JPEG thumbnail from the latest NV12 frame. Called only
+/// once after a clip was saved; does nothing otherwise.
+pub(super) fn handle_thumb(
+    shot: &ShotControl,
+    last_buffer: &Option<IMFMediaBuffer>,
+    out_w: u32,
+    out_h: u32,
+) {
+    let Some(path) = shot.take_thumb_request() else {
+        return;
+    };
+    let Some(buffer) = last_buffer else {
+        return;
+    };
+    let mut data: *mut u8 = std::ptr::null_mut();
+    let mut len: u32 = 0;
+    if unsafe { buffer.Lock(&mut data, Some(&mut len), None) }.is_err() {
+        return;
+    }
+    let res = (|| -> Result<()> {
+        let need = (out_w as usize) * (out_h as usize) * 3 / 2;
+        if data.is_null() || (len as usize) < need {
+            bail!("frame buffer too small for a thumbnail");
+        }
+        let nv12 = unsafe { std::slice::from_raw_parts(data, need) };
+        crate::thumbs::save_nv12_thumb(&path, out_w, out_h, nv12)
+    })();
+    unsafe {
+        let _ = buffer.Unlock();
+    }
+    if let Err(e) = res {
+        log::warn(&format!("Thumbnail could not be written: {e:#}"));
+    }
+}
+
+/// Writes the per-second capture statistics to the log.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn log_stats(
     now: i64,
@@ -71,7 +106,7 @@ pub(super) fn log_stats(
 ) {
     let elapsed = (now - start).max(1) as f64;
     log::info(&format!(
-        "Capture: {:.1} fps gesendet ({} frisch, {} wiederholt, {} schwarz, {} verworfen wegen vollem Puffer)",
+        "Capture: {:.1} fps sent ({} fresh, {} repeated, {} black, {} dropped because the buffer was full)",
         sent as f64 * 10_000_000.0 / elapsed,
         fresh,
         repeat,

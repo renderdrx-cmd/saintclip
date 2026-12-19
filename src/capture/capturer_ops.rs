@@ -32,11 +32,23 @@ impl Capturer {
                         bottom: out_h as i32,
                     }
                 } else {
+                    // Optional centered crop to the configured aspect ratio.
+                    let mut cw = sw;
+                    let mut ch = sh;
+                    if let Some((aw, ah)) = self.aspect {
+                        if cw as i64 * ah as i64 > ch as i64 * aw as i64 {
+                            cw = (((ch as i64) * aw as i64) / ah as i64).max(2) as i32;
+                        } else {
+                            ch = (((cw as i64) * ah as i64) / aw as i64).max(2) as i32;
+                        }
+                    }
+                    let left = (sw - cw) / 2;
+                    let top = (sh - ch) / 2;
                     RECT {
-                        left: 0,
-                        top: 0,
-                        right: out_w as i32,
-                        bottom: out_h as i32,
+                        left,
+                        top,
+                        right: (left + cw).min(sw),
+                        bottom: (top + ch).min(sh),
                     }
                 };
                 (src_rect, dst)
@@ -48,7 +60,7 @@ impl Capturer {
         let width = width & !1;
         let height = height & !1;
         if width < 2 || height < 2 {
-            bail!("Zielaufloesung ungueltig: {width}x{height}");
+            bail!("invalid target resolution: {width}x{height}");
         }
         unsafe {
             let max_w = self.sources.iter().map(|s| s.pool_w as u32).max().unwrap_or(2).max(2);
@@ -66,11 +78,11 @@ impl Capturer {
             let processor_enum = self
                 .video_device
                 .CreateVideoProcessorEnumerator(&content)
-                .context("Videoprozessor-Enumerator (Skalierung) fehlgeschlagen")?;
+                .context("video processor enumerator (scaling) failed")?;
             let processor = self
                 .video_device
                 .CreateVideoProcessor(&processor_enum, 0)
-                .context("Videoprozessor (Skalierung) fehlgeschlagen")?;
+                .context("video processor (scaling) failed")?;
 
             let dst_full = RECT {
                 left: 0,
@@ -104,7 +116,7 @@ impl Capturer {
             let mut nv12: Option<ID3D11Texture2D> = None;
             self.device
                 .CreateTexture2D(&out_desc, None, Some(&mut nv12))
-                .context("NV12-Zieltextur konnte nicht erstellt werden")?;
+                .context("NV12 target texture could not be created")?;
             let mut staging: Option<ID3D11Texture2D> = None;
             let mut st_desc = out_desc;
             st_desc.Usage = D3D11_USAGE_STAGING;
@@ -112,7 +124,7 @@ impl Capturer {
             st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
             self.device
                 .CreateTexture2D(&st_desc, None, Some(&mut staging))
-                .context("NV12-Staging-Textur konnte nicht erstellt werden")?;
+                .context("NV12 staging texture could not be created")?;
 
             let nv12 = nv12.ok_or_else(|| anyhow!("NV12-Textur fehlt"))?;
             // Ausgabe-View einmal erzeugen und fuer alle Frames wiederverwenden.
@@ -125,7 +137,7 @@ impl Capturer {
             let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
             self.video_device
                 .CreateVideoProcessorOutputView(&nv12, &processor_enum, &ov_desc, Some(&mut out_view))
-                .context("Ausgabe-View fuer Videoprozessor fehlgeschlagen")?;
+                .context("video processor output view failed")?;
             self.nv12_texture = nv12;
             self.out_view = out_view;
             self.staging = staging.ok_or_else(|| anyhow!("Staging-Textur fehlt"))?;

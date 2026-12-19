@@ -25,6 +25,8 @@ pub(super) struct Capturer {
     pub(super) interop: IGraphicsCaptureItemInterop,
     pub(super) winrt_device: IDirect3DDevice,
     pub(super) include_cursor: bool,
+    /// Optional output aspect ratio (width, height) for a centered crop.
+    pub(super) aspect: Option<(u32, u32)>,
     pub(super) label: String,
 }
 

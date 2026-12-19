@@ -1,6 +1,6 @@
-//! Eigene, gezeichnete Oberflaeche (Direct2D/DirectWrite, monochrom):
-//! Hauptansicht mit Clip-Button, Reglern und Galerie sowie versteckter
-//! Erweitert-Ansicht (Shift+Klick auf das Logo oder Klick auf "v0.1").
+//! Own drawn user interface (Direct2D/DirectWrite, monochrome):
+//! Medal-like structure with sidebar, recorder panel, gallery, player and a
+//! full settings page.
 
 mod draw;
 mod layout;
@@ -10,8 +10,8 @@ use crate::autostart;
 use crate::autotune;
 use crate::capture::{self, MonitorInfo};
 use crate::config::{
-    hotkey_from_parts, key_name, parse_hotkey_combo, AppVolume, Config, Hotkey, HK_MOD_ALT,
-    HK_MOD_CONTROL, HK_MOD_SHIFT, HK_MOD_WIN, MAX_AUDIO_BITRATE_KBPS, MAX_BUFFER_MB,
+    hotkey_from_parts, key_name, parse_hotkey_combo, Config, ExtraHotkey, GameSetting, Hotkey,
+    HK_MOD_ALT, HK_MOD_CONTROL, HK_MOD_SHIFT, HK_MOD_WIN, MAX_AUDIO_BITRATE_KBPS, MAX_BUFFER_MB,
     MIN_AUDIO_BITRATE_KBPS, MIN_BUFFER_MB,
 };
 use crate::engine::{start_engine, EngineHandle, SharedStatus, Status};
@@ -19,23 +19,25 @@ use crate::favorites::Favorites;
 use crate::gallery::{self, ClipEntry, MediaKind, SortOrder};
 use crate::log;
 use crate::player::{Player, PlayerFrame, WM_PLAYER_FRAME};
+use crate::storage;
 use crate::theme::Theme;
+use crate::thumbs;
 use crate::toast::Toast;
 use crate::tray::{
     create_app_icon, Tray, CMD_EXIT, CMD_OPEN_CONFIG, CMD_OPEN_FOLDER, CMD_SAVE, CMD_SHOW, WM_TRAYICON,
 };
 use anyhow::{anyhow, Context, Result};
 use draw::Renderer;
-use layout::{compute, slider_fraction, Layout, MenuAction, Rect};
+use layout::{compute, slider_fraction, Layout, Rect};
 use std::ffi::c_void;
 use std::fs;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, UpdateWindow, PAINTSTRUCT,
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, UpdateWindow,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
@@ -59,31 +61,56 @@ const HKID_LONG: i32 = 11;
 const HKID_BOOKMARK: i32 = 12;
 const HKID_GAME_TOGGLE: i32 = 13;
 const TIMER_ID: usize = 1;
-/// Nachricht an die laufende Instanz: Fenster nach vorn holen.
+/// Message to the running instance: bring the window to the front.
 pub const WM_SHOW_FROM_SECOND: u32 = WM_APP + 2;
 const WINDOW_CLASS_NAME: PCWSTR = w!("SaintclipMainWindow");
 const WINDOW_TITLE: PCWSTR = w!("saintclip");
-const LOGICAL_WIDTH: f32 = 560.0;
-const LOGICAL_HEIGHT: f32 = 676.0;
+/// Minimum logical client size (the layout stays clean at and above this).
+const MIN_CLIENT_W: f32 = 1080.0;
+const MIN_CLIENT_H: f32 = 640.0;
+/// Initial logical client size.
+const INITIAL_W: f32 = 1280.0;
+const INITIAL_H: f32 = 800.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Main,
-    Advanced,
+    Settings,
     Player,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PopupKind {
-    Microphone,
-    Monitor,
-    Toast,
-    Quality,
-    Hotkeys,
-    ClipLengths,
-    GameMode,
-    AudioApps,
-    Sort,
+pub enum Tab {
+    Library,
+    Favorites,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Recording,
+    Storage,
+    App,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Filter {
+    All,
+    Favorites,
+    Clips,
+    Screenshots,
+    Long,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SliderId {
+    SystemVolume,
+    MicVolume,
+    MainClip,
+    ExtraClip(usize),
+    Bitrate,
+    AudioBitrate,
+    Buffer,
+    StorageLimit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,44 +129,59 @@ impl HotkeyTarget {
             HotkeyTarget::Main => "Clip 1".to_string(),
             HotkeyTarget::Extra(i) => format!("Clip {}", i + 2),
             HotkeyTarget::Screenshot => "Screenshot".to_string(),
-            HotkeyTarget::Long => "Lange Aufnahme".to_string(),
+            HotkeyTarget::Long => "Long recording".to_string(),
             HotkeyTarget::Bookmark => "Bookmark".to_string(),
-            HotkeyTarget::GameToggle => "Spiel an/aus".to_string(),
+            HotkeyTarget::GameToggle => "Recording toggle".to_string(),
         }
     }
 }
 
-pub struct PopupItem {
-    pub rect: Rect,
-    pub label: String,
-    pub value: String,
-    pub selected: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupKind {
+    Microphone,
+    Monitor,
+    Sort,
+    Resolution,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CtxAct {
+    Play,
+    Folder,
+    Rename,
+    Delete,
+}
+
+/// Click action of a drawn settings control (filled in by the layout).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Act {
+    SetKey(&'static str, Option<String>),
+    SetRow(&'static str, usize),
+    Slider(SliderId),
+    Hotkey(HotkeyTarget),
+    Popup(PopupKind),
+    Button(&'static str),
+    AddExtraHotkey,
+    RemoveExtraHotkey(usize),
+    RemoveGame(usize),
 }
 
 pub struct Popup {
     pub kind: PopupKind,
     pub panel: Rect,
-    pub items: Vec<PopupItem>,
+    /// (rect, label, value, selected)
+    pub items: Vec<(Rect, String, String, bool)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SliderKind {
-    Clip,
-    SystemVolume,
-    MicrophoneVolume,
-    Bitrate,
-    AudioBitrate,
-    Buffer,
+pub struct CtxMenu {
+    index: usize,
+    x: f32,
+    y: f32,
 }
 
-impl SliderKind {
-    /// Regler, die waehrend des Ziehens live an die Engine gehen (billig).
-    fn live(self) -> bool {
-        matches!(
-            self,
-            SliderKind::Clip | SliderKind::SystemVolume | SliderKind::MicrophoneVolume
-        )
-    }
+pub struct RenameState {
+    path: PathBuf,
+    buffer: String,
 }
 
 pub struct App {
@@ -156,27 +198,43 @@ pub struct App {
     client_h: f32,
     view: View,
     clips: Vec<ClipEntry>,
+    /// Indices into `clips` that are visible after tab/filter/search.
+    shown: Vec<usize>,
     monitors: Vec<MonitorInfo>,
     mic_devices: Vec<String>,
+    audio_apps: Vec<String>,
     gallery_scroll: f32,
+    settings_scroll: [f32; 3],
     last_clip_count: u32,
+    last_event: u32,
     last_status: Status,
     mouse: (f32, f32),
-    drag: Option<SliderKind>,
+    drag: Option<SliderId>,
     popup: Option<Popup>,
-    pending_delete: Option<(PathBuf, Instant)>,
+    ctx_menu: Option<CtxMenu>,
+    rename: Option<RenameState>,
+    new_game: Option<String>,
     auto_summary: Option<String>,
     notice: Option<String>,
     hotkeys: Vec<(i32, Hotkey)>,
     hotkey_target: Option<HotkeyTarget>,
     favorites: Favorites,
     sort_order: SortOrder,
+    filter: Filter,
+    tab: Tab,
+    search: String,
+    search_focus: bool,
+    settings_section: Section,
     autostart: bool,
-    settings_open: bool,
+    mic_test: bool,
     player: Option<Player>,
     player_path: Option<PathBuf>,
     player_frame: Option<PlayerFrame>,
     player_muted: bool,
+    used_bytes: u64,
+    drive: Option<(u64, u64)>,
+    fullscreen: bool,
+    saved_placement: Option<WINDOWPLACEMENT>,
     taskbar_created_msg: u32,
     icon: HICON,
     tick: u32,
@@ -195,7 +253,7 @@ fn key_down(vk: u16) -> bool {
     (unsafe { GetKeyState(vk as i32) } as u16 & 0x8000) != 0
 }
 
-/// Gewuenschte globale Hotkeys laut Konfiguration: (ID, Kombination).
+/// Wanted global hotkeys from the configuration: (ID, combo).
 fn desired_hotkeys(cfg: &Config) -> Vec<(i32, Hotkey)> {
     let mut out = vec![(HOTKEY_ID, cfg.hotkey_combo())];
     for (i, e) in cfg.extra_hotkeys.iter().enumerate().take(3) {
@@ -210,15 +268,6 @@ fn desired_hotkeys(cfg: &Config) -> Vec<(i32, Hotkey)> {
     out
 }
 
-fn next_clip_preset(cur: u32) -> u32 {
-    const PRESETS: [u32; 5] = [15, 30, 60, 90, 120];
-    PRESETS
-        .iter()
-        .copied()
-        .find(|p| *p > cur)
-        .unwrap_or(PRESETS[0])
-}
-
 fn next_volume_preset(cur: f32) -> f32 {
     const PRESETS: [f32; 6] = [1.0, 0.70, 0.50, 0.35, 0.0, 1.50];
     let idx = PRESETS
@@ -227,6 +276,25 @@ fn next_volume_preset(cur: f32) -> f32 {
         .map(|i| (i + 1) % PRESETS.len())
         .unwrap_or(0);
     PRESETS[idx]
+}
+
+fn next_free_fkey(cfg: &Config) -> String {
+    let used: Vec<String> = std::iter::once(cfg.hotkey.clone())
+        .chain(cfg.extra_hotkeys.iter().map(|e| e.key.clone()))
+        .chain([
+            cfg.screenshot_hotkey.clone(),
+            cfg.long_hotkey.clone(),
+            cfg.bookmark_hotkey.clone(),
+            cfg.game_toggle_hotkey.clone(),
+        ])
+        .collect();
+    for n in (1..=12).rev() {
+        let k = format!("F{n}");
+        if !used.iter().any(|u| u.eq_ignore_ascii_case(&k)) {
+            return k;
+        }
+    }
+    "Ctrl+Shift+F6".to_string()
 }
 
 impl App {
@@ -251,338 +319,82 @@ impl App {
         self.invalidate();
     }
 
-    pub(crate) fn hotkey_capture(&self) -> bool {
-        self.hotkey_target.is_some()
-    }
-
-    pub(crate) fn hotkeys_short(&self) -> String {
-        let mut keys = vec![self.config.hotkey.clone()];
-        for e in &self.config.extra_hotkeys {
-            keys.push(e.key.clone());
-        }
-        keys.join(" · ")
-    }
-
-    pub(crate) fn clip_lengths_short(&self) -> String {
-        let mut parts = vec![format!("{} s", self.config.clip_seconds)];
-        for e in &self.config.extra_hotkeys {
-            parts.push(format!("{} s", e.seconds));
-        }
-        parts.join("/")
-    }
-
-    pub(crate) fn audio_apps_short(&self) -> String {
-        let n = self.config.app_volumes.iter().filter(|a| (a.volume - 1.0).abs() > 0.001).count();
-        if n == 0 {
-            "Standard".to_string()
-        } else {
-            format!("{n} Apps")
-        }
-    }
-
     // ------------------------------------------------------------------
-    // Konfiguration
+    // Derived display values
     // ------------------------------------------------------------------
 
-    fn save_config(&mut self) {
-        if let Err(e) = self.config.save_to(&Config::config_path()) {
-            let msg = format!("Konfiguration konnte nicht gespeichert werden: {e}");
-            log::error(&msg);
-            self.notice = Some(msg);
-        }
-    }
-
-    fn sync_engine_config(&mut self) {
-        if let Some(engine) = &self.engine {
-            engine.update_config(self.config.clone());
-        }
-    }
-
-    fn update_tray_tip(&mut self) {
-        let tip = if self.last_status.long_recording {
-            "saintclip – Lange Aufnahme läuft".to_string()
+    pub(crate) fn active_filter(&self) -> Filter {
+        if self.tab == Tab::Favorites {
+            Filter::Favorites
         } else {
-            let state = if self.last_status.state == "Laeuft" {
-                "Läuft"
-            } else if self.last_status.state == "Pausiert" {
-                "Pausiert"
-            } else {
-                "Aufnahme aus"
-            };
-            format!(
-                "saintclip – {} – {} speichert die letzten {} s",
-                state, self.config.hotkey, self.config.clip_seconds
-            )
-        };
-        if tip != self.last_tip {
-            if let Some(tray) = self.tray.as_mut() {
-                tray.update_tip(&tip);
+            self.filter
+        }
+    }
+
+    pub(crate) fn status_line(&self) -> (String, bool) {
+        let st = &self.last_status;
+        if st.long_recording {
+            return ("Recording · Long".to_string(), true);
+        }
+        if let Some(name) = &st.game {
+            if st.state == "Paused" {
+                return ("Paused".to_string(), false);
             }
-            self.last_tip = tip;
+            return (format!("Recording · {name}"), true);
         }
-    }
-
-    /// Aendert die Konfiguration dauerhaft: speichern + live an die Engine.
-    fn apply_full<F: FnOnce(&mut Config)>(&mut self, f: F) {
-        let mut cfg = self.config.clone();
-        f(&mut cfg);
-        cfg.sanitize();
-        if cfg == self.config {
-            return;
-        }
-        let old_dir = self.config.resolved_save_dir();
-        self.config = cfg;
-        self.save_config();
-        self.sync_engine_config();
-        if self.config.resolved_save_dir() != old_dir {
-            self.popup = None;
-            self.reload_gallery();
-        }
-        self.update_tray_tip();
-        self.invalidate();
-    }
-
-    /// Aendert nur die lokale Anzeige/Konfiguration (fuer Regler waehrend des Ziehens).
-    fn apply_local<F: FnOnce(&mut Config)>(&mut self, live_to_engine: bool, f: F) {
-        let mut cfg = self.config.clone();
-        f(&mut cfg);
-        cfg.sanitize();
-        if cfg == self.config {
-            return;
-        }
-        self.config = cfg;
-        if live_to_engine {
-            self.sync_engine_config();
-        }
-        self.invalidate();
-    }
-
-    fn finish_drag(&mut self) {
-        if self.drag.take().is_none() {
-            return;
-        }
-        unsafe {
-            let _ = ReleaseCapture();
-        }
-        self.save_config();
-        self.sync_engine_config();
-        self.update_tray_tip();
-        self.invalidate();
-    }
-
-    fn begin_drag(&mut self, kind: SliderKind, x: f32) {
-        self.drag = Some(kind);
-        unsafe {
-            SetCapture(self.hwnd);
-        }
-        self.drag_slider_to(kind, x);
-    }
-
-    fn reload_gallery(&mut self) {
-        self.clips = gallery::list_clips(&self.config.resolved_save_dir());
-        gallery::sort_clips(&mut self.clips, self.sort_order);
-        self.pending_delete = None;
-        let max = compute(self).main.max_scroll;
-        self.gallery_scroll = self.gallery_scroll.clamp(0.0, max);
-        self.invalidate();
-    }
-
-    // ------------------------------------------------------------------
-    // Aktionen
-    // ------------------------------------------------------------------
-
-    fn request_save(&mut self) {
-        if let Some(engine) = &self.engine {
-            engine.request_save();
-        }
-    }
-
-    fn request_save_seconds(&mut self, seconds: u32) {
-        if let Some(engine) = &self.engine {
-            engine.request_save_seconds(seconds);
-        }
-    }
-
-    fn request_screenshot(&mut self) {
-        if let Some(engine) = &self.engine {
-            engine.request_screenshot();
-        }
-    }
-
-    fn request_long_toggle(&mut self) {
-        if let Some(engine) = &self.engine {
-            engine.request_long_toggle();
-        }
-    }
-
-    fn request_bookmark(&mut self) {
-        if let Some(engine) = &self.engine {
-            engine.request_bookmark();
-        }
-    }
-
-    fn request_game_toggle(&mut self) {
-        if let Some(engine) = &self.engine {
-            engine.request_game_toggle();
-        }
-    }
-
-    fn handle_hotkey(&mut self, id: i32) {
-        if self.hotkey_target.is_some() {
-            return;
-        }
-        match id {
-            HOTKEY_ID => self.request_save(),
-            HKID_SCREENSHOT => self.request_screenshot(),
-            HKID_LONG => self.request_long_toggle(),
-            HKID_BOOKMARK => self.request_bookmark(),
-            HKID_GAME_TOGGLE => self.request_game_toggle(),
-            i if (HKID_EXTRA_BASE..HKID_EXTRA_BASE + 3).contains(&i) => {
-                let idx = (i - HKID_EXTRA_BASE) as usize;
-                if let Some(e) = self.config.extra_hotkeys.get(idx) {
-                    let secs = e.seconds;
-                    self.request_save_seconds(secs);
+        match st.state.as_str() {
+            "Recording" | "Starting" => ("Recording".to_string(), true),
+            "Paused" => {
+                if self.config.game_mode == "games" && self.config.game_detection {
+                    ("Waiting for game".to_string(), false)
+                } else {
+                    ("Paused".to_string(), false)
                 }
             }
-            _ => {}
-        }
-    }
-
-    fn open_folder(&mut self) {
-        let dir = self.config.resolved_save_dir();
-        if let Err(e) = fs::create_dir_all(&dir) {
-            self.set_notice(format!("Ordner konnte nicht angelegt werden: {e}"));
-            return;
-        }
-        self.shell_open(&dir);
-    }
-
-    fn shell_open(&mut self, path: &Path) {
-        let wide = to_wide(&path.to_string_lossy());
-        let res = unsafe {
-            ShellExecuteW(
-                self.hwnd,
-                w!("open"),
-                PCWSTR(wide.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if res.0 as isize <= 32 {
-            self.set_notice(format!("Konnte nicht geöffnet werden: {}", path.display()));
-        }
-    }
-
-    fn reveal_in_explorer(&mut self, path: &Path) {
-        let exe = to_wide("explorer.exe");
-        let params = to_wide(&format!("/select,\"{}\"", path.display()));
-        let res = unsafe {
-            ShellExecuteW(
-                self.hwnd,
-                w!("open"),
-                PCWSTR(exe.as_ptr()),
-                PCWSTR(params.as_ptr()),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if res.0 as isize <= 32 {
-            self.set_notice(format!("Explorer konnte nicht geöffnet werden: {}", path.display()));
-        }
-    }
-
-    fn open_config(&mut self) {
-        let path = Config::config_path();
-        if !path.exists() {
-            let _ = fs::create_dir_all(Config::app_data_dir());
-            let _ = self.config.save_to(&path);
-        }
-        let exe = to_wide("notepad.exe");
-        let params = to_wide(&format!("\"{}\"", path.display()));
-        let res = unsafe {
-            ShellExecuteW(
-                self.hwnd,
-                w!("open"),
-                PCWSTR(exe.as_ptr()),
-                PCWSTR(params.as_ptr()),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if res.0 as isize <= 32 {
-            self.set_notice(format!("Editor konnte nicht geöffnet werden: {}", path.display()));
-        }
-    }
-
-    fn show_window(&mut self) {
-        unsafe {
-            if IsIconic(self.hwnd).as_bool() {
-                let _ = ShowWindow(self.hwnd, SW_RESTORE);
-            } else {
-                let _ = ShowWindow(self.hwnd, SW_SHOW);
-            }
-            let _ = SetForegroundWindow(self.hwnd);
-        }
-    }
-
-    fn choose_folder(&mut self) -> Option<PathBuf> {
-        let result = (|| -> Result<PathBuf> {
-            unsafe {
-                let dialog: IFileOpenDialog =
-                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
-                let opts = dialog.GetOptions()?;
-                dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
-                dialog.SetTitle(w!("Speicherort für Clips wählen"))?;
-                if dialog.Show(self.hwnd).is_err() {
-                    return Err(anyhow!("Auswahl abgebrochen"));
+            "Error" => ("Error".to_string(), false),
+            _ => {
+                if self.config.game_mode == "games" && self.config.game_detection {
+                    ("Waiting for game".to_string(), false)
+                } else {
+                    ("Recording".to_string(), false)
                 }
-                let item: IShellItem = dialog.GetResult()?;
-                let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
-                let text = name.to_string()?;
-                CoTaskMemFree(Some(name.0 as *const c_void));
-                Ok(PathBuf::from(text))
             }
-        })();
-        match result {
-            Ok(p) => Some(p),
-            Err(_) => None,
         }
     }
 
-    fn run_auto_setup(&mut self) {
-        self.notice = None;
-        let sys = autotune::detect();
-        let (mw, mh) = self.selected_monitor_size();
-        let (cfg, sentence) = autotune::recommend(&sys, mw, mh, &self.config);
-        log::info(&format!(
-            "PC einrichten: {} Kerne, {:.1} GB RAM, GPU '{}' ({:.1} GB VRAM), Hardware-Encoder: {}, Software-Encoder: {} -> {}",
-            sys.cores,
-            sys.ram_gb,
-            sys.gpu_name,
-            sys.gpu_vram_gb,
-            if sys.hw_encoders.is_empty() { "nein".to_string() } else { sys.hw_encoders.join(", ") },
-            if sys.sw_encoder { "ja" } else { "nein" },
-            sentence
-        ));
-        self.auto_summary = Some(sentence);
-        let old = self.config.clone();
-        let mut new_cfg = cfg;
-        new_cfg.sanitize();
-        let old_dir = old.resolved_save_dir();
-        self.config = new_cfg;
-        self.save_config();
-        self.sync_engine_config();
-        if self.config.resolved_save_dir() != old_dir {
-            self.reload_gallery();
-        }
-        self.update_tray_tip();
-        self.invalidate();
+    pub(crate) fn used_bytes(&self) -> u64 {
+        self.used_bytes
     }
 
-    // ------------------------------------------------------------------
-    // Popups (Mikrofon, Monitor)
-    // ------------------------------------------------------------------
+    pub(crate) fn drive_space(&self) -> Option<(u64, u64)> {
+        self.drive
+    }
+
+    pub(crate) fn drive_label(&self) -> String {
+        match self.drive {
+            Some((free, _)) => format!("{} free", storage::format_bytes(free)),
+            None => "–".to_string(),
+        }
+    }
+
+    pub(crate) fn mic_level(&self) -> f32 {
+        let peak = self
+            .last_status
+            .mic_stats
+            .as_ref()
+            .map(|s| s.snapshot().mic_peak)
+            .unwrap_or(0.0);
+        (peak * 2.5).clamp(0.0, 1.0)
+    }
+
+    pub(crate) fn renaming_path(&self) -> Option<&Path> {
+        self.rename.as_ref().map(|r| r.path.as_path())
+    }
+
+    pub(crate) fn current_clip(&self) -> Option<&ClipEntry> {
+        let path = self.player_path.as_ref()?;
+        self.clips.iter().find(|c| &c.path == path)
+    }
 
     fn microphone_is_off(&self) -> bool {
         let m = self.config.microphone.trim();
@@ -592,7 +404,7 @@ impl App {
             || m == "-"
     }
 
-    fn current_mic_value(&self) -> String {
+    pub(crate) fn mic_selected_value(&self) -> String {
         let m = self.config.microphone.trim();
         if self.microphone_is_off() {
             "off".to_string()
@@ -614,9 +426,9 @@ impl App {
     pub(crate) fn microphone_label(&self) -> String {
         let m = self.config.microphone.trim();
         if self.microphone_is_off() {
-            "Aus".to_string()
+            "Off".to_string()
         } else if m.eq_ignore_ascii_case("default") || m.eq_ignore_ascii_case("standard") {
-            "Standardgerät".to_string()
+            "Default device".to_string()
         } else if let Some(n) = self.mic_devices.iter().find(|n| n.eq_ignore_ascii_case(m)) {
             n.clone()
         } else if let Some(n) = self
@@ -626,12 +438,11 @@ impl App {
         {
             n.clone()
         } else {
-            format!("{m} (nicht gefunden)")
+            format!("{m} (not found)")
         }
     }
 
-    /// Aufnahmegroesse der aktuellen Monitorwahl (alle Monitore: Hauptmonitor-
-    /// Hoehe, Breiten skaliert und aufsummiert).
+    /// Recording size of the current monitor choice.
     pub(crate) fn selected_monitor_size(&self) -> (u32, u32) {
         if self.monitors.is_empty() {
             return (1920, 1080);
@@ -668,14 +479,14 @@ impl App {
 
     pub(crate) fn selected_monitor_label(&self) -> String {
         if self.monitors.is_empty() {
-            return "Kein Monitor gefunden".to_string();
+            return "No monitor found".to_string();
         }
         let (w, h) = self.selected_monitor_size();
         if self.config.monitor == capture::MONITOR_ALL {
-            return format!("Alle Monitore ({}) · {}×{}", self.monitors.len(), w, h);
+            return format!("All monitors ({}) · {}×{}", self.monitors.len(), w, h);
         }
         if self.config.monitor < 0 {
-            return format!("Hauptmonitor · {}×{}", w, h);
+            return format!("Primary monitor · {}×{}", w, h);
         }
         let i = self.effective_monitor_index();
         let m = &self.monitors[i];
@@ -684,20 +495,412 @@ impl App {
             i + 1,
             m.width,
             m.height,
-            if m.primary { " · Primär" } else { "" }
+            if m.primary { " · Primary" } else { "" }
         )
     }
 
-    /// Kurzer Text fuer das Settings-Menue.
-    pub(crate) fn selected_monitor_short(&self) -> String {
-        if self.config.monitor == capture::MONITOR_ALL {
-            "Alle".to_string()
-        } else if self.config.monitor < 0 || self.monitors.is_empty() {
-            "Haupt".to_string()
-        } else {
-            format!("Monitor {}", self.effective_monitor_index() + 1)
+    // ------------------------------------------------------------------
+    // Configuration
+    // ------------------------------------------------------------------
+
+    fn save_config(&mut self) {
+        if let Err(e) = self.config.save_to(&Config::config_path()) {
+            let msg = format!("Could not save the configuration: {e}");
+            log::error(&msg);
+            self.notice = Some(msg);
         }
     }
+
+    fn sync_engine_config(&mut self) {
+        if let Some(engine) = &self.engine {
+            engine.update_config(self.config.clone());
+        }
+    }
+
+    fn update_tray_tip(&mut self) {
+        let tip = if self.last_status.long_recording {
+            "saintclip – Long recording running".to_string()
+        } else {
+            let state = match self.last_status.state.as_str() {
+                "Recording" => "Recording",
+                "Paused" => "Paused",
+                _ => "Capture off",
+            };
+            format!(
+                "saintclip – {} – {} saves the last {} s",
+                state, self.config.hotkey, self.config.clip_seconds
+            )
+        };
+        if tip != self.last_tip {
+            if let Some(tray) = self.tray.as_mut() {
+                tray.update_tip(&tip);
+            }
+            self.last_tip = tip;
+        }
+    }
+
+    /// Changes the configuration permanently: save + live to the engine.
+    fn apply_full<F: FnOnce(&mut Config)>(&mut self, f: F) {
+        let mut cfg = self.config.clone();
+        f(&mut cfg);
+        cfg.sanitize();
+        if cfg == self.config {
+            return;
+        }
+        let old_dir = self.config.resolved_save_dir();
+        self.config = cfg;
+        self.save_config();
+        self.sync_engine_config();
+        if self.config.resolved_save_dir() != old_dir {
+            self.reload_gallery();
+        }
+        self.update_tray_tip();
+        self.invalidate();
+    }
+
+    /// Changes the local display/configuration (slider during drag).
+    fn apply_local<F: FnOnce(&mut Config)>(&mut self, live_to_engine: bool, f: F) {
+        let mut cfg = self.config.clone();
+        f(&mut cfg);
+        cfg.sanitize();
+        if cfg == self.config {
+            return;
+        }
+        self.config = cfg;
+        if live_to_engine {
+            self.sync_engine_config();
+        }
+        self.invalidate();
+    }
+
+    fn finish_drag(&mut self) {
+        if self.drag.take().is_none() {
+            return;
+        }
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        self.save_config();
+        self.sync_engine_config();
+        self.update_tray_tip();
+        self.invalidate();
+    }
+
+    fn begin_drag(&mut self, kind: SliderId, x: f32) {
+        self.drag = Some(kind);
+        unsafe {
+            SetCapture(self.hwnd);
+        }
+        self.drag_slider_to(kind, x);
+    }
+
+    fn refresh_shown(&mut self) {
+        let filter = self.active_filter();
+        let q = self.search.trim().to_lowercase();
+        self.shown = self
+            .clips
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                let pass_kind = match filter {
+                    Filter::All => true,
+                    Filter::Favorites => self.favorites.contains(&c.file_name),
+                    Filter::Clips => c.kind == MediaKind::Video && !gallery::is_long_recording(&c.file_name),
+                    Filter::Screenshots => c.kind == MediaKind::Photo,
+                    Filter::Long => c.kind == MediaKind::Video && gallery::is_long_recording(&c.file_name),
+                };
+                pass_kind && (q.is_empty() || c.file_name.to_lowercase().contains(&q))
+            })
+            .map(|(i, _)| i)
+            .collect();
+    }
+
+    fn reload_gallery(&mut self) {
+        let dir = self.config.resolved_save_dir();
+        self.clips = gallery::list_clips(&dir);
+        gallery::sort_clips(&mut self.clips, self.sort_order);
+        self.used_bytes = storage::dir_size(&dir);
+        self.drive = storage::drive_space(&dir);
+        self.refresh_shown();
+        self.ctx_menu = None;
+        let max = compute(self).main.max_scroll;
+        self.gallery_scroll = self.gallery_scroll.clamp(0.0, max);
+        self.invalidate();
+    }
+
+    // ------------------------------------------------------------------
+    // Actions
+    // ------------------------------------------------------------------
+
+    fn request_save(&mut self) {
+        if !self.config.clips_enabled {
+            self.set_notice("Clip capture is turned off. Enable it in Settings → Recording.");
+            return;
+        }
+        if let Some(engine) = &self.engine {
+            engine.request_save();
+        }
+    }
+
+    fn request_save_seconds(&mut self, seconds: u32) {
+        if !self.config.clips_enabled {
+            self.set_notice("Clip capture is turned off. Enable it in Settings → Recording.");
+            return;
+        }
+        if let Some(engine) = &self.engine {
+            engine.request_save_seconds(seconds);
+        }
+    }
+
+    fn request_screenshot(&mut self) {
+        if let Some(engine) = &self.engine {
+            engine.request_screenshot();
+        }
+    }
+
+    fn request_long_toggle(&mut self) {
+        if let Some(engine) = &self.engine {
+            engine.request_long_toggle();
+        }
+    }
+
+    fn request_bookmark(&mut self) {
+        if let Some(engine) = &self.engine {
+            engine.request_bookmark();
+        }
+    }
+
+    fn request_game_toggle(&mut self) {
+        if let Some(engine) = &self.engine {
+            engine.request_game_toggle();
+        }
+    }
+
+    fn handle_hotkey(&mut self, id: i32) {
+        if self.hotkey_target.is_some() {
+            return;
+        }
+        // F11 is the fullscreen key while our own window has focus; do not take
+        // a screenshot then unless the user configured a different screenshot key.
+        if id == HKID_SCREENSHOT {
+            let own_focus = unsafe { GetForegroundWindow() } == self.hwnd;
+            if own_focus && self.config.screenshot_combo().vk == 0x7A {
+                return;
+            }
+        }
+        match id {
+            HOTKEY_ID => self.request_save(),
+            HKID_SCREENSHOT => self.request_screenshot(),
+            HKID_LONG => self.request_long_toggle(),
+            HKID_BOOKMARK => self.request_bookmark(),
+            HKID_GAME_TOGGLE => self.request_game_toggle(),
+            i if (HKID_EXTRA_BASE..HKID_EXTRA_BASE + 3).contains(&i) => {
+                let idx = (i - HKID_EXTRA_BASE) as usize;
+                if let Some(e) = self.config.extra_hotkeys.get(idx) {
+                    let secs = e.seconds;
+                    self.request_save_seconds(secs);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn open_folder(&mut self) {
+        let dir = self.config.resolved_save_dir();
+        if let Err(e) = fs::create_dir_all(&dir) {
+            self.set_notice(format!("Could not create the folder: {e}"));
+            return;
+        }
+        self.shell_open(&dir);
+    }
+
+    fn shell_open(&mut self, path: &Path) {
+        let wide = to_wide(&path.to_string_lossy());
+        let res = unsafe {
+            ShellExecuteW(
+                self.hwnd,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if res.0 as isize <= 32 {
+            self.set_notice(format!("Could not open: {}", path.display()));
+        }
+    }
+
+    fn shell_open_url(&mut self, url: &str) {
+        let wide = to_wide(url);
+        let res = unsafe {
+            ShellExecuteW(
+                self.hwnd,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if res.0 as isize <= 32 {
+            self.set_notice("Could not open the mail app.");
+        }
+    }
+
+    fn reveal_in_explorer(&mut self, path: &Path) {
+        let exe = to_wide("explorer.exe");
+        let params = to_wide(&format!("/select,\"{}\"", path.display()));
+        let res = unsafe {
+            ShellExecuteW(
+                self.hwnd,
+                w!("open"),
+                PCWSTR(exe.as_ptr()),
+                PCWSTR(params.as_ptr()),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if res.0 as isize <= 32 {
+            self.set_notice(format!("Could not open Explorer: {}", path.display()));
+        }
+    }
+
+    fn open_config(&mut self) {
+        let path = Config::config_path();
+        if !path.exists() {
+            let _ = fs::create_dir_all(Config::app_data_dir());
+            let _ = self.config.save_to(&path);
+        }
+        let exe = to_wide("notepad.exe");
+        let params = to_wide(&format!("\"{}\"", path.display()));
+        let res = unsafe {
+            ShellExecuteW(
+                self.hwnd,
+                w!("open"),
+                PCWSTR(exe.as_ptr()),
+                PCWSTR(params.as_ptr()),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if res.0 as isize <= 32 {
+            self.set_notice(format!("Could not open the editor: {}", path.display()));
+        }
+    }
+
+    fn open_logs_folder(&mut self) {
+        let dir = Config::app_data_dir();
+        let _ = fs::create_dir_all(&dir);
+        self.shell_open(&dir);
+    }
+
+    fn copy_log(&mut self) {
+        let path = Config::log_path();
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        if text.is_empty() {
+            self.set_notice("The log file is empty.");
+            return;
+        }
+        // Keep the clipboard copy small: last 200 KB are enough for a report.
+        let slice = if text.len() > 200_000 {
+            let mut start = text.len() - 200_000;
+            while !text.is_char_boundary(start) {
+                start += 1;
+            }
+            &text[start..]
+        } else {
+            &text[..]
+        };
+        if let Err(e) = copy_to_clipboard(self.hwnd, slice) {
+            self.set_notice(format!("Could not copy the log: {e}"));
+        } else {
+            self.notice = Some("Log copied to the clipboard.".to_string());
+            self.invalidate();
+        }
+    }
+
+    fn report_bug(&mut self) {
+        let subject = format!("saintclip {} bug report", env!("CARGO_PKG_VERSION"));
+        let subject_enc: String = subject
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_string()
+                } else {
+                    format!("%{:02X}", c as u32)
+                }
+            })
+            .collect();
+        self.shell_open_url(&format!(
+            "mailto:renderdrx@gmail.com?subject={subject_enc}&body=Describe%20the%20bug%3A%0A%0ASteps%3A%0A"
+        ));
+    }
+
+    fn show_window(&mut self) {
+        unsafe {
+            if IsIconic(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+    }
+
+    fn choose_folder(&mut self) -> Option<PathBuf> {
+        let result = (|| -> Result<PathBuf> {
+            unsafe {
+                let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
+                let opts = dialog.GetOptions()?;
+                dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
+                dialog.SetTitle(w!("Choose the folder for clips"))?;
+                if dialog.Show(self.hwnd).is_err() {
+                    return Err(anyhow!("selection cancelled"));
+                }
+                let item: IShellItem = dialog.GetResult()?;
+                let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+                let text = name.to_string()?;
+                CoTaskMemFree(Some(name.0 as *const c_void));
+                Ok(PathBuf::from(text))
+            }
+        })();
+        result.ok()
+    }
+
+    fn run_auto_setup(&mut self) {
+        self.notice = None;
+        let sys = autotune::detect();
+        let (mw, mh) = self.selected_monitor_size();
+        let (cfg, sentence) = autotune::recommend(&sys, mw, mh, &self.config);
+        log::info(&format!(
+            "Set up PC: {} cores, {:.1} GB RAM, GPU '{}' ({:.1} GB VRAM), hardware encoder: {}, software encoder: {} -> {}",
+            sys.cores,
+            sys.ram_gb,
+            sys.gpu_name,
+            sys.gpu_vram_gb,
+            if sys.hw_encoders.is_empty() { "no".to_string() } else { sys.hw_encoders.join(", ") },
+            if sys.sw_encoder { "yes" } else { "no" },
+            sentence
+        ));
+        self.auto_summary = Some(sentence);
+        let old = self.config.clone();
+        let mut new_cfg = cfg;
+        new_cfg.sanitize();
+        let old_dir = old.resolved_save_dir();
+        self.config = new_cfg;
+        self.save_config();
+        self.sync_engine_config();
+        if self.config.resolved_save_dir() != old_dir {
+            self.reload_gallery();
+        }
+        self.update_tray_tip();
+        self.invalidate();
+    }
+
+    // ------------------------------------------------------------------
+    // Popups (dropdown lists)
+    // ------------------------------------------------------------------
 
     fn build_popup(&mut self, kind: PopupKind, anchor: Rect, options: Vec<(String, String, bool)>) {
         let s = self.scale;
@@ -708,80 +911,107 @@ impl App {
         let shown = options.len().min(max_items);
         let panel_w = anchor.w.max(236.0 * s).min(self.client_w - 16.0 * s).max(120.0 * s);
         let panel_h = shown as f32 * item_h + 8.0 * s;
-        let panel_x = (anchor.right() - panel_w)
+        let panel_x = (anchor.x)
             .clamp(8.0 * s, (self.client_w - panel_w - 8.0 * s).max(8.0 * s));
         let panel = Rect::new(panel_x, panel_y, panel_w, panel_h);
         let items = options
             .into_iter()
             .take(shown)
             .enumerate()
-            .map(|(i, (label, value, selected))| PopupItem {
-                rect: Rect::new(
-                    panel.x + 4.0 * s,
-                    panel.y + 4.0 * s + i as f32 * item_h,
-                    panel.w - 8.0 * s,
-                    item_h - 2.0 * s,
-                ),
-                label,
-                value,
-                selected,
+            .map(|(i, (label, value, selected))| {
+                (
+                    Rect::new(
+                        panel.x + 4.0 * s,
+                        panel.y + 4.0 * s + i as f32 * item_h,
+                        panel.w - 8.0 * s,
+                        item_h - 2.0 * s,
+                    ),
+                    label,
+                    value,
+                    selected,
+                )
             })
             .collect();
-        self.popup = Some(Popup {
-            kind,
-            panel,
-            items,
-        });
+        self.popup = Some(Popup { kind, panel, items });
+        self.ctx_menu = None;
         self.invalidate();
     }
 
-    fn open_mic_popup(&mut self, anchor: Rect) {
-        self.mic_devices = list_microphones();
-        let current = self.current_mic_value();
-        let mut options = vec![
-            ("Aus".to_string(), "off".to_string(), current == "off"),
-            (
-                "Standardgerät".to_string(),
-                "default".to_string(),
-                current == "default",
-            ),
-        ];
-        for d in &self.mic_devices {
-            options.push((d.clone(), d.clone(), current == *d));
+    fn open_popup(&mut self, kind: PopupKind, anchor: Rect) {
+        match kind {
+            PopupKind::Microphone => {
+                self.mic_devices = list_microphones();
+                let current = self.mic_selected_value();
+                let mut options = vec![
+                    ("Off".to_string(), "off".to_string(), current == "off"),
+                    (
+                        "Default device".to_string(),
+                        "default".to_string(),
+                        current == "default",
+                    ),
+                ];
+                for d in &self.mic_devices {
+                    options.push((d.clone(), d.clone(), current == *d));
+                }
+                self.build_popup(PopupKind::Microphone, anchor, options);
+            }
+            PopupKind::Monitor => {
+                self.monitors = capture::enumerate_monitors();
+                if self.monitors.is_empty() {
+                    self.set_notice("No monitors found.");
+                    return;
+                }
+                let current = self.config.monitor;
+                let mut options = vec![
+                    (
+                        "Primary monitor".to_string(),
+                        capture::MONITOR_PRIMARY.to_string(),
+                        current == capture::MONITOR_PRIMARY,
+                    ),
+                    (
+                        "All monitors side by side".to_string(),
+                        capture::MONITOR_ALL.to_string(),
+                        current == capture::MONITOR_ALL,
+                    ),
+                ];
+                for (i, m) in self.monitors.iter().enumerate() {
+                    let label = format!(
+                        "Monitor {} · {}×{}{}",
+                        i + 1,
+                        m.width,
+                        m.height,
+                        if m.primary { " · Primary" } else { "" }
+                    );
+                    options.push((label, i.to_string(), current == i as i32));
+                }
+                self.build_popup(PopupKind::Monitor, anchor, options);
+            }
+            PopupKind::Sort => {
+                let o = self.sort_order;
+                let options = vec![
+                    ("Newest first".to_string(), "newest".to_string(), o == SortOrder::Newest),
+                    ("Oldest first".to_string(), "oldest".to_string(), o == SortOrder::Oldest),
+                    ("Largest first".to_string(), "largest".to_string(), o == SortOrder::Largest),
+                    ("Name (A–Z)".to_string(), "name".to_string(), o == SortOrder::Name),
+                ];
+                self.build_popup(PopupKind::Sort, anchor, options);
+            }
+            PopupKind::Resolution => {
+                let cur = self.config.resolution.as_str();
+                let options: Vec<(String, String, bool)> = [
+                    ("source", "Source"),
+                    ("1440p", "1440p"),
+                    ("1080p", "1080p"),
+                    ("720p", "720p"),
+                    ("480p", "480p"),
+                    ("360p", "360p"),
+                ]
+                .iter()
+                .map(|(v, l)| (l.to_string(), v.to_string(), cur == *v))
+                .collect();
+                self.build_popup(PopupKind::Resolution, anchor, options);
+            }
         }
-        self.build_popup(PopupKind::Microphone, anchor, options);
-    }
-
-    fn open_monitor_popup(&mut self, anchor: Rect) {
-        self.monitors = capture::enumerate_monitors();
-        if self.monitors.is_empty() {
-            self.set_notice("Keine Monitore gefunden.");
-            return;
-        }
-        let current = self.config.monitor;
-        let mut options = vec![
-            (
-                "Hauptmonitor".to_string(),
-                capture::MONITOR_PRIMARY.to_string(),
-                current == capture::MONITOR_PRIMARY,
-            ),
-            (
-                "Alle Monitore nebeneinander".to_string(),
-                capture::MONITOR_ALL.to_string(),
-                current == capture::MONITOR_ALL,
-            ),
-        ];
-        for (i, m) in self.monitors.iter().enumerate() {
-            let label = format!(
-                "Monitor {} · {}×{}{}",
-                i + 1,
-                m.width,
-                m.height,
-                if m.primary { " · Primär" } else { "" }
-            );
-            options.push((label, i.to_string(), current == i as i32));
-        }
-        self.build_popup(PopupKind::Monitor, anchor, options);
     }
 
     fn handle_popup_click(&mut self, x: f32, y: f32) {
@@ -791,8 +1021,8 @@ impl App {
         let chosen = popup
             .items
             .iter()
-            .find(|it| it.rect.contains(x, y))
-            .map(|it| it.value.clone());
+            .find(|(r, _, _, _)| r.contains(x, y))
+            .map(|(_, _, v, _)| v.clone());
         if let Some(value) = chosen {
             match popup.kind {
                 PopupKind::Microphone => self.apply_full(|c| c.microphone = value),
@@ -801,18 +1031,6 @@ impl App {
                         self.apply_full(|c| c.monitor = idx);
                     }
                 }
-                PopupKind::Toast => {
-                    if value == "off" {
-                        self.apply_full(|c| c.toast = false);
-                    } else {
-                        self.apply_full(|c| {
-                            c.toast = true;
-                            c.toast_position = value;
-                        });
-                    }
-                }
-                PopupKind::Quality => self.apply_full(|c| c.quality = value),
-                PopupKind::GameMode => self.apply_full(|c| c.game_mode = value),
                 PopupKind::Sort => {
                     self.sort_order = match value.as_str() {
                         "oldest" => SortOrder::Oldest,
@@ -822,171 +1040,14 @@ impl App {
                     };
                     self.reload_gallery();
                 }
-                PopupKind::Hotkeys => {
-                    let target = if value == "main" {
-                        Some(HotkeyTarget::Main)
-                    } else if let Some(i) = value.strip_prefix("extra:") {
-                        i.parse::<usize>().ok().map(HotkeyTarget::Extra)
-                    } else {
-                        match value.as_str() {
-                            "screenshot" => Some(HotkeyTarget::Screenshot),
-                            "long" => Some(HotkeyTarget::Long),
-                            "bookmark" => Some(HotkeyTarget::Bookmark),
-                            "gametoggle" => Some(HotkeyTarget::GameToggle),
-                            _ => None,
-                        }
-                    };
-                    if let Some(t) = target {
-                        self.start_hotkey_capture(t);
-                    }
-                }
-                PopupKind::ClipLengths => {
-                    if value == "main" {
-                        let cur = self.config.clip_seconds;
-                        let next = next_clip_preset(cur);
-                        self.apply_full(|c| c.clip_seconds = next);
-                    } else if let Some(i) = value.strip_prefix("extra:") {
-                        if let Ok(i) = i.parse::<usize>() {
-                            let cur = self
-                                .config
-                                .extra_hotkeys
-                                .get(i)
-                                .map(|e| e.seconds)
-                                .unwrap_or(30);
-                            let next = next_clip_preset(cur);
-                            self.apply_full(|c| {
-                                if let Some(e) = c.extra_hotkeys.get_mut(i) {
-                                    e.seconds = next;
-                                }
-                            });
-                        }
-                    }
-                }
-                PopupKind::AudioApps => {
-                    let name = value;
-                    let cur = self
-                        .config
-                        .app_volumes
-                        .iter()
-                        .find(|a| a.name.eq_ignore_ascii_case(&name))
-                        .map(|a| a.volume)
-                        .unwrap_or(1.0);
-                    let next = next_volume_preset(cur);
-                    self.apply_full(|c| {
-                        c.app_volumes
-                            .retain(|a| !a.name.eq_ignore_ascii_case(&name));
-                        if (next - 1.0).abs() > 0.001 {
-                            c.app_volumes.push(AppVolume {
-                                name: name.clone(),
-                                volume: next,
-                            });
-                        }
-                    });
-                }
+                PopupKind::Resolution => self.apply_full(|c| c.resolution = value),
             }
         }
         self.invalidate();
     }
 
-    fn open_hotkeys_popup(&mut self, anchor: Rect) {
-        let cfg = &self.config;
-        let mut options = vec![(
-            "Clip 1".to_string(),
-            "main".to_string(),
-            false,
-        )];
-        for (i, e) in cfg.extra_hotkeys.iter().enumerate().take(3) {
-            options.push((format!("Clip {}", i + 2), format!("extra:{i}"), false));
-            let _ = e;
-        }
-        options.push(("Screenshot".to_string(), "screenshot".to_string(), false));
-        options.push(("Lange Aufnahme".to_string(), "long".to_string(), false));
-        options.push(("Bookmark".to_string(), "bookmark".to_string(), false));
-        options.push(("Spiel an/aus".to_string(), "gametoggle".to_string(), false));
-        // Werte sind die aktuellen Tasten.
-        let keys: Vec<String> = {
-            let mut k = vec![cfg.hotkey.clone()];
-            for e in cfg.extra_hotkeys.iter().take(3) {
-                k.push(e.key.clone());
-            }
-            k.push(cfg.screenshot_hotkey.clone());
-            k.push(cfg.long_hotkey.clone());
-            k.push(cfg.bookmark_hotkey.clone());
-            k.push(cfg.game_toggle_hotkey.clone());
-            k
-        };
-        for (opt, key) in options.iter_mut().zip(keys) {
-            opt.0 = format!("{}  ·  {}", opt.0, key);
-        }
-        self.build_popup(PopupKind::Hotkeys, anchor, options);
-    }
-
-    fn open_clip_lengths_popup(&mut self, anchor: Rect) {
-        let cfg = &self.config;
-        let mut options = vec![(
-            format!("Clip 1  ·  {} s", cfg.clip_seconds),
-            "main".to_string(),
-            false,
-        )];
-        for (i, e) in cfg.extra_hotkeys.iter().enumerate().take(3) {
-            options.push((
-                format!("Clip {}  ·  {} s", i + 2, e.seconds),
-                format!("extra:{i}"),
-                false,
-            ));
-        }
-        self.build_popup(PopupKind::ClipLengths, anchor, options);
-    }
-
-    fn open_game_mode_popup(&mut self, anchor: Rect) {
-        let m = self.config.game_mode.as_str();
-        let options = vec![
-            ("Immer".to_string(), "always".to_string(), m == "always"),
-            ("Nur in Spielen".to_string(), "games".to_string(), m == "games"),
-            ("Hotkey an/aus".to_string(), "toggle".to_string(), m == "toggle"),
-        ];
-        self.build_popup(PopupKind::GameMode, anchor, options);
-    }
-
-    fn open_sort_popup(&mut self, anchor: Rect) {
-        let o = self.sort_order;
-        let options = vec![
-            ("Neueste zuerst".to_string(), "newest".to_string(), o == SortOrder::Newest),
-            ("Älteste zuerst".to_string(), "oldest".to_string(), o == SortOrder::Oldest),
-            ("Größte zuerst".to_string(), "largest".to_string(), o == SortOrder::Largest),
-            ("Name (A–Z)".to_string(), "name".to_string(), o == SortOrder::Name),
-        ];
-        self.build_popup(PopupKind::Sort, anchor, options);
-    }
-
-    fn open_audio_apps_popup(&mut self, anchor: Rect) {
-        let apps = list_audio_apps();
-        if apps.is_empty() {
-            self.set_notice("Keine aktiven Audio-Apps gefunden.");
-            return;
-        }
-        let options = apps
-            .iter()
-            .map(|name| {
-                let v = self
-                    .config
-                    .app_volumes
-                    .iter()
-                    .find(|a| a.name.eq_ignore_ascii_case(name))
-                    .map(|a| a.volume)
-                    .unwrap_or(1.0);
-                (
-                    format!("{}  ·  {} %", name, (v * 100.0).round() as i32),
-                    name.clone(),
-                    (v - 1.0).abs() > 0.001,
-                )
-            })
-            .collect();
-        self.build_popup(PopupKind::AudioApps, anchor, options);
-    }
-
     // ------------------------------------------------------------------
-    // Hotkey
+    // Hotkeys
     // ------------------------------------------------------------------
 
     fn unregister_all(&mut self) {
@@ -1010,11 +1071,11 @@ impl App {
             } {
                 Ok(()) => {
                     self.hotkeys.push((id, hk));
-                    log::info(&format!("Globaler Hotkey {} registriert.", hk.display()));
+                    log::info(&format!("Global hotkey {} registered.", hk.display()));
                 }
                 Err(e) => {
                     let msg = format!(
-                        "Hotkey {} konnte nicht registriert werden (schon belegt?): {e}",
+                        "Hotkey {} could not be registered (already in use?): {e}",
                         hk.display()
                     );
                     log::warn(&msg);
@@ -1027,8 +1088,8 @@ impl App {
         }
     }
 
-    /// Meldet alle alten Hotkeys ab und registriert den neuen Satz. Bei einem
-    /// Konflikt wird der alte Satz wiederhergestellt.
+    /// Unregisters all old hotkeys and registers the new set. Restores the old
+    /// set on conflict.
     fn register_set(&mut self, new_set: &[(i32, Hotkey)]) -> Result<()> {
         let old = std::mem::take(&mut self.hotkeys);
         for (id, _) in &old {
@@ -1075,7 +1136,7 @@ impl App {
                 }
             }
             return Err(anyhow!(
-                "Hotkey {} konnte nicht registriert werden (schon belegt?): {e}",
+                "Hotkey {} could not be registered (already in use?): {e}",
                 hk.display()
             ));
         }
@@ -1129,24 +1190,19 @@ impl App {
         let desired = desired_hotkeys(&cfg);
         if desired.iter().filter(|(_, h)| *h == combo).count() > 1 {
             self.cancel_hotkey_capture();
-            self.set_notice(format!("Hotkey {} ist schon belegt.", display));
+            self.set_notice(format!("Hotkey {} is already in use.", display));
             return;
         }
         match self.register_set(&desired) {
             Ok(()) => {
                 self.hotkey_target = None;
-                let old_dir = self.config.resolved_save_dir();
                 self.config = cfg;
                 self.save_config();
                 self.sync_engine_config();
-                if self.config.resolved_save_dir() != old_dir {
-                    self.popup = None;
-                    self.reload_gallery();
-                }
                 self.notice = None;
                 self.update_tray_tip();
                 log::info(&format!(
-                    "Hotkey {} für {} registriert.",
+                    "Hotkey {} registered for {}.",
                     display,
                     target.label()
                 ));
@@ -1159,178 +1215,303 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Keyboard
+    // ------------------------------------------------------------------
+
     fn on_keydown(&mut self, vk: u32) {
-        if self.hotkey_target.is_none() {
+        if self.hotkey_target.is_some() {
+            if vk == VK_ESCAPE.0 as u32 {
+                self.cancel_hotkey_capture();
+                return;
+            }
+            if is_modifier_vk(vk) {
+                return;
+            }
+            let mut modifiers = 0u32;
+            if key_down(VK_CONTROL.0) {
+                modifiers |= HK_MOD_CONTROL;
+            }
+            if key_down(VK_MENU.0) {
+                modifiers |= HK_MOD_ALT;
+            }
+            if key_down(VK_SHIFT.0) {
+                modifiers |= HK_MOD_SHIFT;
+            }
+            if key_down(VK_LWIN.0) {
+                modifiers |= HK_MOD_WIN;
+            }
+            let Some(combo) = hotkey_from_parts(modifiers, vk) else {
+                self.cancel_hotkey_capture();
+                self.set_notice(format!(
+                    "Key {} is not supported (F1–F12, or a letter/digit with Ctrl/Alt/Shift).",
+                    key_name(vk)
+                ));
+                return;
+            };
+            self.commit_hotkey(combo);
+            return;
+        }
+
+        // F11: fullscreen on/off (works in every view).
+        if vk == 0x7A {
+            self.toggle_fullscreen();
+            return;
+        }
+        // Esc: leave fullscreen, cancel inputs, close popups, leave player.
+        if vk == 0x1B {
+            if self.rename.is_some() {
+                self.rename = None;
+                self.invalidate();
+                return;
+            }
+            if self.new_game.is_some() {
+                self.new_game = None;
+                self.invalidate();
+                return;
+            }
+            if self.popup.is_some() {
+                self.popup = None;
+                self.invalidate();
+                return;
+            }
+            if self.ctx_menu.is_some() {
+                self.ctx_menu = None;
+                self.invalidate();
+                return;
+            }
+            if self.fullscreen {
+                self.toggle_fullscreen();
+                return;
+            }
+            if self.search_focus {
+                self.search_focus = false;
+                self.invalidate();
+                return;
+            }
             if self.view == View::Player {
-                match vk {
-                    0x1B => self.close_player(), // Esc: zurueck zur Galerie
-                    0x20 => {
-                        // Leertaste: Play/Pause
-                        if let Some(p) = &self.player {
-                            p.toggle();
-                        }
-                        self.invalidate();
-                    }
-                    _ => {}
-                }
+                self.close_player();
             }
             return;
         }
-        if vk == VK_ESCAPE.0 as u32 {
-            self.cancel_hotkey_capture();
+        // Text inputs
+        if self.rename.is_some() || self.new_game.is_some() || self.search_focus {
+            match vk {
+                0x08 => {
+                    // Backspace
+                    if let Some(r) = self.rename.as_mut() {
+                        r.buffer.pop();
+                    } else if let Some(b) = self.new_game.as_mut() {
+                        b.pop();
+                    } else if self.search_focus {
+                        self.search.pop();
+                        self.refresh_shown();
+                    }
+                    self.invalidate();
+                    return;
+                }
+                0x0D => {
+                    // Enter
+                    if self.rename.is_some() {
+                        self.commit_rename();
+                    } else if self.new_game.is_some() {
+                        self.commit_new_game();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if self.view == View::Player {
+            match vk {
+                0x20 => {
+                    // Space: play/pause
+                    if let Some(p) = &self.player {
+                        p.toggle();
+                    }
+                    self.invalidate();
+                }
+                0x25 => self.player_step(-5.0),
+                0x27 => self.player_step(5.0),
+                _ => {}
+            }
+        }
+    }
+
+    fn on_char(&mut self, ch: char) {
+        if ch.is_control() {
             return;
         }
-        if is_modifier_vk(vk) {
+        if let Some(r) = self.rename.as_mut() {
+            if r.buffer.chars().count() < 120 {
+                r.buffer.push(ch);
+            }
+            self.invalidate();
             return;
         }
-        let mut modifiers = 0u32;
-        if key_down(VK_CONTROL.0) {
-            modifiers |= HK_MOD_CONTROL;
-        }
-        if key_down(VK_MENU.0) {
-            modifiers |= HK_MOD_ALT;
-        }
-        if key_down(VK_SHIFT.0) {
-            modifiers |= HK_MOD_SHIFT;
-        }
-        if key_down(VK_LWIN.0) {
-            modifiers |= HK_MOD_WIN;
-        }
-        let Some(combo) = hotkey_from_parts(modifiers, vk) else {
-            self.cancel_hotkey_capture();
-            self.set_notice(format!(
-                "Taste {} wird nicht unterstützt (F1–F12 oder Buchstabe/Ziffer mit Ctrl/Alt/Shift).",
-                key_name(vk)
-            ));
+        if let Some(b) = self.new_game.as_mut() {
+            if b.chars().count() < 64 && !ch.is_whitespace() {
+                b.push(ch);
+            }
+            self.invalidate();
             return;
-        };
-        self.commit_hotkey(combo);
+        }
+        if self.search_focus && self.search.chars().count() < 80 {
+            self.search.push(ch);
+            self.refresh_shown();
+            self.gallery_scroll = 0.0;
+            self.invalidate();
+        }
     }
 
     // ------------------------------------------------------------------
-    // Maus / Regler / Galerie
+    // Fullscreen
     // ------------------------------------------------------------------
 
-    fn slider_rect(&self, kind: SliderKind) -> Rect {
+    fn toggle_fullscreen(&mut self) {
+        unsafe {
+            if !self.fullscreen {
+                let mut wp = WINDOWPLACEMENT {
+                    length: size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                if GetWindowPlacement(self.hwnd, &mut wp).is_ok() {
+                    self.saved_placement = Some(wp);
+                }
+                let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+                    let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
+                    let new_style = (style & !(WS_OVERLAPPEDWINDOW.0 as isize))
+                        | WS_POPUP.0 as isize
+                        | WS_VISIBLE.0 as isize;
+                    SetWindowLongPtrW(self.hwnd, GWL_STYLE, new_style);
+                    let r = mi.rcMonitor;
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND_TOP,
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
+                    );
+                    self.fullscreen = true;
+                }
+            } else {
+                let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
+                let new_style = (style & !(WS_POPUP.0 as isize))
+                    | WS_OVERLAPPEDWINDOW.0 as isize;
+                SetWindowLongPtrW(self.hwnd, GWL_STYLE, new_style);
+                if let Some(wp) = self.saved_placement.take() {
+                    let _ = SetWindowPlacement(self.hwnd, &wp);
+                } else {
+                    let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                }
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+                self.fullscreen = false;
+            }
+        }
+        self.resize_renderer();
+    }
+
+    // ------------------------------------------------------------------
+    // Mouse
+    // ------------------------------------------------------------------
+
+    fn drag_slider_to(&mut self, kind: SliderId, mx: f32) {
         let l = compute(self);
-        match kind {
-            SliderKind::Clip => l.main.clip_slider,
-            SliderKind::SystemVolume => l.main.sys_slider,
-            SliderKind::MicrophoneVolume => l.main.mic_slider,
-            SliderKind::Bitrate => l.adv.bitrate_slider,
-            SliderKind::AudioBitrate => l.adv.audio_slider,
-            SliderKind::Buffer => l.adv.buffer_slider,
+        let rect = match kind {
+            SliderId::SystemVolume | SliderId::MicVolume => {
+                let mut found = Rect::default();
+                for wd in &l.settings.widgets {
+                    if wd.act == Some(Act::Slider(kind)) {
+                        let r = wd.rect;
+                        found = Rect::new(r.x, r.y + 22.0 * self.scale, r.w, 24.0 * self.scale);
+                    }
+                }
+                found
+            }
+            _ => {
+                let mut found = Rect::default();
+                for wd in &l.settings.widgets {
+                    if wd.act == Some(Act::Slider(kind)) {
+                        let r = wd.rect;
+                        found = Rect::new(r.x, r.y + 22.0 * self.scale, r.w, 24.0 * self.scale);
+                    }
+                }
+                found
+            }
+        };
+        if rect.w <= 1.0 {
+            return;
         }
-    }
-
-    fn drag_slider_to(&mut self, kind: SliderKind, mx: f32) {
-        let rect = self.slider_rect(kind);
         let frac = slider_fraction(rect, self.scale, mx);
-        let live = kind.live();
+        let live = matches!(kind, SliderId::SystemVolume | SliderId::MicVolume);
         match kind {
-            SliderKind::Clip => {
+            SliderId::MainClip => {
                 let v = (crate::config::MIN_CLIP_SECONDS as f32
                     + frac
                         * (crate::config::MAX_CLIP_SECONDS - crate::config::MIN_CLIP_SECONDS) as f32)
                     .round() as u32;
                 self.apply_local(live, |c| c.clip_seconds = v);
             }
-            SliderKind::SystemVolume => {
+            SliderId::ExtraClip(i) => {
+                let v = (crate::config::MIN_CLIP_SECONDS as f32
+                    + frac
+                        * (crate::config::MAX_CLIP_SECONDS - crate::config::MIN_CLIP_SECONDS) as f32)
+                    .round() as u32;
+                self.apply_local(live, |c| {
+                    if let Some(e) = c.extra_hotkeys.get_mut(i) {
+                        e.seconds = v;
+                    }
+                });
+            }
+            SliderId::SystemVolume => {
                 let v = ((frac * 2.0 * 20.0).round() / 20.0).clamp(0.0, 2.0);
                 self.apply_local(live, |c| c.system_volume = v);
             }
-            SliderKind::MicrophoneVolume => {
+            SliderId::MicVolume => {
                 let v = ((frac * 2.0 * 20.0).round() / 20.0).clamp(0.0, 2.0);
                 self.apply_local(live, |c| c.microphone_volume = v);
             }
-            SliderKind::Bitrate => {
+            SliderId::Bitrate => {
                 let v = (1.0 + frac * 39.0).round().clamp(1.0, 40.0) as u32;
                 self.apply_local(false, |c| c.bitrate_mbps = Some(v));
             }
-            SliderKind::AudioBitrate => {
+            SliderId::AudioBitrate => {
                 let v = (MIN_AUDIO_BITRATE_KBPS as f32
                     + frac * (MAX_AUDIO_BITRATE_KBPS - MIN_AUDIO_BITRATE_KBPS) as f32)
                     .round() as u32;
                 self.apply_local(false, |c| c.audio_bitrate_kbps = v);
             }
-            SliderKind::Buffer => {
+            SliderId::Buffer => {
                 let raw = MIN_BUFFER_MB as f32 + frac * (MAX_BUFFER_MB - MIN_BUFFER_MB) as f32;
                 let v = (((raw / 16.0).round() * 16.0) as u32).clamp(MIN_BUFFER_MB, MAX_BUFFER_MB);
                 self.apply_local(false, |c| c.buffer_mb = v);
             }
+            SliderId::StorageLimit => {
+                let v = (1.0 + frac * 499.0).round().clamp(1.0, 500.0) as u32;
+                self.apply_local(false, |c| c.storage_limit_gb = v);
+            }
         }
     }
 
-    fn handle_gallery_click(&mut self, l: &Layout, x: f32, y: f32, _dbl: bool) {
-        let m = &l.main;
-        if !m.gallery_area.contains(x, y) {
-            return;
-        }
-        let Some(row) = m
-            .rows
-            .iter()
-            .find(|r| r.rect.contains(x, y) && r.rect.bottom() > m.gallery_area.y && r.rect.y < m.gallery_area.bottom())
-        else {
+    fn open_clip(&mut self, index: usize) {
+        let Some(clip) = self.clips.get(index).cloned() else {
             return;
         };
-        let Some(clip) = self.clips.get(row.index).cloned() else {
-            return;
-        };
-
-        // Stern: Favorit umschalten, Player bleibt zu.
-        if row.star.contains(x, y) {
-            let fav = self.favorites.toggle(&clip.file_name);
-            if let Err(e) = self.favorites.save() {
-                self.set_notice(format!("Favoriten konnten nicht gespeichert werden: {e}"));
-            } else {
-                log::info(&format!(
-                    "Favorit {}: {}",
-                    if fav { "+" } else { "-" },
-                    clip.file_name
-                ));
-            }
-            self.invalidate();
-            return;
-        }
-
-        if let Some((pending, _)) = &self.pending_delete {
-            if pending == &clip.path {
-                if row.confirm_yes.contains(x, y) {
-                    self.pending_delete = None;
-                    match fs::remove_file(&clip.path) {
-                        Ok(()) => {
-                            log::info(&format!("geloescht: {}", clip.path.display()));
-                            self.notice = None;
-                            self.reload_gallery();
-                        }
-                        Err(e) => self.set_notice(format!("Löschen fehlgeschlagen: {e}")),
-                    }
-                    self.invalidate();
-                    return;
-                }
-                if row.confirm_no.contains(x, y) {
-                    self.pending_delete = None;
-                    self.invalidate();
-                    return;
-                }
-                if row.play.contains(x, y) || row.explorer.contains(x, y) || row.delete.contains(x, y) {
-                    self.pending_delete = None;
-                } else {
-                    return;
-                }
-            }
-        }
-
-        if row.explorer.contains(x, y) {
-            self.reveal_in_explorer(&clip.path);
-            return;
-        }
-        if row.delete.contains(x, y) {
-            self.pending_delete = Some((clip.path.clone(), Instant::now()));
-            self.invalidate();
-            return;
-        }
-        // Bilder oeffnen den Standard-Viewer, Videos die grosse Abspielansicht.
         if clip.kind == MediaKind::Photo {
             self.shell_open(&clip.path);
             return;
@@ -1338,20 +1519,690 @@ impl App {
         self.open_player(&clip.path);
     }
 
+    fn handle_ctx_click(&mut self, x: f32, y: f32) {
+        let l = compute(self);
+        let Some(ctx) = &l.main.ctx else {
+            self.ctx_menu = None;
+            return;
+        };
+        let mut action = None;
+        for (_, act, rect) in &ctx.items {
+            if rect.contains(x, y) {
+                action = Some(*act);
+                break;
+            }
+        }
+        let Some(index) = self.ctx_menu.as_ref().map(|m| m.index) else {
+            return;
+        };
+        self.ctx_menu = None;
+        let Some(clip) = self.clips.get(index).cloned() else {
+            self.invalidate();
+            return;
+        };
+        match action {
+            Some(CtxAct::Play) => self.open_clip(index),
+            Some(CtxAct::Folder) => self.reveal_in_explorer(&clip.path),
+            Some(CtxAct::Rename) => {
+                self.rename = Some(RenameState {
+                    path: clip.path.clone(),
+                    buffer: clip.file_name.clone(),
+                });
+            }
+            Some(CtxAct::Delete) => self.delete_clip(index),
+            None => {}
+        }
+        self.invalidate();
+    }
+
+    fn delete_clip(&mut self, index: usize) {
+        let Some(clip) = self.clips.get(index).cloned() else {
+            return;
+        };
+        match storage::delete_file(&clip.path, self.config.use_recycle_bin) {
+            Ok(()) => {
+                log::info(&format!("Deleted: {}", clip.path.display()));
+                if self.player_path.as_ref() == Some(&clip.path) {
+                    self.close_player();
+                }
+                self.notice = None;
+                self.reload_gallery();
+            }
+            Err(e) => self.set_notice(format!("Delete failed: {e}")),
+        }
+    }
+
+    fn commit_rename(&mut self) {
+        let Some(state) = self.rename.take() else {
+            return;
+        };
+        let raw = state.buffer.trim().to_string();
+        let invalid = |c: char| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
+        let mut name: String = raw.chars().filter(|c| !invalid(*c)).collect();
+        name = name.trim_matches(['.', ' ']).to_string();
+        if name.is_empty() {
+            self.rename = Some(state);
+            self.set_notice("The name must not be empty.");
+            return;
+        }
+        let old_ext = state
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_string();
+        let has_ext = Path::new(&name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| !e.is_empty());
+        if !has_ext && !old_ext.is_empty() {
+            name = format!("{name}.{old_ext}");
+        }
+        let Some(parent) = state.path.parent() else {
+            return;
+        };
+        let target = parent.join(&name);
+        if target == state.path {
+            self.invalidate();
+            return;
+        }
+        if target.exists() {
+            self.set_notice("A file with this name already exists.");
+            self.invalidate();
+            return;
+        }
+        match fs::rename(&state.path, &target) {
+            Ok(()) => {
+                let old_thumb = thumbs::thumb_path_for(&state.path);
+                let new_thumb = thumbs::thumb_path_for(&target);
+                if old_thumb.is_file() {
+                    let _ = fs::rename(&old_thumb, &new_thumb);
+                }
+                log::info(&format!(
+                    "Renamed: {} -> {}",
+                    state.path.display(),
+                    target.display()
+                ));
+                if self.player_path.as_ref() == Some(&state.path) {
+                    self.player_path = Some(target.clone());
+                    self.close_player();
+                }
+                self.notice = None;
+                self.reload_gallery();
+            }
+            Err(e) => self.set_notice(format!("Rename failed: {e}")),
+        }
+        self.invalidate();
+    }
+
+    fn commit_new_game(&mut self) {
+        let Some(buf) = self.new_game.take() else {
+            return;
+        };
+        let name = buf.trim().to_string();
+        if name.is_empty() {
+            self.invalidate();
+            return;
+        }
+        self.apply_full(|c| {
+            c.custom_games.push(GameSetting {
+                name: name.clone(),
+                mode: "clips".to_string(),
+                quality: "default".to_string(),
+            });
+        });
+        self.invalidate();
+    }
+
+    fn on_right_click(&mut self, x: f32, y: f32) {
+        if self.popup.is_some() || self.rename.is_some() {
+            return;
+        }
+        if self.view == View::Main {
+            let l = compute(self);
+            if let Some(card) = l
+                .main
+                .cards
+                .iter()
+                .find(|c| c.rect.contains(x, y) && c.rect.bottom() > l.main.cards_area.y && c.rect.y < l.main.cards_area.bottom())
+            {
+                if l.main.cards_area.contains(x, y) {
+                    self.ctx_menu = Some(CtxMenu {
+                        index: card.index,
+                        x,
+                        y,
+                    });
+                    self.search_focus = false;
+                    self.invalidate();
+                    return;
+                }
+            }
+        }
+        self.ctx_menu = None;
+        self.invalidate();
+    }
+
+    fn on_mouse_down(&mut self, x: f32, y: f32, shift: bool) {
+        self.mouse = (x, y);
+        let l = compute(self);
+
+        // Rename dialog is modal.
+        if self.rename.is_some() {
+            if let Some(rm) = &l.main.rename {
+                if rm.ok.contains(x, y) {
+                    self.commit_rename();
+                } else if rm.cancel.contains(x, y) {
+                    self.rename = None;
+                    self.invalidate();
+                }
+            }
+            return;
+        }
+        if self.popup.is_some() {
+            self.handle_popup_click(x, y);
+            return;
+        }
+        if self.ctx_menu.is_some() {
+            self.handle_ctx_click(x, y);
+            return;
+        }
+        match self.view {
+            View::Settings => self.mouse_down_settings(&l, x, y),
+            View::Player => self.mouse_down_player(&l, x, y),
+            View::Main => self.mouse_down_main(&l, x, y, shift),
+        }
+    }
+
+    fn mouse_down_main(&mut self, l: &Layout, x: f32, y: f32, shift: bool) {
+        let m = &l.main;
+        // Sidebar
+        if m.logo.contains(x, y) {
+            if shift {
+                self.open_settings(Section::App);
+            }
+            return;
+        }
+        if m.nav_library.contains(x, y) {
+            self.tab = Tab::Library;
+            self.gallery_scroll = 0.0;
+            self.refresh_shown();
+            self.invalidate();
+            return;
+        }
+        if m.nav_favorites.contains(x, y) {
+            self.tab = Tab::Favorites;
+            self.gallery_scroll = 0.0;
+            self.refresh_shown();
+            self.invalidate();
+            return;
+        }
+        if m.version.contains(x, y) {
+            self.open_settings(Section::App);
+            return;
+        }
+        if m.gear.contains(x, y) {
+            self.open_settings(Section::Recording);
+            return;
+        }
+        if !m.content.contains(x, y) {
+            return;
+        }
+        // Recorder panel
+        if m.big_clip.contains(x, y) {
+            self.request_save();
+            return;
+        }
+        if m.quick_clip.contains(x, y) {
+            self.request_save();
+            return;
+        }
+        if m.quick_long.contains(x, y) {
+            self.request_long_toggle();
+            return;
+        }
+        if m.quick_shot.contains(x, y) {
+            self.request_screenshot();
+            return;
+        }
+        if m.auto_button.contains(x, y) {
+            self.run_auto_setup();
+            return;
+        }
+        // Gallery header
+        if m.search.contains(x, y) {
+            self.search_focus = true;
+            self.invalidate();
+            return;
+        }
+        self.search_focus = false;
+        for (f, rect) in &m.filters {
+            if rect.contains(x, y) {
+                self.tab = Tab::Library;
+                self.filter = *f;
+                self.gallery_scroll = 0.0;
+                self.refresh_shown();
+                self.invalidate();
+                return;
+            }
+        }
+        if m.sort.contains(x, y) {
+            self.open_popup(PopupKind::Sort, m.sort);
+            return;
+        }
+        // Cards
+        if m.cards_area.contains(x, y) {
+            if let Some(card) = m
+                .cards
+                .iter()
+                .find(|c| c.rect.contains(x, y))
+            {
+                let index = card.index;
+                if card.star.contains(x, y) {
+                    if let Some(clip) = self.clips.get(index) {
+                        let fav = self.favorites.toggle(&clip.file_name);
+                        if let Err(e) = self.favorites.save() {
+                            self.set_notice(format!("Could not save favorites: {e}"));
+                        } else {
+                            log::info(&format!(
+                                "Favorite {}: {}",
+                                if fav { "+" } else { "-" },
+                                clip.file_name
+                            ));
+                        }
+                        self.refresh_shown();
+                        self.invalidate();
+                    }
+                    return;
+                }
+                self.open_clip(index);
+                return;
+            }
+        }
+    }
+
+    fn open_settings(&mut self, section: Section) {
+        if self.hotkey_target.is_some() {
+            self.cancel_hotkey_capture();
+        }
+        self.view = View::Settings;
+        self.settings_section = section;
+        self.popup = None;
+        self.ctx_menu = None;
+        self.search_focus = false;
+        if section == Section::Recording {
+            self.mic_devices = list_microphones();
+            self.audio_apps = list_audio_apps();
+        }
+        self.invalidate();
+    }
+
+    fn mouse_down_settings(&mut self, l: &Layout, x: f32, y: f32) {
+        let sl = &l.settings;
+        if sl.back.contains(x, y) {
+            self.view = View::Main;
+            self.new_game = None;
+            self.invalidate();
+            return;
+        }
+        if sl.version.contains(x, y) {
+            self.settings_section = Section::App;
+            self.invalidate();
+            return;
+        }
+        for (sec, rect) in &sl.nav {
+            if rect.contains(x, y) {
+                self.new_game = None;
+                self.settings_section = *sec;
+                if *sec == Section::Recording {
+                    self.mic_devices = list_microphones();
+                    self.audio_apps = list_audio_apps();
+                }
+                self.invalidate();
+                return;
+            }
+        }
+        if !sl.content.contains(x, y) {
+            return;
+        }
+        let Some(wd) = sl.widgets.iter().find(|wd| wd.rect.contains(x, y)) else {
+            // Clicking empty space ends inline text input.
+            if self.new_game.is_some() {
+                self.new_game = None;
+                self.invalidate();
+            }
+            return;
+        };
+        let Some(act) = wd.act.clone() else {
+            return;
+        };
+        let seg_pick = |wd: &layout::Widget| -> Option<String> {
+            if let layout::WKind::Segs(options) = &wd.kind {
+                let seg_y = if wd.label.is_empty() {
+                    wd.rect.y
+                } else {
+                    wd.rect.y + 22.0 * self.scale
+                };
+                let seg_h = (wd.rect.bottom() - seg_y).min(32.0 * self.scale).max(1.0);
+                if y >= seg_y && y <= seg_y + seg_h {
+                    let n = options.len().max(1) as f32;
+                    let gap = 5.0 * self.scale;
+                    let seg_w = ((wd.rect.w - gap * (n - 1.0)) / n).max(1.0);
+                    let idx = (((x - wd.rect.x) / (seg_w + gap)).floor() as isize).max(0) as usize;
+                    if let Some((value, _)) = options.get(idx.min(options.len().saturating_sub(1))) {
+                        return Some((*value).to_string());
+                    }
+                }
+            }
+            None
+        };
+        match act {
+            Act::Slider(id) => self.begin_drag(id, x),
+            Act::Hotkey(target) => self.start_hotkey_capture(target),
+            Act::Popup(kind) => self.open_popup(kind, wd.rect),
+            Act::AddExtraHotkey => {
+                let key = next_free_fkey(&self.config);
+                self.apply_full(|c| {
+                    if c.extra_hotkeys.len() < 3 {
+                        c.extra_hotkeys.push(ExtraHotkey {
+                            key: key.clone(),
+                            seconds: c.clip_seconds,
+                        });
+                    }
+                });
+            }
+            Act::RemoveExtraHotkey(i) => {
+                self.apply_full(|c| {
+                    if i < c.extra_hotkeys.len() {
+                        c.extra_hotkeys.remove(i);
+                    }
+                });
+            }
+            Act::RemoveGame(i) => {
+                self.apply_full(|c| {
+                    if i < c.custom_games.len() {
+                        c.custom_games.remove(i);
+                    }
+                });
+            }
+            Act::Button(name) => self.run_button(name),
+            Act::SetKey(key, value) => match &wd.kind {
+                layout::WKind::Dropdown if key == "app_volume" => {
+                    if let Some(name) = value {
+                        let cur = self
+                            .config
+                            .app_volumes
+                            .iter()
+                            .find(|a| a.name.eq_ignore_ascii_case(&name))
+                            .map(|a| a.volume)
+                            .unwrap_or(1.0);
+                        let next = next_volume_preset(cur);
+                        self.apply_full(|c| {
+                            c.app_volumes.retain(|a| !a.name.eq_ignore_ascii_case(&name));
+                            if (next - 1.0).abs() > 0.001 {
+                                c.app_volumes.push(crate::config::AppVolume {
+                                    name: name.clone(),
+                                    volume: next,
+                                });
+                            }
+                        });
+                    }
+                }
+                layout::WKind::Toggle => {
+                    let on = wd.value != "on";
+                    self.set_toggle(key, on);
+                }
+                layout::WKind::Segs(_) => {
+                    if let Some(pick) = seg_pick(wd) {
+                        self.set_segment(key, &pick);
+                    }
+                }
+                _ => {
+                    if let Some(v) = value {
+                        self.set_segment(key, &v);
+                    }
+                }
+            },
+            Act::SetRow(key, row) => {
+                if let Some(pick) = seg_pick(wd) {
+                    self.set_row(key, row, &pick);
+                }
+            }
+        }
+        self.invalidate();
+    }
+
+    fn run_button(&mut self, name: &str) {
+        match name {
+            "change_folder" => {
+                if let Some(path) = self.choose_folder() {
+                    let text = path.to_string_lossy().into_owned();
+                    self.apply_full(|c| c.save_dir = text);
+                }
+            }
+            "open_folder" => self.open_folder(),
+            "open_logs" => self.open_logs_folder(),
+            "copy_log" => self.copy_log(),
+            "report_bug" => self.report_bug(),
+            "add_game" => {
+                self.new_game = Some(String::new());
+            }
+            _ => {}
+        }
+    }
+
+    fn set_toggle(&mut self, key: &str, on: bool) {
+        match key {
+            "clips_enabled" => self.apply_full(|c| c.clips_enabled = on),
+            "game_detection" => self.apply_full(|c| c.game_detection = on),
+            "only_delete_long" => self.apply_full(|c| c.only_delete_long = on),
+            "use_recycle_bin" => self.apply_full(|c| c.use_recycle_bin = on),
+            "sound_alerts" => self.apply_full(|c| c.sound_alerts = on),
+            "toast" => {
+                self.apply_full(|c| c.toast = on);
+                if !on {
+                    if let Some(t) = self.toast.as_mut() {
+                        t.hide();
+                    }
+                }
+            }
+            "start_minimized" => self.apply_full(|c| c.start_minimized = on),
+            "capture_cursor" => self.apply_full(|c| c.capture_cursor = on),
+            "mic_test" => self.mic_test = on,
+            "autostart" => {
+                if on == self.autostart {
+                    return;
+                }
+                match autostart::set_enabled(on) {
+                    Ok(()) => {
+                        self.autostart = autostart::is_enabled();
+                        self.notice = None;
+                    }
+                    Err(e) => {
+                        self.autostart = autostart::is_enabled();
+                        self.set_notice(format!("Could not change the autostart entry: {e}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn set_segment(&mut self, key: &str, value: &str) {
+        match key {
+            "game_mode" => self.apply_full(|c| c.game_mode = value.to_string()),
+            "quality_preset" => {
+                if value == "custom" {
+                    // Switch to custom: keep values, show the custom controls.
+                    self.apply_full(|c| {
+                        if c.quality_preset() != "custom" {
+                            if c.resolution == "360p" {
+                                c.resolution = "480p".to_string();
+                            }
+                        }
+                    });
+                } else {
+                    self.apply_full(|c| c.apply_quality_preset(value));
+                }
+            }
+            "fps" => {
+                if let Ok(v) = value.parse::<u32>() {
+                    self.apply_full(|c| c.fps = v);
+                }
+            }
+            "encoder" => {
+                let enc = if value == "cpu" { "software" } else { "hardware" };
+                self.apply_full(|c| c.encoder = enc.to_string());
+            }
+            "audio_mode" => self.apply_full(|c| c.audio_mode = value.to_string()),
+            "toast_pos" => self.apply_full(|c| {
+                c.toast = true;
+                c.toast_position = value.to_string();
+            }),
+            "aspect_ratio" => self.apply_full(|c| c.aspect_ratio = value.to_string()),
+            "storage_limit" => {
+                if let Ok(gb) = value.parse::<u32>() {
+                    self.apply_full(|c| c.storage_limit_gb = gb);
+                }
+            }
+            "storage_limit_custom" => {
+                let cur = self.config.storage_limit_gb;
+                let next = if cur == 300 || cur < 1 { 300 } else { 300 };
+                let _ = next;
+                self.apply_full(|c| {
+                    if c.storage_limit_gb <= 200 {
+                        c.storage_limit_gb = 300;
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn set_row(&mut self, key: &str, row: usize, value: &str) {
+        match key {
+            "game_mode_row" => self.apply_full(|c| {
+                if let Some(g) = c.custom_games.get_mut(row) {
+                    g.mode = value.to_string();
+                }
+            }),
+            "game_quality_row" => self.apply_full(|c| {
+                if let Some(g) = c.custom_games.get_mut(row) {
+                    g.quality = value.to_string();
+                }
+            }),
+            _ => {}
+        }
+    }
+
+    fn mouse_down_player(&mut self, l: &Layout, x: f32, y: f32) {
+        let p = &l.player;
+        if p.back.contains(x, y) {
+            self.close_player();
+        } else if p.play.contains(x, y) {
+            self.player_toggle();
+        } else if p.minus5.contains(x, y) {
+            self.player_step(-5.0);
+        } else if p.plus5.contains(x, y) {
+            self.player_step(5.0);
+        } else if p.timeline.contains(x, y) {
+            self.player_seek_to(x);
+        } else if p.mute.contains(x, y) {
+            self.player_toggle_mute();
+        } else if p.star.contains(x, y) {
+            if let Some(name) = self.current_clip().map(|c| c.file_name.clone()) {
+                self.favorites.toggle(&name);
+                if let Err(e) = self.favorites.save() {
+                    self.set_notice(format!("Could not save favorites: {e}"));
+                }
+                self.refresh_shown();
+                self.invalidate();
+            }
+        } else if p.folder.contains(x, y) {
+            if let Some(path) = self.current_clip().map(|c| c.path.clone()) {
+                self.reveal_in_explorer(&path);
+            }
+        } else if p.delete.contains(x, y) {
+            if let Some(index) = self.current_clip().and_then(|c| {
+                self.clips.iter().position(|x| x.path == c.path)
+            }) {
+                self.delete_clip(index);
+            }
+        }
+    }
+
+    fn on_double_click(&mut self, x: f32, y: f32) {
+        self.mouse = (x, y);
+        if self.view == View::Main && self.popup.is_none() && self.ctx_menu.is_none() && self.rename.is_none() {
+            let l = compute(self);
+            if let Some(card) = l.main.cards.iter().find(|c| c.rect.contains(x, y)) {
+                if !card.star.contains(x, y) {
+                    self.open_clip(card.index);
+                }
+            }
+        }
+    }
+
+    fn on_mouse_move(&mut self, x: f32, y: f32) {
+        self.mouse = (x, y);
+        if let Some(kind) = self.drag {
+            self.drag_slider_to(kind, x);
+        }
+        self.invalidate();
+    }
+
+    fn on_mouse_up(&mut self) {
+        if self.drag.is_some() {
+            self.finish_drag();
+        }
+    }
+
+    fn on_mouse_wheel(&mut self, delta: i16) {
+        let l = compute(self);
+        match self.view {
+            View::Main => {
+                if self.popup.is_some() || self.ctx_menu.is_some() || self.rename.is_some() {
+                    return;
+                }
+                if !l.main.cards_area.contains(self.mouse.0, self.mouse.1) {
+                    return;
+                }
+                let step = 64.0 * self.scale;
+                self.gallery_scroll = (self.gallery_scroll - (delta as f32 / 120.0) * step)
+                    .clamp(0.0, l.main.max_scroll);
+            }
+            View::Settings => {
+                if !l.settings.content.contains(self.mouse.0, self.mouse.1) {
+                    return;
+                }
+                let idx = match self.settings_section {
+                    Section::Recording => 0,
+                    Section::Storage => 1,
+                    Section::App => 2,
+                };
+                let step = 64.0 * self.scale;
+                self.settings_scroll[idx] = (self.settings_scroll[idx]
+                    - (delta as f32 / 120.0) * step)
+                    .clamp(0.0, l.settings.max_scroll);
+            }
+            View::Player => {}
+        }
+        self.invalidate();
+    }
+
     // ------------------------------------------------------------------
-    // Abspielansicht
+    // Player
     // ------------------------------------------------------------------
 
     fn open_player(&mut self, path: &Path) {
-        self.settings_open = false;
         self.popup = None;
-        // Immer nur ein Decoder: eine offene Ansicht wird zuerst freigegeben.
+        self.ctx_menu = None;
+        // Only one decoder at a time: release an open view first.
         self.player = None;
         self.player_frame = None;
         self.player_path = None;
         match Player::open(path, self.hwnd, self.player_muted) {
             Ok(player) => {
-                log::info(&format!("Abspielansicht geöffnet: {}", path.display()));
+                log::info(&format!("Player opened: {}", path.display()));
                 self.player_frame = player.take_frame();
                 self.player = Some(player);
                 self.player_path = Some(path.to_path_buf());
@@ -1359,14 +2210,14 @@ impl App {
                 self.invalidate();
             }
             Err(e) => {
-                self.set_notice(format!("Abspielen nicht möglich: {e:#}"));
+                self.set_notice(format!("Cannot play: {e:#}"));
             }
         }
     }
 
     fn close_player(&mut self) {
         if self.player.take().is_some() {
-            log::info("Abspielansicht geschlossen; Decoder und Ton freigegeben.");
+            log::info("Player closed; decoder and audio released.");
         }
         self.player_frame = None;
         self.player_path = None;
@@ -1376,15 +2227,22 @@ impl App {
         self.invalidate();
     }
 
-    pub(crate) fn current_player_path(&self) -> &Option<PathBuf> {
-        &self.player_path
-    }
-
     fn player_seek_to(&mut self, x: f32) {
         let l = compute(self);
         let frac = slider_fraction(l.player.timeline, self.scale, x);
         if let Some(p) = &self.player {
             p.seek(frac);
+        }
+        self.invalidate();
+    }
+
+    fn player_step(&mut self, seconds: f64) {
+        if let Some(p) = &self.player {
+            let snap = p.snapshot();
+            if snap.duration_secs > 0.0 {
+                let target = (snap.position_secs + seconds).clamp(0.0, snap.duration_secs);
+                p.seek((target / snap.duration_secs) as f32);
+            }
         }
         self.invalidate();
     }
@@ -1409,353 +2267,7 @@ impl App {
     }
 
     // ------------------------------------------------------------------
-    // Settings-Menue
-    // ------------------------------------------------------------------
-
-    fn toggle_settings(&mut self) {
-        self.settings_open = !self.settings_open;
-        self.popup = None;
-        self.invalidate();
-    }
-
-    fn run_menu_action(&mut self, action: MenuAction, l: &Layout) {
-        let anchor = l.main.gear;
-        match action {
-            MenuAction::Microphone => self.open_mic_popup(anchor),
-            MenuAction::Monitor => self.open_monitor_popup(anchor),
-            MenuAction::SaveDir => {
-                if let Some(path) = self.choose_folder() {
-                    let text = path.to_string_lossy().into_owned();
-                    self.apply_full(|c| c.save_dir = text);
-                }
-            }
-            MenuAction::Toast => {
-                let cfg = &self.config;
-                let off = !cfg.toast;
-                let pos = cfg.toast_position.as_str();
-                let options = vec![
-                    ("Aus".to_string(), "off".to_string(), off),
-                    ("Rechts oben".to_string(), "top_right".to_string(), !off && pos == "top_right"),
-                    ("Links oben".to_string(), "top_left".to_string(), !off && pos == "top_left"),
-                    ("Links unten".to_string(), "bottom_left".to_string(), !off && pos == "bottom_left"),
-                    ("Rechts unten".to_string(), "bottom_right".to_string(), !off && pos == "bottom_right"),
-                ];
-                self.build_popup(PopupKind::Toast, anchor, options);
-            }
-            MenuAction::Hotkeys => self.open_hotkeys_popup(anchor),
-            MenuAction::ClipLengths => self.open_clip_lengths_popup(anchor),
-            MenuAction::GameMode => self.open_game_mode_popup(anchor),
-            MenuAction::AudioApps => self.open_audio_apps_popup(anchor),
-            MenuAction::Sort => self.open_sort_popup(anchor),
-            MenuAction::Quality => {
-                let q = self.config.quality.as_str();
-                let options = vec![
-                    ("Niedrig".to_string(), "low".to_string(), q == "low"),
-                    ("Mittel".to_string(), "medium".to_string(), q == "medium"),
-                    ("Hoch".to_string(), "high".to_string(), q == "high"),
-                    ("Ultra".to_string(), "ultra".to_string(), q == "ultra"),
-                ];
-                self.build_popup(PopupKind::Quality, anchor, options);
-            }
-            MenuAction::Advanced => {
-                self.view = View::Advanced;
-                if self.hotkey_target.is_some() {
-                    self.cancel_hotkey_capture();
-                }
-                self.pending_delete = None;
-                self.invalidate();
-            }
-        }
-    }
-
-    fn on_mouse_down(&mut self, x: f32, y: f32, shift: bool) {
-        self.mouse = (x, y);
-        if self.popup.is_some() {
-            self.handle_popup_click(x, y);
-            return;
-        }
-        let l = compute(self);
-
-        // Abspielansicht: eigene Bedienung, kein Rest der Hauptansicht.
-        if self.view == View::Player {
-            let p = &l.player;
-            if p.back.contains(x, y) {
-                self.close_player();
-            } else if p.play.contains(x, y) {
-                self.player_toggle();
-            } else if p.timeline.contains(x, y) {
-                self.player_seek_to(x);
-            } else if p.mute.contains(x, y) {
-                self.player_toggle_mute();
-            }
-            return;
-        }
-
-        // Settings-Menue
-        if self.settings_open {
-            if let Some(menu) = &l.menu {
-                if let Some(item) = menu.items.iter().find(|it| it.rect.contains(x, y)) {
-                    let action = item.action;
-                    self.settings_open = false;
-                    self.run_menu_action(action, &l);
-                    self.invalidate();
-                    return;
-                }
-                if menu.panel.contains(x, y) {
-                    return;
-                }
-            }
-            self.settings_open = false;
-            if l.main.gear.contains(x, y) {
-                self.invalidate();
-                return;
-            }
-            self.invalidate();
-            return;
-        }
-        if self.view == View::Main && l.main.gear.contains(x, y) {
-            self.toggle_settings();
-            return;
-        }
-
-        // Shift+Klick auf das Logo oeffnet/schliesst den erweiterten Modus.
-        if shift && self.view == View::Main && l.main.logo.contains(x, y) {
-            self.view = View::Advanced;
-            if self.hotkey_target.is_some() {
-                self.cancel_hotkey_capture();
-            }
-            self.invalidate();
-            return;
-        }
-
-        if self.hotkey_target.is_some() {
-            let hotkey_rect = if self.view == View::Advanced {
-                Some(l.adv.hotkey)
-            } else {
-                None
-            };
-            if !hotkey_rect.is_some_and(|r| r.contains(x, y)) {
-                self.cancel_hotkey_capture();
-            }
-            return;
-        }
-
-        // Fusszeile
-        if l.version.contains(x, y) {
-            self.view = match self.view {
-                View::Main => View::Advanced,
-                View::Advanced => View::Main,
-                View::Player => View::Main,
-            };
-            self.pending_delete = None;
-            self.invalidate();
-            return;
-        }
-        if l.quit.contains(x, y) {
-            unsafe {
-                let _ = DestroyWindow(self.hwnd);
-            }
-            return;
-        }
-
-        match self.view {
-            View::Main => self.mouse_down_main(&l, x, y),
-            View::Advanced => self.mouse_down_advanced(&l, x, y),
-            View::Player => {}
-        }
-    }
-
-    fn mouse_down_main(&mut self, l: &Layout, x: f32, y: f32) {
-        let m = &l.main;
-        if m.clip_button.contains(x, y) {
-            self.request_save();
-            return;
-        }
-        if m.clip_slider.contains(x, y) {
-            self.begin_drag(SliderKind::Clip, x);
-            return;
-        }
-        if m.change_dir.contains(x, y) {
-            if let Some(path) = self.choose_folder() {
-                let text = path.to_string_lossy().into_owned();
-                self.apply_full(|c| c.save_dir = text);
-            }
-            return;
-        }
-        if m.open_folder.contains(x, y) {
-            self.open_folder();
-            return;
-        }
-        if m.sys_slider.contains(x, y) {
-            self.begin_drag(SliderKind::SystemVolume, x);
-            return;
-        }
-        if m.mic_dropdown.contains(x, y) {
-            self.open_mic_popup(m.mic_dropdown);
-            return;
-        }
-        if m.mic_slider.contains(x, y) {
-            if self.microphone_is_off() {
-                return;
-            }
-            self.begin_drag(SliderKind::MicrophoneVolume, x);
-            return;
-        }
-        if m.auto_button.contains(x, y) {
-            self.run_auto_setup();
-            return;
-        }
-        // Galerie (auch Doppelklick wird hierueber geregelt; dbl kommt separat)
-        self.handle_gallery_click(l, x, y, false);
-    }
-
-    fn mouse_down_advanced(&mut self, l: &Layout, x: f32, y: f32) {
-        let a = &l.adv;
-        if a.back.contains(x, y) {
-            self.view = View::Main;
-            self.pending_delete = None;
-            self.invalidate();
-            return;
-        }
-        for seg in &a.resolution {
-            if seg.rect.contains(x, y) {
-                self.apply_full(|c| c.resolution = seg.value.to_string());
-                return;
-            }
-        }
-        for seg in &a.fps {
-            if seg.rect.contains(x, y) {
-                if let Ok(v) = seg.value.parse::<u32>() {
-                    self.apply_full(|c| c.fps = v);
-                }
-                return;
-            }
-        }
-        for seg in &a.bitrate_mode {
-            if seg.rect.contains(x, y) {
-                if seg.value == "auto" {
-                    self.apply_full(|c| c.bitrate_mbps = None);
-                } else if self.config.bitrate_mbps.is_none() {
-                    let (mw, mh) = self.selected_monitor_size();
-                    let target = self.config.target_dimensions(mw, mh);
-                    let auto = self.config.bitrate_bps(target.width, target.height);
-                    let mbps = ((auto as f64 / 1_000_000.0).round() as u32).clamp(1, 40);
-                    self.apply_full(|c| c.bitrate_mbps = Some(mbps));
-                }
-                return;
-            }
-        }
-        if a.bitrate_slider.contains(x, y) {
-            self.begin_drag(SliderKind::Bitrate, x);
-            return;
-        }
-        for seg in &a.quality {
-            if seg.rect.contains(x, y) {
-                self.apply_full(|c| c.quality = seg.value.to_string());
-                return;
-            }
-        }
-        for seg in &a.encoder {
-            if seg.rect.contains(x, y) {
-                self.apply_full(|c| c.encoder = seg.value.to_string());
-                return;
-            }
-        }
-        if a.hotkey.contains(x, y) {
-            self.start_hotkey_capture(HotkeyTarget::Main);
-            return;
-        }
-        if a.monitor.contains(x, y) {
-            self.open_monitor_popup(a.monitor);
-            return;
-        }
-        if a.audio_slider.contains(x, y) {
-            self.begin_drag(SliderKind::AudioBitrate, x);
-            return;
-        }
-        if a.buffer_slider.contains(x, y) {
-            self.begin_drag(SliderKind::Buffer, x);
-            return;
-        }
-        for seg in &a.toast_mode {
-            if seg.rect.contains(x, y) {
-                let on = seg.value == "on";
-                self.apply_full(|c| c.toast = on);
-                if !on {
-                    if let Some(t) = self.toast.as_mut() {
-                        t.hide();
-                    }
-                }
-                return;
-            }
-        }
-        for seg in &a.cursor_mode {
-            if seg.rect.contains(x, y) {
-                let on = seg.value == "on";
-                self.apply_full(|c| c.capture_cursor = on);
-                return;
-            }
-        }
-        for seg in &a.autostart_mode {
-            if seg.rect.contains(x, y) {
-                let on = seg.value == "on";
-                if on == self.autostart {
-                    return;
-                }
-                match autostart::set_enabled(on) {
-                    Ok(()) => {
-                        self.autostart = autostart::is_enabled();
-                        self.notice = None;
-                        self.invalidate();
-                    }
-                    Err(e) => {
-                        self.autostart = autostart::is_enabled();
-                        self.set_notice(format!("Autostart konnte nicht geändert werden: {e}"));
-                    }
-                }
-                return;
-            }
-        }
-    }
-
-    fn on_mouse_move(&mut self, x: f32, y: f32) {
-        self.mouse = (x, y);
-        if let Some(kind) = self.drag {
-            self.drag_slider_to(kind, x);
-        }
-        self.invalidate();
-    }
-
-    fn on_mouse_up(&mut self) {
-        if self.drag.is_some() {
-            self.finish_drag();
-        }
-    }
-
-    fn on_double_click(&mut self, x: f32, y: f32) {
-        self.mouse = (x, y);
-        if self.view == View::Main && self.popup.is_none() && !self.settings_open {
-            let l = compute(self);
-            self.handle_gallery_click(&l, x, y, true);
-        }
-    }
-
-    fn on_mouse_wheel(&mut self, delta: i16) {
-        if self.view != View::Main || self.popup.is_some() || self.settings_open {
-            return;
-        }
-        let l = compute(self);
-        if !l.main.gallery_area.contains(self.mouse.0, self.mouse.1) {
-            return;
-        }
-        let step = 56.0 * self.scale;
-        self.gallery_scroll =
-            (self.gallery_scroll - (delta as f32 / 120.0) * step).clamp(0.0, l.main.max_scroll);
-        self.invalidate();
-    }
-
-    // ------------------------------------------------------------------
-    // Tray / Timer / Zeichnen
+    // Tray / timer / paint
     // ------------------------------------------------------------------
 
     fn handle_tray_command(&mut self, cmd: u32) {
@@ -1782,28 +2294,48 @@ impl App {
             || st.message != self.last_status.message
             || st.error != self.last_status.error
             || st.last_clip != self.last_status.last_clip
+            || st.game != self.last_status.game
             || long_changed;
-        if st.clip_count > self.last_clip_count {
+        let clip_added = st.clip_count > self.last_clip_count;
+        let bookmark_added = st.last_event != self.last_event;
+        if clip_added {
             self.last_clip_count = st.clip_count;
             changed = true;
             self.notice = None;
             self.reload_gallery();
+            if self.config.sound_alerts && st.last_kind != "error" {
+                play_alert();
+            }
+            if self.config.toast {
+                let label = match st.last_kind.as_str() {
+                    "long" => "Long recording saved",
+                    "screenshot" => "Screenshot saved",
+                    _ => "Clip saved",
+                };
+                if let Some(t) = self.toast.as_mut() {
+                    t.show(label, &self.config.toast_position);
+                }
+            }
+        }
+        if bookmark_added {
+            self.last_event = st.last_event;
+            changed = true;
+            if self.config.sound_alerts {
+                play_alert();
+            }
             if self.config.toast {
                 if let Some(t) = self.toast.as_mut() {
-                    t.show("Clip gespeichert", &self.config.toast_position);
+                    t.show("Bookmark set", &self.config.toast_position);
                 }
             }
         }
         self.last_status = st;
 
-        if let Some((_, t)) = &self.pending_delete {
-            if t.elapsed() > Duration::from_secs(4) {
-                self.pending_delete = None;
-                changed = true;
-            }
-        }
-
+        // Refresh stored drive space about every 5 s (cheap Win32 call).
         self.tick = self.tick.wrapping_add(1);
+        if self.tick % 25 == 0 {
+            self.drive = storage::drive_space(&self.config.resolved_save_dir());
+        }
         if self.tick % 5 == 0 {
             let th = Theme::detect();
             if th != self.theme {
@@ -1816,7 +2348,11 @@ impl App {
             self.update_tray_tip();
         }
         if self.view == View::Player && self.player.is_some() {
-            // Zeitanzeige/Play-Zustand aktualisieren (bestehender UI-Timer).
+            changed = true;
+        }
+        // Live mic level: repaint only while the mic meter is visible or the
+        // mic test is on.
+        if self.mic_test || self.view == View::Main {
             changed = true;
         }
         if changed {
@@ -1831,7 +2367,7 @@ impl App {
         let res = renderer.paint(self.hwnd, self);
         self.renderer = Some(renderer);
         if let Err(e) = res {
-            log::warn(&format!("Zeichnen fehlgeschlagen: {e:#}"));
+            log::warn(&format!("Drawing failed: {e:#}"));
         }
     }
 
@@ -1843,7 +2379,11 @@ impl App {
         }
         let l = compute(self);
         self.gallery_scroll = self.gallery_scroll.clamp(0.0, l.main.max_scroll);
+        for i in 0..3 {
+            self.settings_scroll[i] = self.settings_scroll[i].clamp(0.0, l.settings.max_scroll);
+        }
         self.popup = None;
+        self.ctx_menu = None;
         self.invalidate();
     }
 
@@ -1853,13 +2393,13 @@ impl App {
         if let Some(tray) = self.tray.as_mut() {
             tray.remove();
         }
-        // Decoder der Abspielansicht und Toast zuerst schliessen, dann die Engine beenden.
+        // Close player decoder and toast first, then stop the engine.
         self.player.take();
         self.player_frame = None;
         self.player_path = None;
         self.toast.take();
         if let Some(engine) = self.engine.take() {
-            log::info("Beenden angefordert; warte auf Aufnahme-Threads ...");
+            log::info("Exit requested; waiting for capture threads ...");
             engine.shutdown();
         }
         unsafe {
@@ -1872,8 +2412,47 @@ impl App {
     }
 }
 
+fn play_alert() {
+    unsafe {
+        use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
+        let _ = PlaySoundW(
+            w!("SystemNotification"),
+            windows::Win32::Foundation::HMODULE::default(),
+            SND_ALIAS | SND_ASYNC | SND_NODEFAULT,
+        );
+    }
+}
+
+fn copy_to_clipboard(hwnd: HWND, text: &str) -> Result<()> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * 2;
+    unsafe {
+        OpenClipboard(hwnd).context("OpenClipboard")?;
+        let _ = EmptyClipboard();
+        let res = (|| -> Result<()> {
+            let h = GlobalAlloc(GMEM_MOVEABLE, bytes).context("GlobalAlloc")?;
+            let p = GlobalLock(h);
+            if p.is_null() {
+                return Err(anyhow!("GlobalLock failed"));
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, p as *mut u8, bytes);
+            let _ = GlobalUnlock(h);
+            SetClipboardData(CF_UNICODETEXT, HANDLE(h.0)).context("SetClipboardData")?;
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        res
+    }
+}
+
 // ----------------------------------------------------------------------
-// Fensterklasse und Nachrichtenschleife
+// Window class and message loop
 // ----------------------------------------------------------------------
 
 fn register_window_class(hinstance: HINSTANCE, icon: HICON) -> Result<()> {
@@ -1895,7 +2474,7 @@ fn register_window_class(hinstance: HINSTANCE, icon: HICON) -> Result<()> {
         };
         let atom = RegisterClassExW(&wc);
         if atom == 0 {
-            return Err(anyhow!("Fensterklasse konnte nicht registriert werden"));
+            return Err(anyhow!("Could not register the window class"));
         }
     }
     Ok(())
@@ -1920,11 +2499,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     if app.taskbar_created_msg != 0 && msg == app.taskbar_created_msg {
         if let Some(tray) = app.tray.as_mut() {
             let tip = format!(
-                "saintclip – {} speichert die letzten {} s",
+                "saintclip – {} saves the last {} s",
                 app.config.hotkey, app.config.clip_seconds
             );
             if let Err(e) = tray.add(&tip) {
-                log::warn(&format!("Tray-Icon konnte nicht gesetzt werden: {e:#}"));
+                log::warn(&format!("Could not set the tray icon: {e:#}"));
             }
         }
         return LRESULT(0);
@@ -1939,6 +2518,27 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_GETMINMAXINFO => {
+            let mmi = lparam.0 as *mut MINMAXINFO;
+            if !mmi.is_null() {
+                let s = app.scale.max(1.0);
+                let style = WS_OVERLAPPEDWINDOW;
+                let dpi = {
+                    let d = GetDpiForWindow(hwnd).max(96);
+                    d
+                };
+                let mut rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: (MIN_CLIENT_W * s).round() as i32,
+                    bottom: (MIN_CLIENT_H * s).round() as i32,
+                };
+                let _ = AdjustWindowRectExForDpi(&mut rc, style, false, WINDOW_EX_STYLE(0), dpi);
+                (*mmi).ptMinTrackSize.x = rc.right - rc.left;
+                (*mmi).ptMinTrackSize.y = rc.bottom - rc.top;
+            }
+            LRESULT(0)
+        }
         WM_SIZE => {
             app.resize_renderer();
             LRESULT(0)
@@ -1949,7 +2549,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 app.scale = (new_dpi as f32 / 96.0).max(1.0);
             }
             let suggested = lparam.0 as *const RECT;
-            if !suggested.is_null() {
+            if !suggested.is_null() && !app.fullscreen {
                 let r = *suggested;
                 let _ = SetWindowPos(
                     hwnd,
@@ -1978,6 +2578,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             app.on_keydown(wparam.0 as u32);
             LRESULT(0)
         }
+        WM_CHAR => {
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                app.on_char(ch);
+            }
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -1993,6 +2599,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_LBUTTONUP => {
             app.on_mouse_up();
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            app.on_right_click(x, y);
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
@@ -2059,17 +2671,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_CLOSE => {
-            // Nicht beenden: nur in den Tray ausblenden.
+            // Do not exit: hide to the tray.
             if app.hotkey_target.is_some() {
                 app.cancel_hotkey_capture();
             }
             app.popup = None;
-            app.settings_open = false;
+            app.ctx_menu = None;
+            app.rename = None;
+            if app.fullscreen {
+                app.toggle_fullscreen();
+            }
             if app.player.take().is_some() {
                 app.player_frame = None;
                 app.player_path = None;
                 app.view = View::Main;
-                log::info("Fenster in den Tray; Abspielansicht geschlossen, Decoder freigegeben.");
+                log::info("Window hidden to tray; player closed, decoder released.");
             }
             let _ = ShowWindow(hwnd, SW_HIDE);
             LRESULT(0)
@@ -2083,24 +2699,28 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
-/// Startet Engine und UI und laeuft bis zum Beenden. `tray_only` (Autostart
-/// mit `--tray`) laesst das Fenster verborgen; Tray und Hotkey sind aktiv.
+/// Starts the engine and UI and runs until exit. `tray_only` (autostart with
+/// `--tray`) and the "Start minimized to tray" option keep the window hidden;
+/// tray and hotkeys stay active.
 pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) -> Result<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
+    let hide_on_start = tray_only || config.start_minimized;
     let (engine, status) = start_engine(config.clone());
     let taskbar_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None)?.into() };
     let window_icon = create_app_icon(32)?;
     register_window_class(hinstance, window_icon)?;
 
-    let renderer = Renderer::new().context("Direct2D/DirectWrite konnte nicht initialisiert werden")?;
+    let renderer = Renderer::new().context("Direct2D/DirectWrite could not be initialized")?;
     let theme = Theme::detect();
     let monitors = capture::enumerate_monitors();
     let mic_devices = list_microphones();
-    let mut clips = gallery::list_clips(&config.resolved_save_dir());
+    let audio_apps = list_audio_apps();
+    let save_dir = config.resolved_save_dir();
+    let mut clips = gallery::list_clips(&save_dir);
     gallery::sort_clips(&mut clips, SortOrder::Newest);
 
     let mut app = Box::new(App {
@@ -2113,38 +2733,54 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         theme,
         renderer: Some(renderer),
         scale: 1.0,
-        client_w: LOGICAL_WIDTH,
-        client_h: LOGICAL_HEIGHT,
+        client_w: INITIAL_W,
+        client_h: INITIAL_H,
         view: View::Main,
         clips,
+        shown: Vec::new(),
         monitors,
         mic_devices,
+        audio_apps,
         gallery_scroll: 0.0,
+        settings_scroll: [0.0; 3],
         last_clip_count: 0,
+        last_event: 0,
         last_status: Status::default(),
         mouse: (-1000.0, -1000.0),
         drag: None,
         popup: None,
-        pending_delete: None,
+        ctx_menu: None,
+        rename: None,
+        new_game: None,
         auto_summary: None,
         notice: startup_warning.clone(),
         hotkeys: Vec::new(),
         hotkey_target: None,
         favorites: Favorites::load(),
         sort_order: SortOrder::Newest,
+        filter: Filter::All,
+        tab: Tab::Library,
+        search: String::new(),
+        search_focus: false,
+        settings_section: Section::Recording,
         autostart: autostart::is_enabled(),
-        settings_open: false,
+        mic_test: false,
         player: None,
         player_path: None,
         player_frame: None,
         player_muted: false,
+        used_bytes: storage::dir_size(&save_dir),
+        drive: storage::drive_space(&save_dir),
+        fullscreen: false,
+        saved_placement: None,
         taskbar_created_msg: taskbar_msg,
         icon: window_icon,
         tick: 0,
         last_tip: String::new(),
     });
+    app.refresh_shown();
 
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    let style = WS_OVERLAPPEDWINDOW;
     let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -2161,11 +2797,11 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
             Some(&*app as *const App as *const c_void),
         )
     }
-    .context("Hauptfenster konnte nicht erstellt werden")?;
+    .context("Could not create the main window")?;
     app.hwnd = hwnd;
 
-    // Groesse: 560 x 650 logische Pixel, skaliert mit der Fenster-DPI und an
-    // den Arbeitsbereich angepasst (kleine Bildschirme skalieren die Hoehe herunter).
+    // Size: 1280 x 800 logical pixels, scaled with the window DPI and fitted
+    // to the work area.
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     app.scale = (dpi as f32 / 96.0).max(1.0);
     let mut work = RECT {
@@ -2184,8 +2820,8 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
     }
     let work_w = (work.right - work.left).max(320);
     let work_h = (work.bottom - work.top).max(320);
-    let desired_client_w = (LOGICAL_WIDTH * app.scale).round() as i32;
-    let desired_client_h = (LOGICAL_HEIGHT * app.scale).round() as i32;
+    let desired_client_w = (INITIAL_W * app.scale).round() as i32;
+    let desired_client_h = (INITIAL_H * app.scale).round() as i32;
     let mut outer = RECT {
         left: 0,
         top: 0,
@@ -2198,9 +2834,7 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
     let mut outer_w = outer.right - outer.left;
     let mut outer_h = outer.bottom - outer.top;
     if outer_w > work_w {
-        let extra_w = outer_w - desired_client_w;
         outer_w = work_w;
-        let _ = extra_w;
     }
     if outer_h > work_h {
         outer_h = work_h;
@@ -2229,30 +2863,30 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
     match Tray::new(hwnd) {
         Ok(mut tray) => {
             let tip = format!(
-                "saintclip – {} speichert die letzten {} s",
+                "saintclip – {} saves the last {} s",
                 config.hotkey, config.clip_seconds
             );
             if let Err(e) = tray.add(&tip) {
-                log::warn(&format!("Tray-Icon konnte nicht gesetzt werden: {e:#}"));
+                log::warn(&format!("Could not set the tray icon: {e:#}"));
             }
             app.tray = Some(tray);
             app.last_tip = tip;
         }
-        Err(e) => log::warn(&format!("Tray-Icon konnte nicht erzeugt werden: {e:#}")),
+        Err(e) => log::warn(&format!("Could not create the tray icon: {e:#}")),
     }
 
-    // Toast (versteckt, bis ein Clip gespeichert wurde)
+    // Toast (hidden until a clip is saved)
     match Toast::new() {
         Ok(t) => app.toast = Some(t),
-        Err(e) => log::warn(&format!("Toast konnte nicht erstellt werden: {e:#}")),
+        Err(e) => log::warn(&format!("Could not create the toast: {e:#}")),
     }
 
-    // Hotkeys (Clip, Extra, Screenshot, Lange Aufnahme, Bookmark, Spiel an/aus)
+    // Hotkeys (clip, extra, screenshot, long recording, bookmark, game toggle)
     app.register_startup();
 
     unsafe {
-        if tray_only {
-            log::info("Autostart im Tray: Fenster bleibt verborgen, Tray-Icon und Hotkey sind aktiv.");
+        if hide_on_start {
+            log::info("Start minimized to tray: window stays hidden, tray icon and hotkeys are active.");
         } else {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = UpdateWindow(hwnd);
@@ -2261,7 +2895,7 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
     }
     app.tick();
 
-    // Nachrichten-Schleife.
+    // Message loop.
     let mut msg = MSG::default();
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -2271,6 +2905,6 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
     }
 
     drop(app);
-    log::info("saintclip beendet.");
+    log::info("saintclip stopped.");
     Ok(())
 }

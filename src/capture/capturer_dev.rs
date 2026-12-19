@@ -42,10 +42,10 @@ impl Capturer {
                     return Ok((device, context));
                 }
                 Err(e) => {
-                    last_err = Some(anyhow!("D3D11 ({name}) fehlgeschlagen: {e}"));
+                    last_err = Some(anyhow!("D3D11 ({name}) failed: {e}"));
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| anyhow!("D3D11-Geraet konnte nicht erstellt werden")))
+        Err(last_err.unwrap_or_else(|| anyhow!("D3D11 device could not be created")))
     }
 }

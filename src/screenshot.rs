@@ -1,5 +1,5 @@
-//! Screenshot: einen NV12-Frame des letzten Capture-Stands einmal als PNG
-//! schreiben (WIC). Nur auf Anforderung, kein Dauerpfad.
+//! Screenshots and thumbnails: one NV12/BGRA frame written once as PNG or
+//! JPEG (WIC). Only on request, no permanent background path.
 
 use anyhow::{Context, Result};
 use std::fs;
@@ -8,7 +8,8 @@ use std::time::SystemTime;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
+    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
+    GUID_WICPixelFormat32bppBGRA,
     IWICBitmapEncoder, IWICBitmapFrameEncode, IWICImagingFactory, WICBitmapEncoderNoCache,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
@@ -62,14 +63,29 @@ pub fn nv12_to_bgra(width: u32, height: u32, nv12: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Schreibt BGRA-Pixel als PNG. `bgra` muss `width * height * 4` Bytes haben.
+/// Writes BGRA pixels as PNG. `bgra` must hold `width * height * 4` bytes.
 pub fn save_png(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Result<()> {
+    save_wic(path, width, height, bgra, &GUID_ContainerFormatPng)
+}
+
+/// Writes BGRA pixels as a small JPEG (gallery thumbnails).
+pub fn save_jpeg(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Result<()> {
+    save_wic(path, width, height, bgra, &GUID_ContainerFormatJpeg)
+}
+
+fn save_wic(
+    path: &Path,
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+    container: &windows::core::GUID,
+) -> Result<()> {
     if width == 0 || height == 0 {
-        anyhow::bail!("Bild ist leer");
+        anyhow::bail!("image is empty");
     }
     let need = width as usize * height as usize * 4;
     if bgra.len() < need {
-        anyhow::bail!("Bildpuffer zu klein ({} < {need})", bgra.len());
+        anyhow::bail!("image buffer too small ({} < {need})", bgra.len());
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).ok();
@@ -83,7 +99,7 @@ pub fn save_png(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Result<()>
     unsafe {
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-                .context("WIC-Factory konnte nicht erstellt werden")?;
+                .context("WIC factory could not be created")?;
         let bitmap = factory
             .CreateBitmapFromMemory(
                 width,
@@ -92,16 +108,16 @@ pub fn save_png(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Result<()>
                 width * 4,
                 &bgra[..need],
             )
-            .context("WIC-Bitmap konnte nicht erstellt werden")?;
+            .context("WIC bitmap could not be created")?;
         let stream = factory.CreateStream()?;
         stream.InitializeFromFilename(PCWSTR(wide.as_ptr()), GENERIC_WRITE.0)?;
         let encoder: IWICBitmapEncoder = factory
-            .CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())
-            .context("PNG-Encoder konnte nicht erstellt werden")?;
+            .CreateEncoder(container, std::ptr::null())
+            .context("image encoder could not be created")?;
         encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
         let mut frame: Option<IWICBitmapFrameEncode> = None;
         encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
-        let frame = frame.context("PNG-Frame fehlt")?;
+        let frame = frame.context("image frame missing")?;
         frame.Initialize(None)?;
         frame.SetSize(width, height)?;
         let mut format = GUID_WICPixelFormat32bppBGRA;
@@ -119,16 +135,16 @@ mod tests {
 
     #[test]
     fn nv12_black_and_white() {
-        // 2x2: Y=16 (Schwarz), UV=128 -> schwarz.
+        // 2x2: Y=16 (black), UV=128 -> black.
         let black = [16u8, 16, 16, 16, 128, 128];
         let bgra = nv12_to_bgra(2, 2, &black);
         assert_eq!(bgra.len(), 16);
         assert!(bgra.chunks(4).all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 255));
-        // 2x2: Y=235 (Weiss), UV=128 -> weiss.
+        // 2x2: Y=235 (white), UV=128 -> white.
         let white = [235u8, 235, 235, 235, 128, 128];
         let bgra = nv12_to_bgra(2, 2, &white);
         assert!(bgra.chunks(4).all(|p| p.iter().take(3).all(|c| *c >= 253)));
-        // Zu kurzer Puffer -> leer.
+        // Buffer too short -> empty.
         assert!(nv12_to_bgra(2, 2, &[0u8; 3]).is_empty());
     }
 }

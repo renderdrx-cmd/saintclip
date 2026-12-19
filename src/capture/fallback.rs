@@ -16,14 +16,18 @@ pub(super) fn try_window_fallback(
     let Some(hwnd) = crate::game::foreground_fullscreen_window() else {
         return false;
     };
-    match Capturer::new_window(include_cursor, hwnd).and_then(|mut c| {
-        c.configure_output(out_w, out_h)?;
-        Ok(c)
-    }) {
+    let aspect = capturer.aspect;
+    match Capturer::new_window(include_cursor, hwnd)
+        .and_then(|mut c| {
+            c.aspect = aspect;
+            c.configure_output(out_w, out_h)?;
+            Ok(c)
+        })
+    {
         Ok(mut cand) => {
             if capturer_has_picture(&mut cand) {
                 log::info(
-                    "Capture: Monitor-WGC liefert nur schwarze Frames (exklusiver Fullscreen); Fallback auf WGC-Fensteraufnahme des Spiel-Fensters aktiv.",
+                    "Capture: monitor WGC delivers only black frames (exclusive fullscreen); falling back to WGC window capture of the game window.",
                 );
                 let mut old = std::mem::replace(capturer, cand);
                 old.close();
@@ -31,14 +35,14 @@ pub(super) fn try_window_fallback(
             } else {
                 cand.close();
                 log::warn(
-                    "Capture: Fenster-Fallback liefert ebenfalls nur schwarze Frames; bleibe bei Monitor-WGC.",
+                    "Capture: window fallback also delivers only black frames; staying with monitor WGC.",
                 );
                 false
             }
         }
         Err(e) => {
             log::warn(&format!(
-                "Capture: Fenster-Fallback konnte nicht starten: {e:#}"
+                "Capture: window fallback could not start: {e:#}"
             ));
             false
         }
@@ -53,14 +57,16 @@ pub(super) fn try_monitor_restore(
     out_w: u32,
     out_h: u32,
 ) -> bool {
+    let aspect = capturer.aspect;
     match Capturer::new(include_cursor, monitor).and_then(|mut c| {
+        c.aspect = aspect;
         c.configure_output(out_w, out_h)?;
         Ok(c)
     }) {
         Ok(mut cand) => {
             if capturer_has_picture(&mut cand) {
                 log::info(
-                    "Capture: Monitor-WGC liefert wieder Bild; Fenster-Fallback beendet.",
+                    "Capture: monitor WGC delivers a picture again; window fallback stopped.",
                 );
                 let mut old = std::mem::replace(capturer, cand);
                 old.close();
@@ -72,7 +78,7 @@ pub(super) fn try_monitor_restore(
         }
         Err(e) => {
             log::warn(&format!(
-                "Capture: Rueckwechsel auf Monitor-WGC fehlgeschlagen: {e:#}"
+                "Capture: switch back to monitor WGC failed: {e:#}"
             ));
             false
         }
@@ -158,7 +164,7 @@ impl Fallback {
             if !self.black_logged && secs >= 2.0 {
                 self.black_logged = true;
                 log::warn(&format!(
-                    "Capture: WARNUNG Frames sind schwarz/leer seit {:.1} s ({}; Szene im exklusiven Fullscreen?)",
+                    "Capture: WARNING frames are black/empty for {:.1} s ({}; exclusive fullscreen scene?)",
                     secs, label
                 ));
             }
@@ -177,7 +183,7 @@ impl Fallback {
         } else if let Some(since) = self.black_since.take() {
             let secs = (pts - since) as f64 / 10_000_000.0;
             log::info(&format!(
-                "Capture: wieder Bildinhalt nach {:.1} s schwarzen Frames ({}).",
+                "Capture: picture content again after {:.1} s of black frames ({}).",
                 secs, label
             ));
             self.black_logged = false;

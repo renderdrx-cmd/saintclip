@@ -57,7 +57,7 @@ impl Capturer {
             self.configure_output(self.width, self.height)?;
         }
         log::info(&format!(
-            "Capture: {} neu aufgebaut (Groesse alt {}x{} -> neu {}x{}, Komposition {}x{}).",
+            "Capture: {} rebuilt (size old {}x{} -> new {}x{}, composition {}x{}).",
             self.sources[idx].device_name, old_w, old_h, new_w, new_h, self.composite_w, self.composite_h
         ));
         Ok(())

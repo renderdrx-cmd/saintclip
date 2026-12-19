@@ -1,5 +1,5 @@
-//! Clip-Erzeugung: fertige Pakete aus dem Ringpuffer zu einer MP4-Datei
-//! zusammensetzen und speichern. Hier wird nichts nachkodiert.
+//! Clip creation: assemble finished packets from the ring buffer into one MP4
+//! file and save it. Nothing is re-encoded here.
 
 use crate::buffer::EncodedSample;
 use crate::mp4::{build_mp4, Mp4AudioInput, Mp4VideoInput, AAC_LC_48K_STEREO_ASC, AAC_SAMPLES_PER_FRAME};
@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// Alle Daten, die fuer einen Clip gebraucht werden.
+/// All data needed for one clip.
 pub struct ClipInput<'a> {
     pub width: u32,
     pub height: u32,
@@ -22,7 +22,7 @@ pub struct ClipInput<'a> {
     pub audio_bitrate_bps: u32,
 }
 
-/// Baut die MP4-Bytes fuer einen Clip (ohne Nachkodieren).
+/// Builds the MP4 bytes for a clip (no re-encode).
 pub fn assemble_clip(input: &ClipInput<'_>) -> Result<Vec<u8>> {
     let video = Mp4VideoInput {
         width: input.width,
@@ -47,11 +47,20 @@ pub fn assemble_clip(input: &ClipInput<'_>) -> Result<Vec<u8>> {
 
 /// Erzeugt einen freien Dateinamen `saintclip_JJJJMMTT_HHMMSS.mp4` (UTC).
 pub fn unique_clip_path(save_dir: &Path, now: SystemTime) -> PathBuf {
+    unique_path_with_prefix(save_dir, now, "saintclip")
+}
+
+/// Free file name for a long recording: `saintclip_long_YYYYMMDD_HHMMSS.mp4`.
+pub fn unique_long_path(save_dir: &Path, now: SystemTime) -> PathBuf {
+    unique_path_with_prefix(save_dir, now, "saintclip_long")
+}
+
+fn unique_path_with_prefix(save_dir: &Path, now: SystemTime, prefix: &str) -> PathBuf {
     let stamp = file_timestamp(now);
-    let mut candidate = save_dir.join(format!("saintclip_{stamp}.mp4"));
+    let mut candidate = save_dir.join(format!("{prefix}_{stamp}.mp4"));
     let mut n = 2;
     while candidate.exists() {
-        candidate = save_dir.join(format!("saintclip_{stamp}_{n}.mp4"));
+        candidate = save_dir.join(format!("{prefix}_{stamp}_{n}.mp4"));
         n += 1;
     }
     candidate
@@ -59,19 +68,33 @@ pub fn unique_clip_path(save_dir: &Path, now: SystemTime) -> PathBuf {
 
 /// Schreibt die MP4-Bytes atomar (erst `.part`, dann Umbenennen) in den Ordner.
 pub fn write_clip(save_dir: &Path, bytes: &[u8], now: SystemTime) -> Result<PathBuf> {
+    write_with_path(save_dir, bytes, now, unique_clip_path)
+}
+
+/// Writes a long recording with the `saintclip_long_` prefix.
+pub fn write_long_clip(save_dir: &Path, bytes: &[u8], now: SystemTime) -> Result<PathBuf> {
+    write_with_path(save_dir, bytes, now, unique_long_path)
+}
+
+fn write_with_path(
+    save_dir: &Path,
+    bytes: &[u8],
+    now: SystemTime,
+    pick: fn(&Path, SystemTime) -> PathBuf,
+) -> Result<PathBuf> {
     fs::create_dir_all(save_dir)
-        .with_context(|| format!("Ordner {} kann nicht angelegt werden", save_dir.display()))?;
-    let final_path = unique_clip_path(save_dir, now);
+        .with_context(|| format!("cannot create folder {}", save_dir.display()))?;
+    let final_path = pick(save_dir, now);
     let part_path = final_path.with_extension("mp4.part");
     {
         let mut f = fs::File::create(&part_path)
-            .with_context(|| format!("Datei {} kann nicht angelegt werden", part_path.display()))?;
+            .with_context(|| format!("cannot create file {}", part_path.display()))?;
         f.write_all(bytes)?;
         f.flush()?;
     }
     if let Err(e) = fs::rename(&part_path, &final_path) {
         let _ = fs::remove_file(&part_path);
-        return Err(e).with_context(|| format!("Umbenennen nach {} fehlgeschlagen", final_path.display()));
+        return Err(e).with_context(|| format!("renaming to {} failed", final_path.display()));
     }
     Ok(final_path)
 }
@@ -129,6 +152,8 @@ mod tests {
         let p2 = unique_clip_path(&dir, now);
         assert_ne!(p1, p2);
         assert!(p2.to_string_lossy().ends_with("_2.mp4"));
+        let long = unique_long_path(&dir, now);
+        assert!(long.to_string_lossy().contains("saintclip_long_"));
         let written = write_clip(&dir, b"abc", now).unwrap();
         assert!(written.exists());
         assert_eq!(fs::read(&written).unwrap(), b"abc");

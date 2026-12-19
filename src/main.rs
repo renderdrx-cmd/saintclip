@@ -1,9 +1,9 @@
-//! saintclip – leichtgewichtige Clipping-Software fuer Windows.
+//! saintclip – lightweight clipping software for Windows.
 //!
-//! Einzelne Exe, Tray-Icon + minimales Fenster. Nimmt den Bildschirm ueber
-//! Windows Graphics Capture auf, kodiert laufend per Media Foundation (H.264,
-//! Hardware wenn verfuegbar, sonst Software) und haelt die letzten Sekunden in
-//! einem Ringpuffer. F9 schreibt sie ohne Nachkodieren als MP4 heraus.
+//! Single exe, tray icon + window. Captures the screen via Windows Graphics
+//! Capture, encodes continuously with Media Foundation (H.264, hardware if
+//! available, otherwise software) and keeps the last seconds in a ring buffer.
+//! F9 writes them to an MP4 without re-encoding.
 
 #![windows_subsystem = "windows"]
 
@@ -23,7 +23,9 @@ mod log;
 mod mp4;
 mod player;
 mod screenshot;
+mod storage;
 mod theme;
+mod thumbs;
 mod toast;
 mod tray;
 mod ui;
@@ -33,13 +35,13 @@ use config::Config;
 use std::fs;
 use std::time::Duration;
 
-/// Mutex-Name der Einzelinstanz (nur in der aktuellen Sitzung).
+/// Mutex name of the single instance (current session only).
 const INSTANCE_MUTEX: windows::core::PCWSTR = windows::core::w!("Local\\saintclip-single-instance");
 
-/// Einzelinstanz: liefert true, wenn schon eine Instanz laeuft.
-/// Ein zweiter Start holt das bestehende Fenster nach vorn (ausser bei `--tray`)
-/// und beendet sich sofort, statt ein zweites Tray-Icon oder eine zweite
-/// Capture-Session zu erzeugen. Die Mutex-Referenz bleibt bis Prozessende offen.
+/// Single instance: returns true when an instance is already running.
+/// A second start brings the existing window to the front (except with
+/// `--tray`) and exits immediately instead of creating a second tray icon or
+/// capture session. The mutex handle stays open until the process ends.
 fn another_instance_running(tray_only: bool) -> bool {
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
@@ -53,13 +55,18 @@ fn another_instance_running(tray_only: bool) -> bool {
     let mutex = unsafe { CreateMutexW(None, true, INSTANCE_MUTEX) };
     match mutex {
         Ok(_handle) => {
-            // Handle bleibt bis Prozessende offen und haelt die Einzelinstanz.
+            // The handle stays open until the process ends and keeps the instance.
             let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
             if already && !tray_only {
-                // Bestehendes Fenster suchen (es kann noch im Aufbau sein) und
-                // zum Anzeigen auffordern.
+                // Find the existing window (it may still be starting) and ask it
+                // to show itself.
                 for _ in 0..40 {
-                    match unsafe { FindWindowW(windows::core::w!("SaintclipMainWindow"), windows::core::PCWSTR::null()) } {
+                    match unsafe {
+                        FindWindowW(
+                            windows::core::w!("SaintclipMainWindow"),
+                            windows::core::PCWSTR::null(),
+                        )
+                    } {
                         Ok(hwnd) if !hwnd.0.is_null() => {
                             let _ = unsafe {
                                 PostMessageW(
@@ -82,32 +89,32 @@ fn another_instance_running(tray_only: bool) -> bool {
 }
 
 fn main() {
-    // Autostart startet mit `--tray`: kein Fenster zeigen, nur Tray + Hotkey.
+    // Autostart starts with `--tray`: no window, only tray + hotkeys.
     let tray_only = std::env::args().any(|a| a.eq_ignore_ascii_case("--tray"));
 
     if another_instance_running(tray_only) {
         log::info(if tray_only {
-            "saintclip laeuft bereits; Autostart-Start im Tray wird beendet."
+            "saintclip is already running; the autostart tray start exits."
         } else {
-            "saintclip laeuft bereits; bestehendes Fenster wird nach vorn geholt."
+            "saintclip is already running; bringing the existing window to the front."
         });
         return;
     }
 
     log::info(&format!(
-        "saintclip {} startet (Windows{}). Konfiguration: {}",
+        "saintclip {} starting (Windows{}). Configuration: {}",
         env!("CARGO_PKG_VERSION"),
-        if tray_only { ", Autostart --tray" } else { "" },
+        if tray_only { ", autostart --tray" } else { "" },
         Config::config_path().display()
     ));
 
-    // Fuer WGC (Monitor-/Fenstergroessen in echten Pixeln) und scharfe UI.
+    // For WGC (monitor/window sizes in real pixels) and a crisp UI.
     unsafe {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         );
     }
-    // Das Log-Verzeichnis sicherstellen, bevor die Konfiguration geladen wird.
+    // Make sure the log folder exists before the configuration is loaded.
     let _ = fs::create_dir_all(Config::app_data_dir());
 
     let (config, warning) = Config::load_or_create();
@@ -115,7 +122,7 @@ fn main() {
         log::warn(w);
     }
     log::info(&format!(
-        "Konfiguration: Clip {} s, Encoder {}, Qualitaet {}, Aufloesung {}, max. {} fps, Hotkey {}, Mikrofon '{}', Ziel {}",
+        "Configuration: clip {} s, encoder {}, quality {}, resolution {}, max. {} fps, hotkey {}, microphone '{}', target {}",
         config.clip_seconds,
         config.encoder,
         config.quality,
@@ -126,10 +133,14 @@ fn main() {
         config.resolved_save_dir().display()
     ));
     log::info(&format!(
-        "Hotkeys: Clip {} ({} s), weitere {:?}, Screenshot {}, Lange Aufnahme {}, Bookmark {}, Spiel-Modus '{}', App-Lautstaerken {}",
+        "Hotkeys: clip {} ({} s), more {:?}, screenshot {}, long recording {}, bookmark {}, game mode '{}', app volumes {}",
         config.hotkey,
         config.clip_seconds,
-        config.extra_hotkeys.iter().map(|e| format!("{}={}s", e.key, e.seconds)).collect::<Vec<_>>(),
+        config
+            .extra_hotkeys
+            .iter()
+            .map(|e| format!("{}={}s", e.key, e.seconds))
+            .collect::<Vec<_>>(),
         config.screenshot_hotkey,
         config.long_hotkey,
         config.bookmark_hotkey,
@@ -137,29 +148,37 @@ fn main() {
         config.app_volumes.len()
     ));
     log::info(&format!(
-        "Weitere Einstellungen: Puffer {} MB, Audio {} kbit/s, Monitor {}, Toast {}, Mauszeiger {}",
+        "More settings: buffer {} MB, audio {} kbit/s, monitor {}, toast {}, mouse cursor {}, storage limit {} GB, recycle bin {}, sound alerts {}, start minimized {}",
         config.buffer_mb,
         config.audio_bitrate_kbps,
         match config.monitor {
-            -1 => "alle".to_string(),
-            -2 => "Hauptmonitor".to_string(),
-            n => format!("Index {n}"),
+            -1 => "all".to_string(),
+            -2 => "primary".to_string(),
+            n => format!("index {n}"),
         },
-        if config.toast { "an" } else { "aus" },
-        if config.capture_cursor { "an" } else { "aus" }
+        if config.toast { "on" } else { "off" },
+        if config.capture_cursor { "on" } else { "off" },
+        config.storage_limit_gb,
+        if config.use_recycle_bin { "on" } else { "off" },
+        if config.sound_alerts { "on" } else { "off" },
+        if config.start_minimized { "on" } else { "off" }
     ));
 
     if let Err(e) = ui::run_ui(config, warning, tray_only) {
-        log::error(&format!("Schwerer Fehler: {e:#}"));
-        // Fehler dialogisch anzeigen, falls die UI gar nicht erst startet.
+        log::error(&format!("Fatal error: {e:#}"));
+        // Show a dialog if the UI cannot start at all.
         unsafe {
-            let text = format!("saintclip konnte nicht gestartet werden:\n{e:#}\n\nDetails: {}", Config::log_path().display());
+            let text = format!(
+                "saintclip could not start:\n{e:#}\n\nDetails: {}",
+                Config::log_path().display()
+            );
             let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
             let _ = windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
                 None,
                 windows::core::PCWSTR(wide.as_ptr()),
-                windows::core::w!("saintclip – Fehler"),
-                windows::Win32::UI::WindowsAndMessaging::MB_OK | windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+                windows::core::w!("saintclip – Error"),
+                windows::Win32::UI::WindowsAndMessaging::MB_OK
+                    | windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
             );
         }
         std::process::exit(1);
