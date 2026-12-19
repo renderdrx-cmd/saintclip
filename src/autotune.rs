@@ -249,20 +249,19 @@ pub fn profiles_for(sys: &SystemInfo, monitor_w: u32, monitor_h: u32) -> Profile
     let near_source = if monitor_h <= 1080 { "source" } else { "1080p" };
 
     // ---- Quality: packs on at resolution, FPS and bitrate ----
-    let (q_res, q_fps, q_quality) = if is_strong(sys) {
-        ("source", 120, "high")
+    let (q_res, q_fps) = if is_strong(sys) {
+        ("source", 120)
     } else if is_mid(sys) {
-        ("source", 60, "high")
+        ("source", 60)
     } else if hw {
-        ("source", 60, "medium")
+        ("source", 60)
     } else if is_strong_cpu(sys) {
-        ("source", 60, "medium")
+        ("source", 60)
     } else if cores >= 4 && ram >= 7.5 {
-        ("1080p", 30, "low")
+        ("1080p", 30)
     } else {
-        ("720p", 30, "low")
+        ("720p", 30)
     };
-    let quality = make_profile(q_res, q_fps, q_quality, enc, monitor_w, monitor_h);
 
     // ---- Balanced: good quality, FPS touched only a little ----
     let (b_res, b_fps, b_quality) = if is_strong(sys) || is_mid(sys) {
@@ -279,6 +278,16 @@ pub fn profiles_for(sys: &SystemInfo, monitor_w: u32, monitor_h: u32) -> Profile
         ("540p", 30, "low")
     };
     let balanced = make_profile(b_res, b_fps, b_quality, enc, monitor_w, monitor_h);
+
+    // Quality always uses "high" and at least twice the Balanced bitrate, so it
+    // stays clearly better than Balanced on every PC class.
+    let mut quality = make_profile(q_res, q_fps, "high", enc, monitor_w, monitor_h);
+    let q_min_kbps = balanced.bitrate_kbps.saturating_mul(2).min(MAX_BITRATE_KBPS);
+    if quality.bitrate_kbps < q_min_kbps {
+        quality.bitrate_kbps = q_min_kbps;
+        quality.buffer_mb = buffer_mb_for(quality.bitrate_kbps, 192);
+        quality.sanitize();
+    }
 
     // ---- Potato: the lowest acceptable setting ----
     let t_res = if cores < 4 || ram < 7.5 {
@@ -530,6 +539,40 @@ mod tests {
         assert_eq!(p.balanced.encoder, "software");
         assert_eq!(p.potato.resolution, "720p");
         assert_eq!(p.potato.fps, 30);
+    }
+
+    #[test]
+    fn quality_is_high_and_above_balanced_on_every_pc() {
+        let cases = [
+            (sys(12, 32.0, 8.0, true, true), 2560, 1440),
+            (sys(12, 15.7, 0.0, false, true), 1920, 1080),
+            (sys(6, 16.0, 4.0, true, true), 1920, 1080),
+            (sys(4, 8.0, 0.0, false, true), 1920, 1080),
+            (sys(8, 16.0, 0.0, false, false), 1920, 1080),
+            (sys(4, 8.0, 0.0, false, false), 1920, 1080),
+            (sys(2, 4.0, 0.0, false, false), 1920, 1080),
+        ];
+        for (s, mw, mh) in cases {
+            let p = profiles_for(&s, mw, mh);
+            assert_eq!(p.quality.quality, "high");
+            assert!(p.quality.bitrate_kbps >= p.balanced.bitrate_kbps * 2);
+            assert!(p.quality.bitrate_kbps > p.balanced.bitrate_kbps);
+        }
+        // Integrated GPU with hardware encoder on a 1080p monitor.
+        let s = sys(12, 15.7, 0.0, false, true);
+        let p = profiles_for(&s, 1920, 1080);
+        assert_eq!(p.quality.resolution, "source");
+        assert_eq!(p.quality.fps, 60);
+        assert_eq!(p.quality.quality, "high");
+        assert_eq!(p.quality.bitrate_kbps, 21_000);
+        assert_eq!(p.balanced.resolution, "source");
+        assert_eq!(p.balanced.fps, 60);
+        assert_eq!(p.balanced.quality, "medium");
+        assert_eq!(p.balanced.bitrate_kbps, 10_500);
+        assert_eq!(p.potato.resolution, "720p");
+        assert_eq!(p.potato.fps, 30);
+        assert_eq!(p.potato.quality, "low");
+        assert_eq!(p.potato.bitrate_kbps, 1_500);
     }
 
     #[test]
