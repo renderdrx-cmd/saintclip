@@ -40,12 +40,19 @@ Monochrome, quiet, drawn with Direct2D/DirectWrite (no standard controls). The w
 
 ### Library (gallery)
 
-- Header: search field, filter pills (**All**, **Favorites**, **Clips**, **Screenshots**, **Long Recordings**), sort (**Newest**, **Oldest**, **Largest**, **Name**).
-- Cards with a real preview image, duration chip, date/time and a star for favorites.
+- Sidebar section **Albums** below the navigation: **All clips** (the normal library, not deletable), every named album with its clip count, and **+ New album**. Scroll the album list with the mouse wheel. An album is only a collection: clips can be in several albums and no file is copied.
+- Album toolbar: **Select all**, **Assign to album…**, **Rename**, **Delete** (delete removes only the album and its assignments; clips stay). In album view each card has a selection box (Ctrl+click on the card also toggles it) for multi-select.
+- Header: search field, filter pills (**All**, **Favorites**, **Clips**, **Screenshots**, **Long Recordings**), sort (**Newest**, **Oldest**, **Largest**, **Name**). Search also matches tag names.
+- Library toolbar: **Import clips** and **Import from Medal**. Drag & drop of files or folders into the window starts an import too, and inside an album view imported clips go directly into that album.
+- Tag filter row: only tags that occur in the library; click one or more tags (multiple tags = AND). It combines with the album, the tab/filter and the search.
+- Tags are free names, stored lowercase, shown as small gray chips on the player/detail view and on gallery cards. Right-click a card -> **Edit tags…**: type a tag and press comma or Enter, pick from suggestions of existing tags, click a tag chip to remove it.
+- Import supports `mp4`, `mkv`, `mov`, `webm`, `avi`, `m4v` (the formats of the player). Other files are skipped with a warning in the log and counted as skipped. Folders are read recursively. Files are copied into the capture/library folder (`%USERPROFILE%\Videos\saintclip` by default). Name conflicts get `name (2).mp4`; duplicates (same file name and size already in the library) are skipped. A narrow progress line shows `Importing 3/12 …` with **Cancel**. Thumbnails of imported videos are generated one after another, one per timer tick, into the existing `thumbs` cache.
+- **Import from Medal** reads `%USERPROFILE%\Videos\Medal` recursively (no Medal installation or cloud needed). A game name in a folder below `Medal` or at the start of the file name (e.g. `Valorant 2024-12-19 …`) becomes a tag.
+- Cards with a real preview image, duration chip, date/time and a star for favorites. Missing library files stay in the list marked **Missing** / `File not found` and are not deleted at startup.
 - Previews: one small JPEG per saved video clip is written once from a single captured frame into `%APPDATA%\saintclip\thumbs` (done in the capture thread, no background job). Screenshots use the PNG itself. Old clips without a cached thumbnail fall back to the Windows shell thumbnail once while visible.
 - Click a video card to open the player; a screenshot opens in the default image viewer.
-- Right-click on a card: **Play**, **Open folder**, **Rename**, **Delete**. Delete respects the "Use recycle bin" setting (default: on).
-- Favorites are stored in `%APPDATA%\saintclip\favorites.json` (not in `config.json`).
+- Right-click on a card: **Play**, **Open folder**, **Rename**, **Add to album** (album list plus **New album…**), **Remove from album** (inside an album view), **Edit tags…**, **Delete**. For a missing card: **Remove from library** (removes only the library entry, never the file).
+- Favorites are stored in `%APPDATA%\saintclip\favorites.json` (not in `config.json`). Albums, tags and imported clip entries are stored in `%APPDATA%\saintclip\library.json` with a `version` field. A missing or broken `library.json` logs a WARN and starts with an empty library.
 
 ### Player
 
@@ -242,7 +249,7 @@ File: `%APPDATA%\saintclip\config.json`. It is created on first start with defau
 | `aspect_ratio` | `"monitor"` (default), `"16:9"`, `"16:10"`, `"4:3"` (center crop). |
 | `custom_games` | Per-game overrides: `{ "name": "cs2.exe", "mode": "clips" \| "session" \| "off", "quality": "default" \| "low" \| "standard" \| "high" \| "ultra" }`. |
 
-Other files in the same folder: `saintclip.log` (rotated to `saintclip.log.old` above 1 MB), `favorites.json` and `thumbs\` (cached clip thumbnails).
+Other files in the same folder: `saintclip.log` (rotated to `saintclip.log.old` above 1 MB), `favorites.json`, `library.json` (v1: albums, clip tags, imported clip paths and sizes; broken or missing file -> empty library + WARN, never blocks the start) and `thumbs\` (cached clip thumbnails).
 
 ## Project structure
 
@@ -264,6 +271,7 @@ src/
   game.rs       game detection (process snapshot, fullscreen window, known games)
   screenshot.rs PNG/JPEG writing (WIC) and NV12 to BGRA
   favorites.rs  favorites list (favorites.json)
+  library.rs    library.json (v1): albums, tags, imported clips; import helpers (supported formats, recursive scan, duplicate/conflict names, Medal game tags)
   autotune.rs   hardware detection and recommendation rules ("Set up PC")
   gallery.rs    clip list (MP4/PNG), sorting, duration from MP4 (mvhd), date/duration formatting
   theme.rs      detect Windows theme, colors, DWM title bar
@@ -283,7 +291,7 @@ assets/saintclip.ico   monochrome icon
 
 1. `cargo xwin check --target x86_64-pc-windows-msvc` - compiles without errors or warnings.
 2. `cargo xwin build --release --target x86_64-pc-windows-msvc` - release EXE built: `saintclip.exe` (PE32+ GUI, x86-64).
-3. Unit tests of the platform-independent modules (config, presets, game rules, retention/buffer, clip names, thumbnails, storage helpers, duration parsing, sorting, autotune, favorites, game names, NV12 to BGRA) were type-checked with `cargo xwin check --tests`; the Windows test binary cannot run on Linux.
+3. Unit tests of the platform-independent modules (config, presets, game rules, retention/buffer, clip names, thumbnails, storage helpers, duration parsing, sorting, autotune, favorites, game names, NV12 to BGRA, library albums/tags/import helpers) were type-checked with `cargo xwin check --tests`; the Windows test binary cannot run on Linux.
 
 Not executed (Windows runtime): Direct2D drawing, theme switch, mouse/keyboard hit tests, popups, hotkey input, folder dialog, thumbnails, toast, WGC with monitor selection and "all monitors", Media Foundation encoders and decoders, WASAPI, tray, live restarts, game detection, screenshot PNG, long recording, recycle bin.
 
@@ -305,8 +313,14 @@ Not executed (Windows runtime): Direct2D drawing, theme switch, mouse/keyboard h
 - [ ] App: sound alerts off by default, optional quiet sound on clip/bookmark/screenshot; toast on/off and 4 corners, visible above a fullscreen game; Start with Windows (same entry as installer), Start minimized to tray.
 - [ ] Advanced: capture mouse cursor, aspect ratio Monitor/16:9/16:10/4:3 (picture cropped, not squeezed), audio bitrate, buffer size, Open logs folder, Copy log.
 - [ ] Help: Report a bug opens the mail app to renderdrx@gmail.com; Open logs opens `%APPDATA%\saintclip`.
-- [ ] Sidebar: Library / Favorites counts, gear opens settings, storage display, `v0.1` and Shift+click on the logo open Settings -> Advanced.
-- [ ] Gallery: search, filters All/Favorites/Clips/Screenshots/Long Recordings, sort Newest/Oldest/Largest/Name; cards show thumbnails (JPEG in `thumbs` for videos, PNG for screenshots), duration, date, star; right-click menu Play / Open folder / Rename / Delete; rename keeps the extension and moves the thumbnail; wheel scrolling; empty states.
+- [ ] Sidebar: Library / Favorites counts, Albums list (All clips + named albums with counts, New album, rename/delete), gear opens settings, storage display, `v0.1` and Shift+click on the logo open Settings -> Advanced.
+- [ ] Gallery: search (also tag names), filters All/Favorites/Clips/Screenshots/Long Recordings, sort Newest/Oldest/Largest/Name; cards show thumbnails (JPEG in `thumbs` for videos, PNG for screenshots), duration, date, star, small tag chips; right-click menu Play / Open folder / Rename / Add to album / Remove from album / Edit tags… / Delete; rename keeps the extension and moves the thumbnail plus album/tag metadata; wheel scrolling; empty states.
+- [ ] Albums: create, rename, delete (clips stay), assign via right-click and via multi-select + Assign to album… in album view; a clip can be in several albums; All clips is not deletable; album view shows only its clips and opens the player normally.
+- [ ] Tags: edit tags with comma/Enter, lowercase storage, remove chips, suggestions from existing tags; tag filter row shows only occurring tags, AND for multiple tags, combines with album/favorites/search; chips in player/detail and cards.
+- [ ] Import: Import clips (multiple files), drag & drop files and folders (recursive), unsupported files skipped and reported, conflict names `name (2).mp4`, duplicates (same name + size) skipped, final message `X imported, Y skipped.`, progress line with Cancel, thumbnails appear one after another; in album view imports land in that album.
+- [ ] Medal import: `Import from Medal` reads `%USERPROFILE%\Videos\Medal` recursively, folder/file game names become lowercase tags, missing Medal folder shows a clear message.
+- [ ] Library persistence: albums/tags/imported paths in `%APPDATA%\saintclip\library.json` with version; restart keeps them; corrupt/missing `library.json` logs WARN and starts empty; deleted/missing files show as Missing and `Remove from library` removes only the entry, not the file.
+- [ ] Many clips: import ~50+ clips, check progress stays responsive, memory stays low, scrolling/sidebar albums stays usable, thumbnails generate slowly one by one.
 - [ ] Player: open video, Play/Pause, Space, -5 s / +5 s, timeline seek, sound on/off, star, Open folder, Delete, Back/Esc; no decoder left after closing; CPU back to idle.
 - [ ] Fullscreen game: capture keeps running, Alt+Tab does not kill it, log for black frames / window fallback, toast above the game.
 - [ ] Persistence: all settings survive a restart in `config.json`; an old `config.json` without the new fields is extended without overwriting values.
