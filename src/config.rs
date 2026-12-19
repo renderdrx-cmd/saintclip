@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "saintclip";
 
-/// Standardmaessige Clip-Laenge in Sekunden.
-pub const DEFAULT_CLIP_SECONDS: u32 = 20;
+/// Standardmaessige Clip-Laenge in Sekunden (Haupt-Hotkey F9 = 30 s).
+pub const DEFAULT_CLIP_SECONDS: u32 = 30;
 pub const MIN_CLIP_SECONDS: u32 = 5;
 pub const MAX_CLIP_SECONDS: u32 = 120;
 
@@ -22,6 +22,21 @@ pub const MAX_AUDIO_BITRATE_KBPS: u32 = 320;
 pub const DEFAULT_BUFFER_MB: u32 = 256;
 pub const MIN_BUFFER_MB: u32 = 64;
 pub const MAX_BUFFER_MB: u32 = 1024;
+
+/// Zusaetzlicher Clip-Hotkey mit eigener Laenge.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExtraHotkey {
+    pub key: String,
+    pub seconds: u32,
+}
+
+/// Lautstaerke fuer eine App (Prozessname, z. B. "Discord.exe"), die im Clip
+/// skaliert wird, ohne die Windows-Lautstaerke zu aendern.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AppVolume {
+    pub name: String,
+    pub volume: f32,
+}
 
 /// Modifikator-Bits fuer Hotkeys (identisch zu den Win32-MOD_*-Werten).
 pub const HK_MOD_ALT: u32 = 0x0001;
@@ -68,6 +83,20 @@ pub struct Config {
     pub toast: bool,
     /// Position des Hinweises: "top_right" | "top_left" | "bottom_left" | "bottom_right".
     pub toast_position: String,
+    /// Weitere Clip-Hotkeys mit eigener Laenge (max. 3).
+    pub extra_hotkeys: Vec<ExtraHotkey>,
+    /// Hotkey fuer Screenshot (PNG).
+    pub screenshot_hotkey: String,
+    /// Hotkey fuer Start/Stop der langen Aufnahme.
+    pub long_hotkey: String,
+    /// Hotkey fuer Bookmark waehrend einer langen Aufnahme.
+    pub bookmark_hotkey: String,
+    /// Hotkey fuer Spiel-Modus "An/Aus per Hotkey".
+    pub game_toggle_hotkey: String,
+    /// Spiel-Erkennung: "always" | "games" | "toggle".
+    pub game_mode: String,
+    /// Lautstaerke pro App im Mix (0.0..2.0).
+    pub app_volumes: Vec<AppVolume>,
 }
 
 impl Default for Config {
@@ -90,6 +119,16 @@ impl Default for Config {
             monitor: -2,
             toast: true,
             toast_position: "bottom_right".to_string(),
+            extra_hotkeys: vec![ExtraHotkey {
+                key: "F10".to_string(),
+                seconds: 60,
+            }],
+            screenshot_hotkey: "F11".to_string(),
+            long_hotkey: "F12".to_string(),
+            bookmark_hotkey: "F8".to_string(),
+            game_toggle_hotkey: "F7".to_string(),
+            game_mode: "always".to_string(),
+            app_volumes: Vec::new(),
         }
     }
 }
@@ -208,6 +247,60 @@ impl Config {
                 self.bitrate_mbps = Some(mbps.clamp(1, 100));
             }
         }
+        // Zusaetzliche Clip-Hotkeys: max. 3, gueltige Tasten, Laenge 5..120.
+        let mut extras: Vec<ExtraHotkey> = Vec::new();
+        for e in self.extra_hotkeys.drain(..) {
+            if extras.len() >= 3 {
+                break;
+            }
+            let Some(hk) = parse_hotkey_combo(&e.key) else {
+                continue;
+            };
+            let key = hk.display();
+            if key == self.hotkey || extras.iter().any(|x| x.key == key) {
+                continue;
+            }
+            extras.push(ExtraHotkey {
+                key,
+                seconds: e.seconds.clamp(MIN_CLIP_SECONDS, MAX_CLIP_SECONDS),
+            });
+        }
+        self.extra_hotkeys = extras;
+        match parse_hotkey_combo(&self.screenshot_hotkey) {
+            Some(hk) => self.screenshot_hotkey = hk.display(),
+            None => self.screenshot_hotkey = "F11".to_string(),
+        }
+        match parse_hotkey_combo(&self.long_hotkey) {
+            Some(hk) => self.long_hotkey = hk.display(),
+            None => self.long_hotkey = "F12".to_string(),
+        }
+        match parse_hotkey_combo(&self.bookmark_hotkey) {
+            Some(hk) => self.bookmark_hotkey = hk.display(),
+            None => self.bookmark_hotkey = "F8".to_string(),
+        }
+        match parse_hotkey_combo(&self.game_toggle_hotkey) {
+            Some(hk) => self.game_toggle_hotkey = hk.display(),
+            None => self.game_toggle_hotkey = "F7".to_string(),
+        }
+        self.game_mode = self.game_mode.trim().to_ascii_lowercase();
+        if !matches!(self.game_mode.as_str(), "always" | "games" | "toggle") {
+            self.game_mode = "always".to_string();
+        }
+        let mut apps: Vec<AppVolume> = Vec::new();
+        for a in self.app_volumes.drain(..) {
+            if apps.len() >= 16 {
+                break;
+            }
+            let name = a.name.trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            apps.push(AppVolume {
+                name,
+                volume: a.volume.clamp(0.0, 2.0),
+            });
+        }
+        self.app_volumes = apps;
     }
 
     /// Aufgeloester Speicherordner.
@@ -256,6 +349,50 @@ impl Config {
             modifiers: 0,
             vk: 0x78,
         })
+    }
+
+    pub fn screenshot_combo(&self) -> Hotkey {
+        parse_hotkey_combo(&self.screenshot_hotkey).unwrap_or(Hotkey {
+            modifiers: 0,
+            vk: 0x7A,
+        })
+    }
+
+    pub fn long_combo(&self) -> Hotkey {
+        parse_hotkey_combo(&self.long_hotkey).unwrap_or(Hotkey {
+            modifiers: 0,
+            vk: 0x7B,
+        })
+    }
+
+    pub fn bookmark_combo(&self) -> Hotkey {
+        parse_hotkey_combo(&self.bookmark_hotkey).unwrap_or(Hotkey {
+            modifiers: 0,
+            vk: 0x77,
+        })
+    }
+
+    pub fn game_toggle_combo(&self) -> Hotkey {
+        parse_hotkey_combo(&self.game_toggle_hotkey).unwrap_or(Hotkey {
+            modifiers: 0,
+            vk: 0x76,
+        })
+    }
+
+    /// Haupt-Hotkey (clip_seconds) plus zusaetzliche Hotkeys, ohne Doppelungen.
+    #[allow(dead_code)]
+    pub fn clip_hotkey_list(&self) -> Vec<(Hotkey, u32)> {
+        let mut out = vec![(self.hotkey_combo(), self.clip_seconds)];
+        for e in &self.extra_hotkeys {
+            let Some(hk) = parse_hotkey_combo(&e.key) else {
+                continue;
+            };
+            if out.iter().any(|(h, _)| *h == hk) {
+                continue;
+            }
+            out.push((hk, e.seconds.clamp(MIN_CLIP_SECONDS, MAX_CLIP_SECONDS)));
+        }
+        out
     }
 
     /// Bitrate in Bit/s aus Qualitaet, Aufloesung, Bildrate oder fester Vorgabe.
@@ -486,7 +623,7 @@ mod tests {
     #[test]
     fn defaults_are_sane() {
         let c = Config::default();
-        assert_eq!(c.clip_seconds, 20);
+        assert_eq!(c.clip_seconds, 30);
         assert_eq!(c.fps, 30);
         assert_eq!(c.encoder, "auto");
         assert_eq!(c.audio_bitrate_kbps, 192);
@@ -495,6 +632,13 @@ mod tests {
         assert_eq!(c.microphone, "default");
         assert_eq!(c.toast_position, "bottom_right");
         assert!(c.toast);
+        assert_eq!(c.extra_hotkeys.len(), 1);
+        assert_eq!(c.extra_hotkeys[0].key, "F10");
+        assert_eq!(c.screenshot_hotkey, "F11");
+        assert_eq!(c.long_hotkey, "F12");
+        assert_eq!(c.bookmark_hotkey, "F8");
+        assert_eq!(c.game_mode, "always");
+        assert!(c.app_volumes.is_empty());
         assert_eq!(parse_hotkey("F9"), Some(0x78));
         assert_eq!(parse_hotkey("f1"), Some(0x70));
         assert!(parse_hotkey("F13").is_none());
@@ -552,6 +696,40 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_hotkey_lists_and_app_volumes() {
+        let mut c = Config::default();
+        c.extra_hotkeys = vec![
+            ExtraHotkey { key: "f10".into(), seconds: 999 },
+            ExtraHotkey { key: "F10".into(), seconds: 10 },
+            ExtraHotkey { key: "Quatsch".into(), seconds: 10 },
+            ExtraHotkey { key: "F9".into(), seconds: 10 },
+            ExtraHotkey { key: "ctrl+f7".into(), seconds: 1 },
+            ExtraHotkey { key: "F6".into(), seconds: 5 },
+        ];
+        c.screenshot_hotkey = "Quatsch".into();
+        c.long_hotkey = "ctrl+f12".into();
+        c.bookmark_hotkey = " ".into();
+        c.game_mode = "NurSpiele".into();
+        c.app_volumes = vec![
+            AppVolume { name: "  ".into(), volume: 1.0 },
+            AppVolume { name: " Discord.exe ".into(), volume: 5.0 },
+        ];
+        c.sanitize();
+        assert_eq!(c.extra_hotkeys.len(), 3);
+        assert_eq!(c.extra_hotkeys[0], ExtraHotkey { key: "F10".into(), seconds: 120 });
+        assert_eq!(c.extra_hotkeys[1], ExtraHotkey { key: "Ctrl+F7".into(), seconds: 5 });
+        assert_eq!(c.extra_hotkeys[2], ExtraHotkey { key: "F6".into(), seconds: 5 });
+        assert_eq!(c.screenshot_hotkey, "F11");
+        assert_eq!(c.long_hotkey, "Ctrl+F12");
+        assert_eq!(c.bookmark_hotkey, "F8");
+        assert_eq!(c.game_mode, "always");
+        assert_eq!(c.app_volumes, vec![AppVolume { name: "Discord.exe".into(), volume: 2.0 }]);
+        let list = c.clip_hotkey_list();
+        assert_eq!(list[0], (c.hotkey_combo(), 30));
+        assert_eq!(list.len(), 4);
+    }
+
+    #[test]
     fn sanitize_clamps_new_fields_and_normalizes_hotkey() {
         let mut c = Config::default();
         c.audio_bitrate_kbps = 9999;
@@ -572,11 +750,10 @@ mod tests {
     #[test]
     fn retention_and_buffer_limits() {
         let c = Config::default();
-        // 20 s Clip + 2 GOPs (2 s) + 2 s Reserve (durch ganzzahlige
-        // Frame-Dauer minimal weniger als exakt 24 s).
-        let expected = 24 * 10_000_000i64;
+        // 30 s Clip + 2 GOPs (2 s) + 2 s Reserve.
+        let expected = 34 * 10_000_000i64;
         assert!((c.video_retention_100ns() - expected).abs() <= 100);
-        assert_eq!(c.audio_retention_100ns(), 25 * 10_000_000);
+        assert_eq!(c.audio_retention_100ns(), 35 * 10_000_000);
         assert_eq!(c.buffer_limit_bytes(), 256 * 1024 * 1024);
     }
 }
