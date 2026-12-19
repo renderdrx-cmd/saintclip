@@ -3215,8 +3215,8 @@ impl App {
     }
 
     fn close_tag_edit(&mut self) {
-        // Commit a remaining tag in the input, then close.
-        self.commit_tag_buffer();
+        // Only tags confirmed with Enter or comma are saved. Text still in the
+        // input is discarded when the dialog closes with Done or Esc.
         self.tag_edit = None;
         self.invalidate();
     }
@@ -3536,6 +3536,38 @@ impl App {
 
         // Refresh stored drive space about every 5 s (cheap Win32 call).
         self.tick = self.tick.wrapping_add(1);
+        // Once per second check only the visible cards: a file that disappears
+        // turns into "Missing" right away, without a directory scan or file read.
+        if self.tick % 5 == 0 && self.view == View::Main && !self.clips.is_empty() {
+            let l = compute(self);
+            let area = l.main.cards_area;
+            let mut missing_changed = false;
+            for card in &l.main.cards {
+                if card.rect.bottom() < area.y || card.rect.y > area.bottom() {
+                    continue;
+                }
+                if let Some(clip) = self.clips.get_mut(card.index) {
+                    let exists = fs::metadata(&clip.path)
+                        .map(|m| m.is_file())
+                        .unwrap_or(false);
+                    let missing = !exists;
+                    if clip.missing != missing {
+                        clip.missing = missing;
+                        missing_changed = true;
+                        if missing {
+                            log::info(&format!(
+                                "File missing: {}",
+                                clip.path.display()
+                            ));
+                        }
+                    }
+                }
+            }
+            if missing_changed {
+                self.refresh_shown();
+                changed = true;
+            }
+        }
         if self.tick % 25 == 0 {
             self.drive = storage::drive_space(&self.config.resolved_save_dir());
         }
