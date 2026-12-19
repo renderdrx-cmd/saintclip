@@ -1,6 +1,5 @@
-import base64, gzip, hashlib, subprocess
-b64 = open('hk_patch_00.txt').read().strip() + open('hk_patch_01.txt').read().strip()
-data = gzip.decompress(base64.b64decode(b64))
+import gzip, hashlib, subprocess
+data = gzip.decompress(open('hk_patch_00.txt', 'rb').read() + open('hk_patch_01.txt', 'rb').read())
 open('/tmp/change.patch', 'wb').write(data)
 subprocess.run(['git', 'apply', '--whitespace=nowarn', '/tmp/change.patch'], check=True)
 expected = {
