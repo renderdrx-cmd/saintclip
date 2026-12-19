@@ -1,12 +1,12 @@
-//! Audioaufnahme ueber WASAPI.
+//! Audio capture via WASAPI.
 //!
-//! * Systemton: Loopback-Aufnahme des Standard-Wiedergabegeraets.
-//! * Mikrofon (optional): Standard-Aufnahmegeraet oder Geraet nach Name.
+//! * System sound: loopback capture of the default playback device.
+//! * Microphone (optional): default capture device or a device by name.
 //!
-//! Beide Quellen werden in 48 kHz / Stereo / f32 gewandelt, gemischt und als
-//! PCM16-Bloecke zu je 1024 Frames (AAC-Framegroesse) an den Audio-Encoder
-//! gegeben. Der Systemton liefert die Zeitbasis; bei Stille erzeugt der
-//! Loopback-Thread selbst Silence-Pakete, damit die Audiospur durchgehend bleibt.
+//! Both sources are converted to 48 kHz / stereo / f32, mixed and passed to
+//! the audio encoder as PCM16 blocks of 1024 frames each (AAC frame size).
+//! The system sound provides the time base; during silence the loopback
+//! thread itself creates silence packets so the audio track stays continuous.
 
 use crate::config::{AppVolume, Config};
 use crate::encoder::RawAudioBlock;
@@ -51,14 +51,14 @@ struct SampleFormat {
 impl SampleFormat {
     unsafe fn from_waveformat(ptr: *const WAVEFORMATEX) -> Result<Self> {
         if ptr.is_null() {
-            bail!("WAVEFORMATEX ist leer");
+            bail!("WAVEFORMATEX is empty");
         }
-        // WAVEFORMATEX ist gepackt (Alignment 1): Felder in lokale Variablen kopieren.
+        // WAVEFORMATEX is packed (alignment 1): copy fields into local variables.
         let base = ptr as *const WAVEFORMATEX;
         let mut tag = std::ptr::addr_of!((*base).wFormatTag).read_unaligned();
         if tag == WAVE_FORMAT_EXTENSIBLE_TAG {
             let ext = ptr as *const WAVEFORMATEXTENSIBLE;
-            // Erste 16 Bit der SubFormat-GUID: 1 = PCM, 3 = IEEE Float.
+            // First 16 bits of the SubFormat GUID: 1 = PCM, 3 = IEEE float.
             let data1 = std::ptr::addr_of!((*ext).SubFormat.data1).read_unaligned();
             tag = (data1 & 0xFFFF) as u16;
         }
@@ -69,22 +69,22 @@ impl SampleFormat {
         let is_float = tag == WAVE_FORMAT_IEEE_FLOAT;
         let is_pcm = tag == 1;
         if !is_float && !is_pcm {
-            bail!("nicht unterstuetztes Audioformat (Tag {tag})");
+            bail!("unsupported audio format (tag {tag})");
         }
         if channels == 0 || channels > 8 {
-            bail!("nicht unterstuetzte Kanalzahl: {channels}");
+            bail!("unsupported channel count: {channels}");
         }
         if rate < 8_000 || rate > 192_000 {
-            bail!("nicht unterstuetzte Samplerate: {rate}");
+            bail!("unsupported sample rate: {rate}");
         }
         let ok_bits = if is_float { bits == 32 } else { matches!(bits, 16 | 24 | 32) };
         if !ok_bits {
-            bail!("nicht unterstuetzte Bittiefe: {bits} (float={is_float})");
+            bail!("unsupported bit depth: {bits} (float={is_float})");
         }
         let bytes_per_sample = bits / 8;
         let block_align = native_block_align.max(channels.saturating_mul(bytes_per_sample));
         if block_align < channels.saturating_mul(bytes_per_sample) {
-            bail!("ungueltiges Block-Alignment");
+            bail!("invalid block alignment");
         }
         Ok(Self {
             channels,
@@ -102,7 +102,7 @@ impl SampleFormat {
             (false, 16) => i16::from_le_bytes([data[0], data[1]]) as f32 / 32768.0,
             (false, 24) => {
                 let v = (data[0] as i32) | ((data[1] as i32) << 8) | ((data[2] as i32) << 16);
-                let v = (v << 8) >> 8; // Vorzeichen erweitern
+                let v = (v << 8) >> 8; // sign-extend
                 v as f32 / 8_388_608.0
             }
             (false, 32) => i32::from_le_bytes([data[0], data[1], data[2], data[3]]) as f32 / 2_147_483_648.0,
@@ -111,7 +111,7 @@ impl SampleFormat {
     }
 }
 
-/// Wandelt rohe WASAPI-Frames in Stereo-f32 (L,R,L,R,...) um.
+/// Converts raw WASAPI frames to stereo f32 (L,R,L,R,...).
 fn decode_to_stereo(raw: &[u8], fmt: &SampleFormat) -> Vec<f32> {
     if raw.is_empty() {
         return Vec::new();
@@ -140,7 +140,7 @@ fn decode_to_stereo(raw: &[u8], fmt: &SampleFormat) -> Vec<f32> {
             3 => (s(0) + 0.7071 * s(2), s(1) + 0.7071 * s(2)),
             4 => (s(0) + 0.7071 * s(2), s(1) + 0.7071 * s(3)),
             n if n >= 6 => {
-                // 5.1-Standardreihenfolge: FL FR FC LFE BL BR; LFE wird ignoriert.
+                // 5.1 standard order: FL FR FC LFE BL BR; LFE is ignored.
                 let c = s(2);
                 (s(0) + 0.7071 * c + 0.7071 * s(4), s(1) + 0.7071 * c + 0.7071 * s(5))
             }
@@ -152,8 +152,8 @@ fn decode_to_stereo(raw: &[u8], fmt: &SampleFormat) -> Vec<f32> {
     out
 }
 
-/// Lineare Interpolation von `in_rate` auf 48 kHz (Stereo). Bei 48 kHz exakt
-/// eine Kopie. Fuer 44,1 kHz & Co. gut genug fuer Spielton.
+/// Linear interpolation from `in_rate` to 48 kHz (stereo). At 48 kHz exactly
+/// a copy. For 44.1 kHz and similar good enough for game sound.
 fn resample_to_48k(input: &[f32], in_rate: u32) -> Vec<f32> {
     let in_frames = input.len() / 2;
     if in_frames == 0 {
@@ -201,16 +201,16 @@ fn device_name(device: &IMMDevice) -> String {
         let prop = unsafe { store.GetValue(&PKEY_Device_FriendlyName)? };
         Ok(prop.to_string())
     })();
-    name.unwrap_or_else(|_| "Unbekanntes Geraet".to_string())
+    name.unwrap_or_else(|_| "Unknown device".to_string())
 }
 
-/// Live aenderbare Lautstaerken (f32-Bits in Atomics). Der Mixer liest sie
-/// bei jedem Block, daher wirken die Regler ohne Neustart der Audioaufnahme.
+/// Live adjustable volumes (f32 bits in atomics). The mixer reads them on
+/// every block, so the sliders take effect without restarting audio capture.
 pub struct VolumeControl {
     system: AtomicU32,
     microphone: AtomicU32,
-    /// Lautstaerke pro App (Prozessname klein, ohne ".exe"). Wird einmal pro
-    /// Audioblock gelesen, keine eigenen Threads.
+    /// Volume per app (process name lower case, without ".exe"). Read once per
+    /// audio block, no extra threads.
     app_volumes: Mutex<Vec<(String, f32)>>,
 }
 
@@ -255,7 +255,7 @@ impl VolumeControl {
     }
 }
 
-/// Prozessname fuer Vergleiche: klein, ohne Pfad und ohne ".exe".
+/// Process name for comparisons: lower case, without path and without ".exe".
 fn normalize_app_name(name: &str) -> String {
     let trimmed = name.trim();
     let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
@@ -271,8 +271,8 @@ fn app_gain(list: &[(String, f32)], name: &str) -> f32 {
         .unwrap_or(1.0)
 }
 
-/// Messwerte fuer die Diagnose: laufen Audio-Bloecke, und ist Signal darin?
-/// So steht im Log, ob Systemton und Mikrofon wirklich in der Spur sind.
+/// Measurements for diagnostics: are audio blocks flowing, and is there signal in them?
+/// This tells the log whether system sound and microphone are really in the track.
 #[derive(Default)]
 pub struct AudioStats {
     pub mixed_blocks: AtomicU64,
@@ -321,7 +321,7 @@ impl AudioStats {
     }
 }
 
-/// Ein geoeffneter WASAPI-Capture-Client (Loopback oder Mikrofon).
+/// An opened WASAPI capture client (loopback or microphone).
 struct CaptureClient {
     client: IAudioClient,
     capture: IAudioCaptureClient,
@@ -339,12 +339,12 @@ impl CaptureClient {
         let mix_ptr = unsafe { client.GetMixFormat()? };
         let format_res = unsafe { SampleFormat::from_waveformat(mix_ptr) };
         let flags = if loopback { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 };
-        // 500 ms Puffer; gelesen wird pollend alle paar Millisekunden.
+        // 500 ms buffer; read by polling every few milliseconds.
         let init_res =
             unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 5_000_000, 0, mix_ptr, None) };
         unsafe { CoTaskMemFree(Some(mix_ptr as *const c_void)) };
-        let format = format_res.context("Audioformat nicht unterstuetzt")?;
-        init_res.context("AudioClient konnte nicht initialisiert werden")?;
+        let format = format_res.context("audio format not supported")?;
+        init_res.context("audio client could not be initialized")?;
         let capture: IAudioCaptureClient = unsafe { client.GetService()? };
         Ok(Self {
             client,
@@ -363,13 +363,13 @@ impl CaptureClient {
 fn open_loopback() -> Result<CaptureClient> {
     let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
     let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
-        .context("kein Standard-Wiedergabegeraet gefunden")?;
-    let mut c = CaptureClient::open(&device, true).context("Systemton (Loopback)")?;
+        .context("no default playback device found")?;
+    let mut c = CaptureClient::open(&device, true).context("System sound (loopback)")?;
     c.name = device_name(&device);
     Ok(c)
 }
 
-/// Listet aktive Aufnahmegeraete (Anzeigenamen) fuer die UI auf.
+/// Lists active capture devices (display names) for the UI.
 pub fn list_microphones() -> Vec<String> {
     let mut names = Vec::new();
     let enumerator: IMMDeviceEnumerator = match unsafe {
@@ -394,7 +394,7 @@ pub fn list_microphones() -> Vec<String> {
     names
 }
 
-/// Bildet den Prozessnamen (ohne Pfad und ohne ".exe") zu einer PID.
+/// Maps the process name (without path and without ".exe") to a PID.
 fn process_exe_name(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
@@ -426,7 +426,7 @@ fn process_exe_name(pid: u32) -> Option<String> {
     }
 }
 
-/// Aktive Audio-Sessions auf dem Standard-Wiedergabegeraet als (App-Name, PID).
+/// Active audio sessions on the default playback device as (app name, PID).
 fn enumerate_active_apps() -> Vec<(String, u32)> {
     let mut out: Vec<(String, u32)> = Vec::new();
     unsafe {
@@ -475,14 +475,14 @@ fn enumerate_active_apps() -> Vec<(String, u32)> {
     out
 }
 
-/// Listet Apps mit aktiver Audio-Wiedergabe (Prozessname ohne ".exe").
-/// Wird nur aus der UI beim Oeffnen der App-Liste aufgerufen, kein Timer.
+/// Lists apps with active audio playback (process name without ".exe").
+/// Called only from the UI when the app list is opened, no timer.
 pub fn list_audio_apps() -> Vec<String> {
     enumerate_active_apps().into_iter().map(|(n, _)| n).collect()
 }
 
-/// Abschluss-Handler fuer ActivateAudioInterfaceAsync (Prozess-Loopback).
-/// Handgeschriebenes COM-Objekt, weil windows-core kein direktes Crate ist.
+/// Completion handler for ActivateAudioInterfaceAsync (process loopback).
+/// Hand-written COM object because windows-core is not a direct crate.
 #[repr(C)]
 struct ActivationHandler {
     vtbl: *const IActivateAudioInterfaceCompletionHandler_Vtbl,
@@ -555,14 +555,14 @@ static HANDLER_VTBL: IActivateAudioInterfaceCompletionHandler_Vtbl =
         ActivateCompleted: handler_activate_completed,
     };
 
-/// Oeffnet einen Prozess-Loopback-Stream fuer eine PID (Windows 10 2004+).
-/// Aendert nie die Windows-Lautstaerke, sondern liefert den Ton der App separat.
+/// Opens a process loopback stream for a PID (Windows 10 2004+).
+/// Never changes the Windows volume, but delivers the app's sound separately.
 fn open_process_loopback(pid: u32) -> Result<CaptureClient> {
     unsafe {
         let size = std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>();
         let blob = CoTaskMemAlloc(size) as *mut AUDIOCLIENT_ACTIVATION_PARAMS;
         if blob.is_null() {
-            bail!("Speicher fuer Audio-Parameter fehlgeschlagen");
+            bail!("memory for audio parameters failed");
         }
         std::ptr::write(
             blob,
@@ -585,7 +585,7 @@ fn open_process_loopback(pid: u32) -> Result<CaptureClient> {
                 pBlobData: blob as *mut u8,
             };
         }
-        // PROPVARIANT gibt den BLOB beim Drop per CoTaskMemFree frei.
+        // PROPVARIANT frees the BLOB on drop via CoTaskMemFree.
         let pv = PROPVARIANT::from_raw(raw);
         let (tx, rx) = channel::<Option<IUnknown>>();
         let raw_handler = Box::into_raw(Box::new(ActivationHandler {
@@ -610,13 +610,13 @@ fn open_process_loopback(pid: u32) -> Result<CaptureClient> {
                 let client: IAudioClient = unk.cast()?;
                 CaptureClient::from_client(client, true)
             }
-            Ok(None) => bail!("Prozess-Loopback-Aktivierung fehlgeschlagen (PID {pid})"),
-            Err(_) => bail!("Prozess-Loopback-Aktivierung Zeitueberschreitung (PID {pid})"),
+            Ok(None) => bail!("process loopback activation failed (PID {pid})"),
+            Err(_) => bail!("process loopback activation timed out (PID {pid})"),
         }
     }
 }
 
-/// Oeffnet das Mikrofon laut Konfiguration. `Ok(None)` = absichtlich aus.
+/// Opens the microphone as configured. `Ok(None)` = intentionally off.
 fn open_microphone(request: &str) -> Result<Option<CaptureClient>> {
     let req = request.trim();
     if req.is_empty()
@@ -630,7 +630,7 @@ fn open_microphone(request: &str) -> Result<Option<CaptureClient>> {
     let use_default = req.eq_ignore_ascii_case("default") || req.eq_ignore_ascii_case("standard");
     let device = if use_default {
         unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }
-            .context("kein Standard-Aufnahmegeraet gefunden")?
+            .context("no default capture device found")?
     } else {
         let collection = unsafe { enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)? };
         let count = unsafe { collection.GetCount()? };
@@ -651,14 +651,14 @@ fn open_microphone(request: &str) -> Result<Option<CaptureClient>> {
         }
         exact
             .or(partial)
-            .ok_or_else(|| anyhow!("Mikrofon \"{req}\" nicht gefunden"))?
+            .ok_or_else(|| anyhow!("microphone \"{req}\" not found"))?
     };
     let mut c = CaptureClient::open(&device, false).context("Mikrofon")?;
     c.name = device_name(&device);
     Ok(Some(c))
 }
 
-/// Liest alle aktuell verfuegbaren Frames (roh + Anzahl).
+/// Reads all currently available frames (raw + count).
 fn get_available(client: &CaptureClient) -> Result<(Vec<u8>, u32)> {
     let padding = unsafe { client.client.GetCurrentPadding()? };
     let buffer_size = unsafe { client.client.GetBufferSize()? };
@@ -687,9 +687,9 @@ fn get_available(client: &CaptureClient) -> Result<(Vec<u8>, u32)> {
     Ok((raw, frames))
 }
 
-/// WASAPI-Interfaces sind COM-Objekte ohne `Send`-Marker. Jeder Client wird
-/// ausschliesslich in genau einem Thread benutzt, der Thread-Wechsel direkt
-/// nach dem Oeffnen ist daher sicher.
+/// WASAPI interfaces are COM objects without the `Send` marker. Each client is
+/// used exclusively in exactly one thread, so the thread switch right after
+/// opening is safe.
 struct SendClient(CaptureClient);
 unsafe impl Send for SendClient {}
 impl SendClient {
@@ -698,24 +698,24 @@ impl SendClient {
     }
 }
 
-/// Eingang des Mixers: Systemton, eine einzelne App oder Mikrofon.
+/// Mixer input: system sound, a single app or microphone.
 enum MixerInput {
     System { end_pts: i64, frames: Vec<f32> },
     App { name: String, end_pts: i64, frames: Vec<f32> },
     Microphone { frames: Vec<f32> },
 }
 
-/// Loopback-Thread: liest Systemton und erzeugt bei Stille 10-ms-Silence-Bloecke.
+/// Loopback thread: reads system sound and creates 10 ms silence blocks during silence.
 fn loopback_thread(client: CaptureClient, tx: SyncSender<MixerInput>, stop: Arc<AtomicBool>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     if let Err(e) = client.start() {
-        log::error(&format!("Systemton konnte nicht gestartet werden: {e}"));
+        log::error(&format!("System sound could not be started: {e}"));
         return;
     }
     log::info(&format!(
-        "Systemton aktiv: {} ({} Kan., {} Hz, {} Bit{})",
+        "System sound active: {} ({} ch, {} Hz, {} bit{})",
         client.name,
         client.format.channels,
         client.format.rate,
@@ -723,9 +723,9 @@ fn loopback_thread(client: CaptureClient, tx: SyncSender<MixerInput>, stop: Arc<
         if client.format.is_float { ", float" } else { "" }
     ));
     let silence = vec![0f32; SILENCE_FRAMES * 2];
-    // Kein Ton = Stille. Damit die Zeitachse (und der Puffer des Mixers) exakt
-    // weiterlaeuft, wird alle 10 ms ein 480-Frame-Silence-Block erzeugt,
-    // solange kein echter Systemton ankommt.
+    // No sound = silence. So that the time axis (and the mixer buffer) keeps
+    // running exactly, a 480-frame silence block is created every 10 ms
+    // while no real system sound arrives.
     let mut next_silence = Instant::now() + Duration::from_millis(10);
     while !stop.load(Ordering::Relaxed) {
         let mut got_data = false;
@@ -743,13 +743,13 @@ fn loopback_thread(client: CaptureClient, tx: SyncSender<MixerInput>, stop: Arc<
             }
             Ok(_) => {}
             Err(e) => {
-                log::warn(&format!("Systemton-Lesefehler: {e}"));
+                log::warn(&format!("System sound read error: {e}"));
                 thread::sleep(Duration::from_millis(50));
             }
         }
         let now = Instant::now();
         if got_data {
-            // Echter Ton: Silence-Uhr neu ausrichten (kleiner Vorlauf von 10 ms).
+            // Real sound: re-align the silence clock (small lead of 10 ms).
             next_silence = now + Duration::from_millis(10);
         } else {
             while now >= next_silence {
@@ -758,7 +758,7 @@ fn loopback_thread(client: CaptureClient, tx: SyncSender<MixerInput>, stop: Arc<
                     frames: silence.clone(),
                 });
                 next_silence += Duration::from_millis(10);
-                // Nach langer Pause nicht mehrere Bloecke auf einmal nachschieben.
+                // After a long pause, do not push several blocks at once.
                 if next_silence + Duration::from_millis(30) < now {
                     next_silence = now + Duration::from_millis(10);
                     break;
@@ -770,11 +770,11 @@ fn loopback_thread(client: CaptureClient, tx: SyncSender<MixerInput>, stop: Arc<
     unsafe {
         let _ = client.client.Stop();
     }
-    log::info("Systemton-Aufnahme beendet.");
+    log::info("System sound capture stopped.");
     unsafe { CoUninitialize() };
 }
 
-/// Mikrofon-Thread: liest das Aufnahmegeraet und schickt Bloecke an den Mixer.
+/// Microphone thread: reads the capture device and sends blocks to the mixer.
 fn microphone_thread(client: CaptureClient, tx: SyncSender<MixerInput>, stop: Arc<AtomicBool>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -783,12 +783,12 @@ fn microphone_thread(client: CaptureClient, tx: SyncSender<MixerInput>, stop: Ar
     let format = client.format;
     if let Err(e) = client.start() {
         log::error(&format!(
-            "Mikrofon \"{device_label}\" konnte nicht gestartet werden: {e}"
+            "microphone \"{device_label}\" could not be started: {e}"
         ));
         return;
     }
     log::info(&format!(
-        "Mikrofon aktiv: {device_label} ({} Kan., {} Hz, {} Bit{})",
+        "Microphone active: {device_label} ({} ch, {} Hz, {} bit{})",
         format.channels,
         format.rate,
         format.bits,
@@ -805,7 +805,7 @@ fn microphone_thread(client: CaptureClient, tx: SyncSender<MixerInput>, stop: Ar
             }
             Ok(_) => {}
             Err(e) => {
-                log::warn(&format!("Mikrofon-Lesefehler: {e}"));
+                log::warn(&format!("microphone read error: {e}"));
                 thread::sleep(Duration::from_millis(50));
             }
         }
@@ -814,11 +814,11 @@ fn microphone_thread(client: CaptureClient, tx: SyncSender<MixerInput>, stop: Ar
     unsafe {
         let _ = client.client.Stop();
     }
-    log::info("Mikrofon-Aufnahme beendet.");
+    log::info("Microphone capture stopped.");
     unsafe { CoUninitialize() };
 }
 
-/// Prozess-Loopback-Thread fuer eine App: liest den Ton nur dieser App.
+/// Process loopback thread for one app: reads only this app's sound.
 fn app_loopback_thread(
     name: String,
     client: CaptureClient,
@@ -829,11 +829,11 @@ fn app_loopback_thread(
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     if let Err(e) = client.start() {
-        log::warn(&format!("App-Audio '{name}' konnte nicht gestartet werden: {e}"));
+        log::warn(&format!("app audio '{name}' could not be started: {e}"));
         return;
     }
     log::info(&format!(
-        "App-Audio aktiv: {name} ({} Kan., {} Hz, {} Bit{})",
+        "App audio active: {name} ({} ch, {} Hz, {} bit{})",
         client.format.channels,
         client.format.rate,
         client.format.bits,
@@ -858,7 +858,7 @@ fn app_loopback_thread(
             }
             Ok(_) => {}
             Err(e) => {
-                log::warn(&format!("App-Audio '{name}' Lesefehler: {e}"));
+                log::warn(&format!("app audio '{name}' read error: {e}"));
                 thread::sleep(Duration::from_millis(50));
             }
         }
@@ -884,7 +884,7 @@ fn app_loopback_thread(
     unsafe {
         let _ = client.client.Stop();
     }
-    log::info(&format!("App-Audio beendet: {name}"));
+    log::info(&format!("App audio stopped: {name}"));
     unsafe { CoUninitialize() }
 }
 
@@ -909,7 +909,7 @@ fn push_mixer_input(
             sys_buf.extend(frames);
             *sys_end_pts = end_pts;
             *have_sys = true;
-            // Puffer begrenzen (max. ~1 s), falls der Encoder nicht hinterherkommt.
+            // Limit the buffer (max. ~1 s) in case the encoder cannot keep up.
             while sys_buf.len() > (OUT_RATE as usize) * 2 {
                 let _ = sys_buf.pop_front();
             }
@@ -937,7 +937,7 @@ fn push_mixer_input(
     }
 }
 
-/// Mischt Systemton und Mikrofon zu 1024-Frame-PCM16-Bloecken.
+/// Mixes system sound and microphone into 1024-frame PCM16 blocks.
 fn mixer_thread(
     rx: Receiver<MixerInput>,
     pcm_tx: SyncSender<RawAudioBlock>,
@@ -953,7 +953,7 @@ fn mixer_thread(
     const BLOCK_100NS: i64 = (BLOCK_FRAMES as i64 * 10_000_000) / OUT_RATE as i64;
 
     loop {
-        // Alle anstehenden Eingaenge einsammeln.
+        // Collect all pending inputs.
         while let Ok(input) = rx.try_recv() {
             push_mixer_input(
                 input,
@@ -965,8 +965,8 @@ fn mixer_thread(
             );
         }
 
-        // Bloecke erzeugen, solange genug Systemton da ist (bei App-Modus:
-        // sobald der erste App-Puffer einen Block voll hat).
+        // Create blocks while there is enough system sound (in app mode:
+        // as soon as the first app buffer has a full block).
         while have_sys
             && (sys_buf.len() >= BLOCK_FRAMES * 2
                 || app_bufs.values().any(|b| b.len() >= BLOCK_FRAMES * 2))
@@ -974,8 +974,8 @@ fn mixer_thread(
             let sys = if app_bufs.is_empty() {
                 take_frames(&mut sys_buf, BLOCK_FRAMES)
             } else {
-                // Pro App-Puffer einen Block nehmen (fehlende Frames = Stille),
-                // mit der App-Lautstaerke skalieren und aufsummieren.
+                // Take one block per app buffer (missing frames = silence),
+                // scale with the app volume and sum up.
                 let gains = volumes.app_volumes_snapshot();
                 let mut mix = vec![0f32; BLOCK_FRAMES * 2];
                 for (app, buf) in app_bufs.iter_mut() {
@@ -1012,7 +1012,7 @@ fn mixer_thread(
                 let v = (s + m).clamp(-1.0, 1.0);
                 pcm.push((v * 32767.0).round() as i16);
             }
-            // Diagnose: laufen Bloecke, und ist Signal in Systemton/Mikrofon?
+            // Diagnostics: are blocks flowing, and is there signal in system sound/microphone?
             stats.mixed_blocks.fetch_add(1, Ordering::Relaxed);
             if sys_peak > 0.001 {
                 stats.system_signal_blocks.fetch_add(1, Ordering::Relaxed);
@@ -1023,7 +1023,7 @@ fn mixer_thread(
             AudioStats::raise_peak(&stats.system_peak_bits, sys_peak);
             AudioStats::raise_peak(&stats.mic_peak_bits, mic_peak);
             if pcm_tx.send(RawAudioBlock { pts, pcm }).is_err() {
-                return; // Audio-Encoder beendet
+                return; // audio encoder stopped
             }
         }
 
@@ -1046,10 +1046,10 @@ fn mixer_thread(
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-    log::info("Audio-Mixer beendet.");
+    log::info("Audio mixer stopped.");
 }
 
-/// Laufende Audioaufnahme. `stop()` beendet alle Threads sauber.
+/// Running audio capture. `stop()` stops all threads cleanly.
 pub struct AudioPipeline {
     stop: Arc<AtomicBool>,
     handles: Vec<JoinHandle<()>>,
@@ -1070,8 +1070,8 @@ impl AudioPipeline {
     }
 }
 
-/// Oeffnet Systemton (Pflicht) und optional das Mikrofon und startet alle
-/// Audio-Threads. Der Aufrufer muss COM im MTA initialisiert haben.
+/// Opens system sound (required) and optionally the microphone and starts all
+/// audio threads. The caller must have initialized COM in the MTA.
 pub fn start_audio(
     config: &Config,
     pcm_tx: SyncSender<RawAudioBlock>,
@@ -1082,14 +1082,14 @@ pub fn start_audio(
 
     let (mic, microphone_label) = match open_microphone(&config.microphone) {
         Ok(Some(mic)) => {
-            log::info(&format!("Mikrofon geoeffnet: {}", mic.name));
+            log::info(&format!("Microphone opened: {}", mic.name));
             let label = mic.name.clone();
             (Some(mic), Some(label))
         }
         Ok(None) => (None, None),
         Err(e) => {
             log::warn(&format!(
-                "Mikrofon nicht verfuegbar: {e:#}. Aufnahme laeuft ohne Mikrofon."
+                "Microphone not available: {e:#}. Capture continues without microphone."
             ));
             (None, None)
         }
@@ -1101,9 +1101,9 @@ pub fn start_audio(
     let mut handles = Vec::new();
     let system_label: String;
 
-    // Pro-App-Lautstaerke: nur aktiv, wenn mindestens eine App von 100 %
-    // abweicht. Dann bekommt jede aktive Audio-App einen eigenen
-    // Prozess-Loopback-Thread; sonst bleibt es beim billigen Geraete-Loopback.
+    // Per-app volume: only active when at least one app differs from 100 %.
+    // Then every active audio app gets its own process loopback thread;
+    // otherwise the cheap device loopback is used.
     let app_mode = config
         .app_volumes
         .iter()
@@ -1131,13 +1131,13 @@ pub fn start_audio(
                             handles.push(h);
                         }
                         Err(e) => {
-                            log::warn(&format!("App-Audio-Thread '{name}' fehlgeschlagen: {e}"));
+                            log::warn(&format!("app audio thread '{name}' failed: {e}"));
                             app_failed = true;
                         }
                     }
                 }
                 Err(e) => {
-                    log::warn(&format!("App-Audio '{name}' (PID {pid}) nicht verfuegbar: {e:#}"));
+                    log::warn(&format!("app audio '{name}' (PID {pid}) not available: {e:#}"));
                     app_failed = true;
                 }
             }
@@ -1149,9 +1149,9 @@ pub fn start_audio(
             .iter()
             .map(|a| format!("{} {}%", a.name, (a.volume * 100.0).round() as u32))
             .collect();
-        let label = format!("Pro App ({})", started_apps.join(", "));
+        let label = format!("Per app ({})", started_apps.join(", "));
         log::info(&format!(
-            "Audio pro App: {} Apps aktiv, Lautstaerken {}",
+            "Audio per app: {} apps active, volumes {}",
             started_apps.len(),
             if gains.is_empty() {
                 "Standard".to_string()
@@ -1160,13 +1160,13 @@ pub fn start_audio(
             }
         ));
         if app_failed {
-            log::warn("Audio pro App: mindestens eine aktive App war nicht aufnehmbar.");
+            log::warn("Audio per app: at least one active app could not be captured.");
         }
         system_label = label;
     } else {
         if app_mode {
             log::warn(
-                "Audio pro App: keine App aufnehmbar, Fallback auf Geraete-Loopback (Lautstaerken pro App nicht aktiv).",
+                "Audio per app: no app could be captured, fallback to device loopback (per-app volumes not active).",
             );
         }
         let loopback = open_loopback()?;
@@ -1177,7 +1177,7 @@ pub fn start_audio(
         let h = thread::Builder::new()
             .name("saintclip-audio-loopback".into())
             .spawn(move || loopback_thread(client.into_inner(), tx, stop))
-            .context("Loopback-Thread konnte nicht gestartet werden")?;
+            .context("loopback thread could not be started")?;
         handles.push(h);
     }
     if let Some(mic) = mic {
@@ -1187,7 +1187,7 @@ pub fn start_audio(
         let h = thread::Builder::new()
             .name("saintclip-audio-mic".into())
             .spawn(move || microphone_thread(client.into_inner(), tx, stop))
-            .context("Mikrofon-Thread konnte nicht gestartet werden")?;
+            .context("microphone thread could not be started")?;
         handles.push(h);
     }
     drop(mix_tx);
@@ -1199,7 +1199,7 @@ pub fn start_audio(
         thread::Builder::new()
             .name("saintclip-audio-mixer".into())
             .spawn(move || mixer_thread(mix_rx, pcm_tx, stop, volumes, stats))
-            .context("Audio-Mixer-Thread konnte nicht gestartet werden")?
+            .context("audio mixer thread could not be started")?
     };
 
     Ok(AudioPipeline {

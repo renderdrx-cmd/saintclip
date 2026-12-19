@@ -1,10 +1,10 @@
-//! Minimaler MP4-Muxer (ISO BMFF) fuer H.264 + AAC.
+//! Minimal MP4 muxer (ISO BMFF) for H.264 + AAC.
 //!
-//! Es wird nur zusammengesetzt, nie neu kodiert. Der Muxer ist absichtlich
-//! ohne Windows-Abhaengigkeiten, damit er separat getestet werden kann.
+//! Data is only assembled, never re-encoded. The muxer intentionally has no
+//! Windows dependencies so it can be tested separately.
 //!
-//! Struktur: ftyp + mdat + moov. Jedes Sample ist ein eigener Chunk
-//! (stsc: 1 Sample pro Chunk), die Chunk-Offsets zeigen in die mdat.
+//! Structure: ftyp + mdat + moov. Each sample is its own chunk
+//! (stsc: 1 sample per chunk), the chunk offsets point into the mdat.
 
 use crate::buffer::EncodedSample;
 use anyhow::{ensure, Result};
@@ -12,19 +12,19 @@ use anyhow::{ensure, Result};
 pub const VIDEO_TIMESCALE: u32 = 90_000;
 pub const AUDIO_TIMESCALE: u32 = 48_000;
 pub const AAC_SAMPLES_PER_FRAME: u32 = 1024;
-/// AudioSpecificConfig fuer AAC-LC, 48 kHz, Stereo: 00010 0011 0010 000.
+/// AudioSpecificConfig for AAC-LC, 48 kHz, stereo: 00010 0011 0010 000.
 pub const AAC_LC_48K_STEREO_ASC: [u8; 2] = [0x11, 0x90];
 
-/// Ergebnis einer Annex-B-/AVCC-Normalisierung eines Videopakets.
+/// Result of an Annex B/AVCC normalization of a video packet.
 #[derive(Debug, Clone, Default)]
 pub struct AvccPacket {
-    /// Laengenpraefixte NAL-Units (4-Byte-Big-Endian-Laenge), ohne SPS/PPS.
+    /// Length-prefixed NAL units (4-byte big-endian length), without SPS/PPS.
     pub data: Vec<u8>,
-    /// Enthaelt eine IDR-Slice (NAL-Typ 5).
+    /// Contains an IDR slice (NAL type 5).
     pub keyframe: bool,
-    /// Gefundene SPS (falls im Paket enthalten).
+    /// Found SPS (if present in the packet).
     pub sps: Option<Vec<u8>>,
-    /// Gefundene PPS (falls im Paket enthalten).
+    /// Found PPS (if present in the packet).
     pub pps: Option<Vec<u8>>,
 }
 
@@ -35,7 +35,7 @@ pub struct Mp4VideoInput {
     pub fps: u32,
     pub sps: Vec<u8>,
     pub pps: Vec<u8>,
-    /// AVCC-Pakete (Laengenpraefixe), erstes Paket muss ein Keyframe sein.
+    /// AVCC packets (length prefixes), first packet must be a keyframe.
     pub samples: Vec<EncodedSample>,
 }
 
@@ -45,7 +45,7 @@ pub struct Mp4AudioInput {
     pub channels: u16,
     pub asc: Vec<u8>,
     pub bitrate_bps: u32,
-    /// Rohe AAC-Frames (ohne ADTS-Header), je 1024 Samples.
+    /// Raw AAC frames (without ADTS header), 1024 samples each.
     pub samples: Vec<EncodedSample>,
 }
 
@@ -69,8 +69,8 @@ fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
     None
 }
 
-/// Zerlegt einen H.264-Byte-Strom in NAL-Units.
-/// Erkennt Annex B (Startcodes) und bereits laengenpraefixierte Daten (AVCC).
+/// Splits an H.264 byte stream into NAL units.
+/// Detects Annex B (start codes) and already length-prefixed data (AVCC).
 pub fn split_nals(data: &[u8]) -> Result<Vec<&[u8]>> {
     if data.is_empty() {
         return Ok(Vec::new());
@@ -95,23 +95,23 @@ pub fn split_nals(data: &[u8]) -> Result<Vec<&[u8]>> {
         return Ok(nals);
     }
 
-    // Kein Startcode: als 4-Byte-Laengenpraefixe interpretieren.
+    // No start code: interpret as 4-byte length prefixes.
     let mut nals = Vec::new();
     let mut pos = 0usize;
     while pos + 4 <= data.len() {
         let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         pos += 4;
-        ensure!(len > 0, "AVCC-NAL mit Laenge 0");
-        ensure!(pos + len <= data.len(), "AVCC-NAL-Laenge ausserhalb der Daten");
+        ensure!(len > 0, "AVCC NAL with length 0");
+        ensure!(pos + len <= data.len(), "AVCC NAL length outside the data");
         nals.push(&data[pos..pos + len]);
         pos += len;
     }
-    ensure!(pos == data.len(), "unvollstaendiger AVCC-Header");
+    ensure!(pos == data.len(), "incomplete AVCC header");
     Ok(nals)
 }
 
-/// Wandelt ein codiertes Videopaket in AVCC um, entfernt SPS/PPS aus den
-/// Nutzdaten und meldet Keyframes sowie gefundene Parameter-Sets.
+/// Converts an encoded video packet to AVCC, removes SPS/PPS from the
+/// payload and reports keyframes as well as found parameter sets.
 pub fn annexb_to_avcc(data: &[u8]) -> Result<AvccPacket> {
     let nals = split_nals(data)?;
     let mut out = AvccPacket::default();
@@ -139,14 +139,14 @@ pub fn annexb_to_avcc(data: &[u8]) -> Result<AvccPacket> {
                 out.data.extend_from_slice(nal);
             }
             _ => {
-                // AUD, Filler, End-of-Sequence usw. nicht in MP4-Samples schreiben.
+                // Do not write AUD, filler, end-of-sequence etc. into MP4 samples.
             }
         }
     }
     Ok(out)
 }
 
-/// Liest SPS und PPS aus einem Sequence-Header-Blob (Annex B oder AVCC).
+/// Reads SPS and PPS from a sequence header blob (Annex B or AVCC).
 pub fn parse_parameter_sets(blob: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     let mut sps = None;
     let mut pps = None;
@@ -166,7 +166,7 @@ pub fn parse_parameter_sets(blob: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
 }
 
 // ---------------------------------------------------------------------------
-// Box-Helfer
+// Box helpers
 // ---------------------------------------------------------------------------
 
 fn be16(v: u16) -> [u8; 2] {
@@ -202,8 +202,8 @@ fn concat(parts: &[Vec<u8>]) -> Vec<u8> {
 }
 
 const MATRIX: [u32; 9] = [
-    0x0001_0000, 0, 0, // unabhaengig
-    0, 0x0001_0000, 0, // unabhaengig
+    0x0001_0000, 0, 0, // independent
+    0, 0x0001_0000, 0, // independent
     0, 0, 0x4000_0000, // 1.0 in 2.30
 ];
 
@@ -241,7 +241,7 @@ fn build_stss(keyframes: &[u32]) -> Vec<u8> {
 }
 
 fn build_stsc() -> Vec<u8> {
-    // 1 Sample pro Chunk, ein Eintrag genuegt fuer alle Chunks.
+    // 1 sample per chunk, one entry is enough for all chunks.
     let mut p = Vec::with_capacity(16);
     p.extend_from_slice(&be32(1));
     p.extend_from_slice(&be32(1)); // first_chunk
@@ -252,7 +252,7 @@ fn build_stsc() -> Vec<u8> {
 
 fn build_stsz(sizes: &[u32]) -> Vec<u8> {
     let mut p = Vec::with_capacity(8 + sizes.len() * 4);
-    p.extend_from_slice(&be32(0)); // fester Sample-Size nicht benutzt
+    p.extend_from_slice(&be32(0)); // fixed sample size not used
     p.extend_from_slice(&be32(sizes.len() as u32));
     for s in sizes {
         p.extend_from_slice(&be32(*s));
@@ -270,7 +270,7 @@ fn build_stco(offsets: &[u32]) -> Vec<u8> {
 }
 
 fn build_dinf() -> Vec<u8> {
-    // dref mit einem "url " Eintrag, flags=1 (self-contained).
+    // dref with one "url " entry, flags=1 (self-contained).
     let url = make_full_box(b"url ", 0, 1, &[]);
     let mut dref_payload = Vec::with_capacity(4 + url.len());
     dref_payload.extend_from_slice(&be32(1));
@@ -351,9 +351,9 @@ fn build_mvhd(duration_ms: u32, next_track_id: u32) -> Vec<u8> {
 }
 
 fn build_avcc(sps: &[u8], pps: &[u8]) -> Result<Vec<u8>> {
-    ensure!(sps.len() >= 4, "SPS zu kurz");
-    ensure!(pps.len() >= 1, "PPS fehlt");
-    ensure!(sps.len() <= u16::MAX as usize && pps.len() <= u16::MAX as usize, "SPS/PPS zu gross");
+    ensure!(sps.len() >= 4, "SPS too short");
+    ensure!(pps.len() >= 1, "PPS missing");
+    ensure!(sps.len() <= u16::MAX as usize && pps.len() <= u16::MAX as usize, "SPS/PPS too large");
     let mut p = Vec::new();
     p.push(1); // configurationVersion
     p.extend_from_slice(&sps[1..4]); // AVCProfileIndication, profile_compatibility, AVCLevelIndication
@@ -364,9 +364,9 @@ fn build_avcc(sps: &[u8], pps: &[u8]) -> Result<Vec<u8>> {
     p.push(1); // numOfPictureParameterSets
     p.extend_from_slice(&be16(pps.len() as u16));
     p.extend_from_slice(pps);
-    // High-Profile-Erweiterung fuer avcC (chroma_format_idc usw.).
+    // High profile extension for avcC (chroma_format_idc etc.).
     if matches!(sps[1], 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135) {
-        p.extend_from_slice(&[0xFD, 0xF8, 0xF8, 0x00]); // 4:2:0, 8 Bit, keine SPS-Ext
+        p.extend_from_slice(&[0xFD, 0xF8, 0xF8, 0x00]); // 4:2:0, 8 bit, no SPS ext
     }
     Ok(p)
 }
@@ -410,7 +410,7 @@ fn build_esds(audio: &Mp4AudioInput) -> Vec<u8> {
     dcd.extend_from_slice(&be32(audio.bitrate_bps.max(1))); // maxBitrate
     dcd.extend_from_slice(&be32(audio.bitrate_bps.max(1))); // avgBitrate
 
-    // SLConfigDescriptor (vorkonfiguriert)
+    // SLConfigDescriptor (predefined)
     let sl = [0x06u8, 0x01, 0x02];
 
     let mut es_content = Vec::new();
@@ -446,20 +446,20 @@ fn build_mp4a(audio: &Mp4AudioInput) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// Oeffentliche API
+// Public API
 // ---------------------------------------------------------------------------
 
-/// Baut eine vollstaendige MP4-Datei im Speicher.
+/// Builds a complete MP4 file in memory.
 pub fn build_mp4(video: &Mp4VideoInput, audio: Option<&Mp4AudioInput>) -> Result<Vec<u8>> {
-    ensure!(video.width >= 2 && video.height >= 2, "ungueltige Videogroesse");
-    ensure!(video.fps >= 1, "ungueltige Bildrate");
-    ensure!(!video.samples.is_empty(), "keine Videosamples");
-    ensure!(video.samples[0].keyframe, "erster Videosample ist kein Keyframe");
-    ensure!(!video.sps.is_empty() && !video.pps.is_empty(), "SPS/PPS fehlen");
+    ensure!(video.width >= 2 && video.height >= 2, "invalid video size");
+    ensure!(video.fps >= 1, "invalid frame rate");
+    ensure!(!video.samples.is_empty(), "no video samples");
+    ensure!(video.samples[0].keyframe, "first video sample is not a keyframe");
+    ensure!(!video.sps.is_empty() && !video.pps.is_empty(), "SPS/PPS missing");
 
     let audio = audio.filter(|a| !a.samples.is_empty());
 
-    // Standarddauer fuer den letzten Video-Frame.
+    // Default duration for the last video frame.
     let default_vdur = ((VIDEO_TIMESCALE as f64) / (video.fps.max(1) as f64)).round().max(1.0) as u32;
 
     let mut v_durs: Vec<u32> = Vec::with_capacity(video.samples.len());
@@ -499,10 +499,10 @@ pub fn build_mp4(video: &Mp4VideoInput, audio: Option<&Mp4AudioInput>) -> Result
     let mut out = Vec::with_capacity(ftyp.len() + 8 + 1024 * 1024);
     out.extend_from_slice(&ftyp);
     let mdat_start = out.len();
-    out.extend_from_slice(&[0u8; 8]); // Platzhalter mdat-Header
+    out.extend_from_slice(&[0u8; 8]); // placeholder mdat header
 
-    // Interleaving: Videotrack (90 kHz) und Audiotrack (Samplerate) nach
-    // normierter Zeit mischen.
+    // Interleaving: mix video track (90 kHz) and audio track (sample rate)
+    // by normalized time.
     let mut v_offsets: Vec<u32> = Vec::with_capacity(video.samples.len());
     let mut a_offsets: Vec<u32> = Vec::with_capacity(a_count);
     let mut a_sizes: Vec<u32> = Vec::with_capacity(a_count);
@@ -524,7 +524,7 @@ pub fn build_mp4(video: &Mp4VideoInput, audio: Option<&Mp4AudioInput>) -> Result
 
         if take_video {
             let s = &video.samples[vi];
-            let offset = u32::try_from(out.len()).map_err(|_| anyhow::anyhow!("MP4 groesser als 4 GB"))?;
+            let offset = u32::try_from(out.len()).map_err(|_| anyhow::anyhow!("MP4 larger than 4 GB"))?;
             v_offsets.push(offset);
             v_sizes.push(u32::try_from(s.data.len()).unwrap_or(u32::MAX));
             out.extend_from_slice(&s.data);
@@ -533,7 +533,7 @@ pub fn build_mp4(video: &Mp4VideoInput, audio: Option<&Mp4AudioInput>) -> Result
         } else if let Some(a) = audio {
             if ai < a_count {
                 let s = &a.samples[ai];
-                let offset = u32::try_from(out.len()).map_err(|_| anyhow::anyhow!("MP4 groesser als 4 GB"))?;
+                let offset = u32::try_from(out.len()).map_err(|_| anyhow::anyhow!("MP4 larger than 4 GB"))?;
                 a_offsets.push(offset);
                 a_sizes.push(u32::try_from(s.data.len()).unwrap_or(u32::MAX));
                 out.extend_from_slice(&s.data);
@@ -548,11 +548,11 @@ pub fn build_mp4(video: &Mp4VideoInput, audio: Option<&Mp4AudioInput>) -> Result
     }
 
     let mdat_size = out.len() - mdat_start;
-    ensure!(mdat_size <= u32::MAX as usize, "mdat zu gross fuer 32-Bit-MP4");
+    ensure!(mdat_size <= u32::MAX as usize, "mdat too large for 32-bit MP4");
     out[mdat_start..mdat_start + 4].copy_from_slice(&be32(mdat_size as u32));
     out[mdat_start + 4..mdat_start + 8].copy_from_slice(b"mdat");
 
-    // Zeiten fuer moov (Movie-Timescale = 1000).
+    // Times for moov (movie timescale = 1000).
     let v_dur_ms = ((v_total_90k as u128 * 1000) / VIDEO_TIMESCALE as u128) as u32;
     let a_dur_ms = if let Some(a) = audio {
         ((a_total as u128 * 1000) / a.sample_rate.max(1) as u128) as u32
@@ -561,9 +561,9 @@ pub fn build_mp4(video: &Mp4VideoInput, audio: Option<&Mp4AudioInput>) -> Result
     };
     let movie_dur_ms = v_dur_ms.max(a_dur_ms);
 
-    // --- Videotrack ---
+    // --- Video track ---
     let ftyp_plus_mdat_hdr = (mdat_start + 8) as u64;
-    let _ = ftyp_plus_mdat_hdr; // Offsets sind bereits absolut.
+    let _ = ftyp_plus_mdat_hdr; // Offsets are already absolute.
 
     let keyframes: Vec<u32> = video
         .samples
@@ -604,7 +604,7 @@ pub fn build_mp4(video: &Mp4VideoInput, audio: Option<&Mp4AudioInput>) -> Result
     let mut moov_children = Vec::new();
     moov_children.push(trak_v);
 
-    // --- Audiotrack (optional) ---
+    // --- Audio track (optional) ---
     if let Some(a) = audio {
         let mp4a = build_mp4a(a);
         let stsd_a = {
@@ -669,7 +669,7 @@ mod tests {
                 if matches!(tag.as_str(), "moov" | "trak" | "mdia" | "minf" | "stbl" | "dinf") {
                     walk(&data[i + 8..i + size], out);
                 } else if tag == "stsd" {
-                    // FullBox (4) + entry_count (4), danach Sample-Entries.
+                    // FullBox (4) + entry_count (4), then sample entries.
                     walk(&data[i + 16..i + size], out);
                 }
                 i += size;
@@ -691,14 +691,14 @@ mod tests {
         assert!(avcc.keyframe);
         assert_eq!(avcc.sps.unwrap(), vec![0x67, 0x64, 0x00, 0x1F]);
         assert_eq!(avcc.pps.unwrap(), vec![0x68, 0xEE, 0x3C, 0x80]);
-        // IDR (4 Bytes) + SEI (3 Bytes), je mit 4-Byte-Laengenfeld
+        // IDR (4 bytes) + SEI (3 bytes), each with a 4-byte length field
         let mut expect = Vec::new();
         expect.extend_from_slice(&4u32.to_be_bytes());
         expect.extend_from_slice(&[0x65, 0x88, 0x84, 0x21]);
         expect.extend_from_slice(&3u32.to_be_bytes());
         expect.extend_from_slice(&[0x06, 0x05, 0x01]);
         assert_eq!(avcc.data, expect);
-        // Zweiter Durchlauf: bereits AVCC -> identisch
+        // Second pass: already AVCC -> identical
         let again = annexb_to_avcc(&avcc.data).unwrap();
         assert_eq!(again.data, expect);
         assert!(again.keyframe);
@@ -717,7 +717,7 @@ mod tests {
         assert_eq!(&avcc[1..4], &[0x42, 0x00, 0x1E]);
         assert_eq!(avcc[4], 0xFF);
         assert_eq!(avcc[5], 0xE1);
-        // Main Profile: keine High-Erweiterung
+        // Main profile: no high extension
         assert_eq!(avcc.len(), 6 + 2 + 4 + 1 + 2 + 4);
     }
 
@@ -749,18 +749,18 @@ mod tests {
             "moov", "mvhd", "trak", "tkhd", "mdia", "mdhd", "hdlr", "minf", "vmhd", "smhd", "stbl",
             "stsd", "avc1", "mp4a", "stts", "stss", "stsc", "stsz", "stco",
         ] {
-            assert!(types.iter().any(|t| t == want), "Box {want} fehlt: {types:?}");
+            assert!(types.iter().any(|t| t == want), "Box {want} missing: {types:?}");
         }
-        // avcC und esds stecken in den Sample-Entries.
+        // avcC and esds are inside the sample entries.
         assert!(mp4.windows(4).any(|w| w == b"avcC"));
         assert!(mp4.windows(4).any(|w| w == b"esds"));
-        // Genau zwei traks
+        // Exactly two traks
         assert_eq!(types.iter().filter(|t| *t == "trak").count(), 2);
-        // mdat-Groesse passt
+        // mdat size matches
         let mdat_pos = mp4.windows(4).position(|w| w == b"mdat").unwrap() - 4;
         let mdat_size = u32::from_be_bytes(mp4[mdat_pos..mdat_pos + 4].try_into().unwrap()) as usize;
         assert!(mdat_pos + mdat_size <= mp4.len());
-        // Nutzdaten: 3 Video (je 6) + 4 Audio (je 3) = 30 Bytes
+        // Payload: 3 video (6 each) + 4 audio (3 each) = 30 bytes
         assert_eq!(mdat_size, 8 + 3 * 6 + 4 * 3);
     }
 
@@ -779,7 +779,7 @@ mod tests {
         assert!(!types.iter().any(|t| t == "mp4a"));
         assert!(types.iter().any(|t| t == "stss"));
         assert!(mp4.windows(4).any(|w| w == b"avcC"));
-        // High Profile -> avcC mit 4 Ext-Bytes
+        // High profile -> avcC with 4 ext bytes
         let pos = mp4.windows(4).position(|w| w == b"avcC").unwrap();
         let avcc_len = u32::from_be_bytes(mp4[pos - 4..pos].try_into().unwrap()) as usize;
         assert_eq!(avcc_len, 8 + 6 + 2 + 4 + 1 + 2 + 4 + 4);

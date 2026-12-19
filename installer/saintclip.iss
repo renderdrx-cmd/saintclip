@@ -1,9 +1,9 @@
-; Inno Setup Skript fuer saintclip.
-; Baut mit scripts\build-installer.ps1: saintclip-<Version>-setup.exe
+; Inno Setup script for saintclip.
+; Build with scripts\build-installer.ps1: saintclip-<Version>-setup.exe
 ;
-; Per-User-Installation ohne Admin nach %LOCALAPPDATA%\Programs\saintclip.
-; Einstellungen (%APPDATA%\saintclip\config.json) und Clips (Videos\saintclip)
-; werden vom Installer und vom Deinstaller nicht angefasst.
+; Per-user installation without admin rights into %LOCALAPPDATA%\Programs\saintclip.
+; Settings (%APPDATA%\saintclip\config.json) and clips (Videos\saintclip)
+; are never touched by the installer or the uninstaller.
 
 #ifndef AppVersion
   #define AppVersion "0.1.0"
@@ -42,12 +42,11 @@ MinVersion=10.0
 LanguageDetectionMethod=uilanguage
 
 [Languages]
-Name: "german"; MessagesFile: "compiler:Languages\German.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "Desktop-Verknüpfung erstellen"; GroupDescription: "Zusätzliche Verknüpfungen:"; Flags: unchecked
-Name: "autostart"; Description: "Beim Windows-Start im Tray starten (Hotkeys F9/F10, F11 Screenshot, F12 lange Aufnahme, F8 Lesezeichen sind bereit)"; GroupDescription: "Startverhalten:"; Flags: checkedonce
+Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
+Name: "autostart"; Description: "Start in the tray when Windows starts (hotkeys F9/F10, F11 screenshot, F12 long recording, F8 bookmark are ready)"; GroupDescription: "Startup behavior:"; Flags: checkedonce
 
 [Files]
 Source: "..\target\release\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
@@ -57,7 +56,7 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#AppExe}"; Description: "{#AppName} starten"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppExe}"; Description: "Start {#AppName}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 const
@@ -67,8 +66,8 @@ const
 var
   PrevAutostart: Boolean;
 
-// Ganz am Anfang (vor dem Deinstallieren einer alten Version) den bisherigen
-// Autostart-Zustand merken. Der alte Deinstaller entfernt den Run-Eintrag.
+// Remember the previous autostart state at the very beginning (before an old
+// version is uninstalled). The old uninstaller removes the Run entry.
 function InitializeSetup(): Boolean;
 var
   Existing: String;
@@ -78,8 +77,8 @@ begin
   Result := True;
 end;
 
-// Autostart-Eintrag (HKCU, kein Admin) passend zur Aufgabe setzen oder loeschen.
-// Nach einem Update bleibt Autostart an, wenn er vorher an war.
+// Set or delete the autostart entry (HKCU, no admin) according to the task.
+// After an update autostart stays on when it was on before.
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
@@ -92,14 +91,14 @@ begin
   end;
 end;
 
-// Deinstallation: Autostart-Eintrag entfernen; Config und Clips bleiben liegen.
+// Uninstall: remove the autostart entry; config and clips stay.
 function InitializeUninstall(): Boolean;
 begin
   RegDeleteValue(HKEY_CURRENT_USER, RunKey, RunValue);
   if not UninstallSilent then
-    MsgBox('saintclip wird deinstalliert.' + #13#10 + #13#10 +
-      'Ihre Einstellungen, Favoriten und Logs (%APPDATA%\saintclip) sowie Ihre Clips ' +
-      'und Screenshots (%USERPROFILE%\Videos\saintclip) bleiben erhalten.',
+    MsgBox('saintclip is being uninstalled.' + #13#10 + #13#10 +
+      'Your settings, favorites and logs (%APPDATA%\saintclip) as well as your clips ' +
+      'and screenshots (%USERPROFILE%\Videos\saintclip) are kept.',
       mbInformation, MB_OK);
   Result := True;
 end;

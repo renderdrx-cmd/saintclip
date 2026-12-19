@@ -1,9 +1,9 @@
-//! Auto-Einrichtung ("PC einrichten"): erkennt CPU-Kerne, RAM, GPU und
-//! verfuegbare Media-Foundation-Encoder und waehlt daraus Aufloesung, FPS,
-//! Bitrate, Qualitaet, Encoder und Puffergroesse.
+//! Auto setup ("Set up PC"): detects CPU cores, RAM, GPU and available
+//! Media Foundation encoders and chooses resolution, FPS, bitrate, quality,
+//! encoder and buffer size from them.
 //!
-//! `detect()` nutzt Windows-APIs, `recommend()` ist reine Logik und wird in
-//! den Tests mit synthetischen Systemdaten geprueft.
+//! `detect()` uses Windows APIs, `recommend()` is pure logic and is checked
+//! in the tests with synthetic system data.
 
 use crate::config::Config;
 
@@ -73,8 +73,8 @@ pub fn detect() -> SystemInfo {
             }
         }
     }
-    // Media Foundation ist durch die Engine bereits initialisiert; der Aufruf
-    // ist idempotent und schadet nicht.
+    // Media Foundation is already initialized by the engine; the call
+    // is idempotent and harmless.
     unsafe {
         let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
     }
@@ -122,9 +122,9 @@ fn round_up_16(v: u32) -> u32 {
     ((v + 15) / 16) * 16
 }
 
-/// Waehlt Einstellungen passend zum System. Gibt die neue Konfiguration und
-/// einen kurzen Erklaersatz zurueck. Reihenfolge/Clip-Laenge, Speicherort,
-/// Audio, Hotkey, Monitor und Toast bleiben unveraendert.
+/// Chooses settings that fit the system. Returns the new configuration and
+/// a short explanation sentence. Order/clip length, save folder, audio,
+/// hotkeys, monitor and toast stay unchanged.
 pub fn recommend(
     sys: &SystemInfo,
     monitor_w: u32,
@@ -171,14 +171,14 @@ pub fn recommend(
     cfg.quality = quality.to_string();
     cfg.encoder = encoder.to_string();
 
-    // Bitrate explizit aus Qualitaet/Aufloesung/FPS berechnen und eintragen.
+    // Compute bitrate explicitly from quality/resolution/FPS and store it.
     cfg.bitrate_mbps = None;
     let target = cfg.target_dimensions(src_w, src_h);
     let bps = cfg.bitrate_bps(target.width, target.height);
     let mbps = ((bps as f64 / 1_000_000.0).round() as u32).clamp(2, 40);
     cfg.bitrate_mbps = Some(mbps);
 
-    // RAM-Limit: Clip + Reserve muss mit etwas Luft hineinpassen.
+    // RAM limit: clip + reserve must fit with some headroom.
     let bytes_per_sec = (mbps as f64 * 1_000_000.0 + cfg.audio_bitrate_bps() as f64) / 8.0;
     let need = (bytes_per_sec * (cfg.clip_seconds as f64 + 10.0) / (1024.0 * 1024.0) * 1.15 + 24.0)
         .ceil() as u32;
@@ -186,12 +186,12 @@ pub fn recommend(
     cfg.sanitize();
 
     let res_label = match cfg.resolution.as_str() {
-        "source" => format!("Quelle ({}×{})", target.width, target.height),
+        "source" => format!("Source ({}×{})", target.width, target.height),
         other => other.to_string(),
     };
     let gpu = short_gpu(&sys.gpu_name);
     let sentence = format!(
-        "{res_label} · {fps} fps · {mbps} Mbit/s · {enc_label}-Encoder ({gpu}) · Puffer {} MB",
+        "{res_label} · {fps} fps · {mbps} Mbit/s · {enc_label} encoder ({gpu}) · buffer {} MB",
         cfg.buffer_mb
     );
     (cfg, sentence)

@@ -1,6 +1,6 @@
-//! Spiel-Erkennung ohne Polling-Thread: ein billiger Prozess-Snapshot
-//! (Toolhelp32) und ein Blick auf das Vordergrundfenster. Wird nur vom
-//! bestehenden 1-Hz-Timer der Engine/UI aufgerufen, wenn der Modus es braucht.
+//! Game detection without a polling thread: one cheap process snapshot
+//! (Toolhelp32) and a look at the foreground window. Called only by the
+//! existing 1 Hz timer of the engine/UI when the mode needs it.
 
 use windows::Win32::Foundation::{HWND, MAX_PATH, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
 };
 
-/// Toolhelp32 direkt aus kernel32 (spart eine zusaetzliche windows-Feature).
+/// Toolhelp32 directly from kernel32 (saves an extra windows feature).
 #[repr(C)]
 struct ProcessEntry32W {
     dw_size: u32,
@@ -40,13 +40,13 @@ extern "system" {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameInfo {
-    /// Anzeigename (Prozessname ohne .exe).
+    /// Display name (process name without .exe).
     pub name: String,
-    /// Prozessname mit Endung, z. B. "VALORANT-Win64-Shipping.exe".
+    /// Process name with extension, e.g. "VALORANT-Win64-Shipping.exe".
     pub exe: String,
 }
 
-/// Bekannte Spiele-Prozesse (klein geschrieben, ohne ".exe").
+/// Known game processes (lower case, without ".exe").
 const KNOWN_GAMES: &[&str] = &[
     "valorant",
     "valorant-win64-shipping",
@@ -88,15 +88,15 @@ const KNOWN_GAMES: &[&str] = &[
     "rivals",
 ];
 
-/// Prueft einen Prozessnamen gegen die bekannte Spieleliste (ohne Gross/Klein,
-/// mit oder ohne ".exe"). Reine Funktion, ohne Windows-API.
+/// Checks a process name against the known game list (case-insensitive,
+/// with or without ".exe"). Pure function, no Windows API.
 pub fn is_known_game(exe: &str) -> bool {
     let lower = exe.trim().to_ascii_lowercase();
     let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
     KNOWN_GAMES.iter().any(|g| *g == stem)
 }
 
-/// Anzeigename aus einem Prozessnamen: "foo.exe" -> "foo".
+/// Display name from a process name: "foo.exe" -> "foo".
 fn pretty_name(exe: &str) -> String {
     let stem = exe
         .trim()
@@ -129,8 +129,8 @@ fn exe_of_pid(pid: u32) -> Option<String> {
     }
 }
 
-/// Vordergrundfenster im Vollbild, das nicht dem Explorer/Desktop gehoert.
-/// Wird auch fuer den Fenster-Capture-Fallback bei exklusivem Fullscreen genutzt.
+/// Fullscreen foreground window that does not belong to Explorer/desktop.
+/// Also used for the window capture fallback on exclusive fullscreen.
 pub fn foreground_fullscreen_window() -> Option<HWND> {
     unsafe {
         let hwnd: HWND = GetForegroundWindow();
@@ -191,8 +191,8 @@ fn foreground_fullscreen() -> Option<String> {
     }
 }
 
-/// Erkennt ein laufendes Spiel: bekannter Spiel-Prozess oder Vollbild-Fenster
-/// eines eigenen Prozesses. Ein Prozess-Snapshot pro Aufruf, kein Thread.
+/// Detects a running game: known game process or fullscreen window of another
+/// process. One process snapshot per call, no thread.
 pub fn detect() -> Option<GameInfo> {
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);

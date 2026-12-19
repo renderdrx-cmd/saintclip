@@ -69,7 +69,7 @@ impl Toast {
                 hinstance,
                 None,
             )
-            .context("Toast-Fenster konnte nicht erstellt werden")?;
+            .context("toast window could not be created")?;
             SetLayeredWindowAttributes(hwnd, COLORREF(0), 242, LWA_ALPHA)?;
             Ok(Self { hwnd })
         }

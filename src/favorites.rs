@@ -38,7 +38,7 @@ impl Favorites {
         let mut list: Vec<&String> = self.names.iter().collect();
         list.sort();
         let text = serde_json::to_string_pretty(&list)? + "\n";
-        fs::write(path, text).with_context(|| format!("schreiben von {}", path.display()))?;
+        fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
         Ok(())
     }
 

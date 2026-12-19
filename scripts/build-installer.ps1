@@ -1,18 +1,18 @@
 <#
 .SYNOPSIS
-    Baut saintclip.exe und den Windows-Installer (Inno Setup).
+    Builds saintclip.exe and the Windows installer (Inno Setup).
 
 .DESCRIPTION
-    Voraussetzungen auf dem PC:
-      - Rust (cargo) im PATH
-      - Inno Setup 6 oder 7, z. B.:
+    Requirements on this PC:
+      - Rust (cargo) in PATH
+      - Inno Setup 6 or 7, for example:
           winget install --id JRSoftware.InnoSetup -e -s winget --scope user
 
-    Ergebnis: dist\saintclip-<Version>-setup.exe (Version aus Cargo.toml).
+    Result: dist\saintclip-<Version>-setup.exe (version from Cargo.toml).
 
 .PARAMETER SkipBuild
-    Ueberspringt `cargo build --release` und packt das vorhandene
-    target\release\saintclip.exe ein.
+    Skips `cargo build --release` and packages the existing
+    target\release\saintclip.exe.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
@@ -24,7 +24,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 
-# Version aus Cargo.toml ([package] version = "x.y.z").
+# Version from Cargo.toml ([package] version = "x.y.z").
 $version = $null
 foreach ($line in Get-Content (Join-Path $root 'Cargo.toml')) {
     if ($line -match '^\s*version\s*=\s*"([^"]+)"') {
@@ -33,16 +33,16 @@ foreach ($line in Get-Content (Join-Path $root 'Cargo.toml')) {
     }
 }
 if (-not $version) {
-    throw 'Version konnte nicht aus Cargo.toml gelesen werden.'
+    throw 'Could not read the version from Cargo.toml.'
 }
-Write-Host "saintclip Version: $version"
+Write-Host "saintclip version: $version"
 
 if (-not $SkipBuild) {
     Push-Location $root
     try {
         & cargo build --release
         if ($LASTEXITCODE -ne 0) {
-            throw "cargo build --release fehlgeschlagen (Exitcode $LASTEXITCODE)."
+            throw "cargo build --release failed (exit code $LASTEXITCODE)."
         }
     } finally {
         Pop-Location
@@ -51,10 +51,10 @@ if (-not $SkipBuild) {
 
 $exe = Join-Path $root 'target\release\saintclip.exe'
 if (-not (Test-Path $exe)) {
-    throw "saintclip.exe nicht gefunden: $exe. Bitte ohne -SkipBuild bauen."
+    throw "saintclip.exe not found: $exe. Build without -SkipBuild."
 }
 
-# ISCC.exe (Inno Setup Compiler) suchen: PATH, dann uebliche Installationsorte.
+# Find ISCC.exe (Inno Setup compiler): PATH first, then common install folders.
 $iscc = $null
 $cmd = Get-Command 'ISCC.exe' -ErrorAction SilentlyContinue
 if ($cmd) {
@@ -89,10 +89,10 @@ if (-not $iscc) {
 }
 if (-not $iscc) {
     throw @'
-Inno Setup (ISCC.exe) wurde nicht gefunden.
-Bitte installieren mit:
+Inno Setup (ISCC.exe) was not found.
+Install it with:
   winget install --id JRSoftware.InnoSetup -e -s winget --scope user
-Danach dieses Skript erneut ausfuehren.
+Then run this script again.
 '@
 }
 Write-Host "Inno Setup: $iscc"
@@ -100,12 +100,12 @@ Write-Host "Inno Setup: $iscc"
 $iss = Join-Path $root 'installer\saintclip.iss'
 & $iscc "/DAppVersion=$version" $iss
 if ($LASTEXITCODE -ne 0) {
-    throw "ISCC fehlgeschlagen (Exitcode $LASTEXITCODE)."
+    throw "ISCC failed (exit code $LASTEXITCODE)."
 }
 
 $setup = Join-Path $root "dist\saintclip-$version-setup.exe"
 if (-not (Test-Path $setup)) {
-    throw "Installer wurde nicht erzeugt: $setup"
+    throw "Installer was not created: $setup"
 }
 $sizeKb = [math]::Round((Get-Item $setup).Length / 1KB)
-Write-Host "Fertig: $setup ($sizeKb KB)"
+Write-Host "Done: $setup ($sizeKb KB)"

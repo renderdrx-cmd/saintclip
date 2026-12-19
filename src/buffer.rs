@@ -1,52 +1,52 @@
-//! Ringpuffer fuer bereits kodierte Pakete (Video und Audio).
+//! Ring buffer for already encoded packets (video and audio).
 //!
-//! Es wird nichts nachkodiert: der Encoder laeuft staendig und legt fertige
-//! Frames/Pakete hier ab. Fuer einen Clip werden nur die passenden Pakete
-//! herauskopiert und in eine MP4-Datei geschrieben.
+//! Nothing is re-encoded: the encoder runs continuously and stores finished
+//! frames/packets here. For a clip, only the matching packets are copied out
+//! and written to an MP4 file.
 
 use std::collections::VecDeque;
 
-/// Ein kodiertes Paket mit Zeitstempel in 100-ns-Einheiten.
+/// One encoded packet with a timestamp in 100 ns units.
 #[derive(Debug, Clone)]
 pub struct EncodedSample {
-    /// Praesentationszeit (100 ns, QPC-Zeitbasis).
+    /// Presentation time (100 ns, QPC time base).
     pub pts: i64,
-    /// Dauer in 100 ns.
+    /// Duration in 100 ns.
     pub duration: i64,
-    /// Fertige Nutzdaten (Video: AVCC/Laengenpraefixe, Audio: roher AAC-Frame).
+    /// Finished payload (video: AVCC/length prefixes, audio: raw AAC frame).
     pub data: Vec<u8>,
-    /// Nur Video: ist dieser Frame ein Keyframe (IDR)?
+    /// Video only: is this frame a keyframe (IDR)?
     pub keyframe: bool,
 }
 
-/// Ergebnis der Clip-Auswahl aus dem Video-Ring.
+/// Result of the clip selection from the video ring.
 #[derive(Debug, Clone)]
 pub struct ClipRange {
-    /// Index des ersten Samples im Ring.
+    /// Index of the first sample in the ring.
     pub start_idx: usize,
-    /// PTS des ersten Samples.
+    /// PTS of the first sample.
     pub start_pts: i64,
-    /// Ende des Clips (PTS des letzten Frames + dessen Dauer).
+    /// End of the clip (PTS of the last frame + its duration).
     pub end_pts: i64,
-    /// Gewuenschter Start (nur zur Information; der echte Start ist der Keyframe davor).
+    /// Requested start (informational only; the real start is the keyframe before it).
     #[allow(dead_code)]
     pub wanted_start_pts: i64,
 }
 
 pub struct SampleRing {
     samples: VecDeque<EncodedSample>,
-    /// Maximale Aufbewahrungsdauer in 100 ns ab dem neuesten Paket.
+    /// Maximum retention time in 100 ns from the newest packet.
     retention_100ns: i64,
-    /// Optionales RAM-Limit fuer die Nutzdaten (None = nur Zeitlimit).
+    /// Optional RAM limit for the payload (None = time limit only).
     max_bytes: Option<usize>,
-    /// Gesamtgroesse der Nutzdaten in Bytes.
+    /// Total payload size in bytes.
     bytes: usize,
-    /// Gesamtzahl verworfener Pakete (Diagnose).
+    /// Total number of dropped packets (diagnostics).
     dropped: u64,
 }
 
 impl SampleRing {
-    /// `retention_100ns` ist die Zeitspanne, die maximal gehalten wird.
+    /// `retention_100ns` is the maximum time span that is kept.
     pub fn new(retention_100ns: i64) -> Self {
         Self {
             samples: VecDeque::new(),
@@ -57,13 +57,13 @@ impl SampleRing {
         }
     }
 
-    /// Setzt die Aufbewahrungsdauer (wirkt sofort auf vorhandene Pakete).
+    /// Sets the retention time (takes effect immediately on existing packets).
     pub fn set_retention(&mut self, retention_100ns: i64) {
         self.retention_100ns = retention_100ns.max(1);
         self.prune();
     }
 
-    /// Setzt das RAM-Limit (wirkt sofort auf vorhandene Pakete).
+    /// Sets the RAM limit (takes effect immediately on existing packets).
     pub fn set_max_bytes(&mut self, max_bytes: Option<usize>) {
         self.max_bytes = max_bytes.map(|b| b.max(1));
         self.prune();
@@ -75,10 +75,10 @@ impl SampleRing {
         self.prune();
     }
 
-    /// Entfernt alte Pakete. Der neueste Zeitstempel wird nie unterschritten,
-    /// daher bleibt der Puffer auch bei Zeitrueckschritt/Neustart stabil.
-    /// Zusaetzlich greift das optionale RAM-Limit; das neueste Paket bleibt
-    /// immer erhalten, damit ein einzelnes grosses Paket den Ring nicht leert.
+    /// Removes old packets. The newest timestamp is never undercut,
+    /// so the buffer stays stable even on time rollback/restart.
+    /// In addition the optional RAM limit applies; the newest packet is
+    /// always kept so that one large packet does not empty the ring.
     fn prune(&mut self) {
         let Some(newest_pts) = self.samples.back().map(|s| s.pts) else {
             return;
@@ -134,9 +134,9 @@ impl SampleRing {
         self.samples.front().map(|s| s.pts)
     }
 
-    /// Sucht den Clip-Bereich: Start ist der letzte Keyframe, der auf oder vor
-    /// `newest - clip_len` liegt. Gibt es keinen solchen, wird der erste
-    /// vorhandene Keyframe genommen (der Clip ist dann kuerzer).
+    /// Finds the clip range: the start is the last keyframe at or before
+    /// `newest - clip_len`. If there is none, the first available keyframe is
+    /// used (the clip is then shorter).
     pub fn find_clip(&self, clip_len_100ns: i64) -> Option<ClipRange> {
         let last = self.samples.back()?;
         let end_pts = last.pts.saturating_add(last.duration.max(1));
@@ -166,7 +166,7 @@ impl SampleRing {
         })
     }
 
-    /// Kopiert die Videopakete eines Clip-Bereichs.
+    /// Copies the video packets of a clip range.
     pub fn samples_for_clip(&self, clip_len_100ns: i64) -> Option<(Vec<EncodedSample>, ClipRange)> {
         let range = self.find_clip(clip_len_100ns)?;
         let mut out = Vec::with_capacity(self.samples.len() - range.start_idx);
@@ -182,7 +182,7 @@ impl SampleRing {
         }
     }
 
-    /// Audiopakete im Zeitfenster [start_pts, end_pts).
+    /// Audio packets in the time window [start_pts, end_pts).
     pub fn audio_for_clip(&self, start_pts: i64, end_pts: i64) -> Vec<EncodedSample> {
         self.samples
             .iter()
@@ -207,14 +207,14 @@ mod tests {
 
     #[test]
     fn clip_starts_at_keyframe_and_keeps_overshoot() {
-        // 1 s GOP, 10 fps (0,1 s pro Sample), 30 s Ringmaterial, 20 s Clip.
+        // 1 s GOP, 10 fps (0.1 s per sample), 30 s ring material, 20 s clip.
         let mut ring = SampleRing::new(300_000_000);
         for i in 0..300 {
             ring.push(sample(i * 1_000_000, i % 10 == 0, 1));
         }
         let (clip, range) = ring.samples_for_clip(20 * 10_000_000).unwrap();
-        // Ring behaelt 30 s (ab 26,9 s). Gewuenschter Start ist 9,9 s, der
-        // letzte Keyframe davor liegt bei 9,0 s.
+        // Ring keeps 30 s (from 26.9 s). Requested start is 9.9 s, the last
+        // keyframe before it is at 9.0 s.
         assert_eq!(range.start_pts, 90 * 1_000_000);
         assert_eq!(range.wanted_start_pts, 99 * 1_000_000);
         assert_eq!(clip.len(), 210);
@@ -247,7 +247,7 @@ mod tests {
         for i in 0..100 {
             ring.push(sample(i * 1_000_000, i % 10 == 0, 1));
         }
-        // Neuester bei 99 s, Aufbewahrung 10 s => aeltester >= 89 s
+        // Newest at 99 s, retention 10 s => oldest >= 89 s
         assert_eq!(ring.oldest_pts(), Some(89_000_000));
         assert_eq!(ring.len(), 11);
         assert!(ring.dropped() > 0);
@@ -260,16 +260,16 @@ mod tests {
             ring.push(sample(i * 1_000_000, i % 10 == 0, 1));
         }
         assert_eq!(ring.len(), 100);
-        // Zeitlimit verkuerzen: neuester bei 99 s, 10 s Aufbewahrung.
+        // Shorten the time limit: newest at 99 s, 10 s retention.
         ring.set_retention(10_000_000);
         assert_eq!(ring.oldest_pts(), Some(89_000_000));
         assert_eq!(ring.len(), 11);
-        // RAM-Limit: 13 Bytes = 3 Pakete a 4 Bytes + neuestes bleibt.
+        // RAM limit: 13 bytes = 3 packets of 4 bytes + newest stays.
         ring.set_max_bytes(Some(13));
         assert!(ring.bytes() <= 13);
         assert_eq!(ring.newest_pts(), Some(99_000_000));
         assert_eq!(ring.oldest_pts(), Some(97_000_000));
-        // Limit aufheben aendert nichts an bereits verdraengten Paketen.
+        // Removing the limit does not bring back already evicted packets.
         ring.set_max_bytes(None);
         assert_eq!(ring.len(), 3);
     }

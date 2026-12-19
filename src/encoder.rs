@@ -1,14 +1,13 @@
-//! Hardware-/Software-Encoding ueber Media Foundation Transforms (MFTs).
+//! Hardware/software encoding via Media Foundation Transforms (MFTs).
 //!
-//! Video: H.264 (NV12-Eingang). Zuerst werden Hardware-MFTs (NVENC/AMF/QSV)
-//! probiert. Hardware-MFTs sind laut Media Foundation immer asynchron und
-//! werden hier eventbasiert angesteuert. Schlaegt die Initialisierung fehl
-//! oder faellt ein Encoder zur Laufzeit aus, wird der naechste Kandidat und
-//! zuletzt der Software-H.264-Encoder (Microsoft H264 Video Encoder MFT)
-//! benutzt.
+//! Video: H.264 (NV12 input). Hardware MFTs (NVENC/AMF/QSV) are tried first.
+//! According to Media Foundation, hardware MFTs are always asynchronous and
+//! are driven event-based here. If initialization fails or an encoder fails
+//! at runtime, the next candidate is used and finally the software H.264
+//! encoder (Microsoft H264 Video Encoder MFT).
 //!
-//! Audio: AAC-LC (Microsoft AAC Audio Encoder MFT), Eingang PCM 16 Bit,
-//! 48 kHz, Stereo, 1024 Samples pro Paket.
+//! Audio: AAC-LC (Microsoft AAC Audio Encoder MFT), input PCM 16 bit,
+//! 48 kHz, stereo, 1024 samples per packet.
 
 use crate::buffer::EncodedSample;
 use crate::engine::EngineEvent;
@@ -30,22 +29,22 @@ const AAC_SAMPLE_RATE: u32 = 48_000;
 const AAC_CHANNELS: u16 = 2;
 const AAC_FRAME_DURATION_100NS: i64 = 213_333;
 
-/// Media-Foundation-Sample, das sicher an den Encoder-Thread uebergeben werden
-/// kann (MF-Samples sind freethreaded/agile Objekte).
+/// Media Foundation sample that can safely be passed to the encoder thread
+/// (MF samples are free-threaded/agile objects).
 pub struct VideoSample(pub IMFSample);
 unsafe impl Send for VideoSample {}
 
-/// Rohbild vom Capture-Thread: NV12, volle Frames ohne Padding, bereits in
-/// einem MF-Sample mit Systemspeicher-Puffer (kein zusaetzliches Kopieren im
-/// Encoder-Thread). Wiederholte Frames teilen sich denselben Puffer.
+/// Raw frame from the capture thread: NV12, full frames without padding,
+/// already in an MF sample with a system memory buffer (no extra copy in the
+/// encoder thread). Repeated frames share the same buffer.
 pub struct RawVideoFrame {
     pub pts: i64,
-    /// Gemessene Dauer seit dem vorherigen Frame (100 ns), aus der QPC-Uhr.
+    /// Measured duration since the previous frame (100 ns), from the QPC clock.
     pub duration: i64,
     pub sample: VideoSample,
 }
 
-/// Rohaudio vom Mixer: PCM 16 Bit, Stereo, 48 kHz.
+/// Raw audio from the mixer: PCM 16 bit, stereo, 48 kHz.
 pub struct RawAudioBlock {
     pub pts: i64,
     pub pcm: Vec<i16>,
@@ -131,8 +130,8 @@ unsafe fn enumerate_mfts(
     out
 }
 
-/// Namen aller gefundenen H.264-Encoder-MFTs (Name, ist Hardware). Fuer die
-/// automatische Einrichtung und Diagnose.
+/// Names of all found H.264 encoder MFTs (name, is hardware). For automatic
+/// setup and diagnostics.
 pub fn available_video_encoders(pref: &str) -> Vec<(String, bool)> {
     enumerate_video_candidates(pref)
         .into_iter()
@@ -150,7 +149,7 @@ fn vendor_matches(name: &str, vendor: &str) -> bool {
     }
 }
 
-/// Sucht Video-Encoder-MFTs. Reihenfolge: gewuenschte Hardware, dann Software.
+/// Finds video encoder MFTs. Order: requested hardware, then software.
 fn enumerate_video_candidates(pref: &str) -> Vec<MftCandidate> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
@@ -177,7 +176,7 @@ fn enumerate_video_candidates(pref: &str) -> Vec<MftCandidate> {
             )
         };
         for (i, act) in hw.iter().enumerate() {
-            let name = activate_name(act, &format!("Hardware-Encoder {}", i + 1));
+            let name = activate_name(act, &format!("Hardware encoder {}", i + 1));
             if vendor_matches(&name, vendor) {
                 out.push(MftCandidate {
                     name,
@@ -196,14 +195,14 @@ fn enumerate_video_candidates(pref: &str) -> Vec<MftCandidate> {
         )
     };
     for (i, act) in sw.iter().enumerate() {
-        let name = activate_name(act, &format!("Software-Encoder {}", i + 1));
+        let name = activate_name(act, &format!("Software encoder {}", i + 1));
         out.push(MftCandidate {
             name,
             activate: act.clone(),
             hardware: false,
         });
     }
-    // Doppelte Eintraege (gleicher Name + Art) entfernen.
+    // Remove duplicate entries (same name + kind).
     let mut seen = std::collections::HashSet::new();
     out.retain(|c| seen.insert((c.name.clone(), c.hardware)));
     out
@@ -215,7 +214,7 @@ fn pack_u64(high: u32, low: u32) -> u64 {
 
 fn codec_set_u32(api: &ICodecAPI, key: &windows::core::GUID, value: u32) {
     let v = VARIANT::from(value);
-    // Manche Encoder unterstuetzen einzelne Eigenschaften nicht. Das ist ok.
+    // Some encoders do not support every property. That is fine.
     let _ = unsafe { api.SetValue(key as *const _, &v as *const _) };
 }
 
@@ -261,7 +260,7 @@ fn make_input_sample(data: &[u8], pts: i64, duration: i64) -> Result<IMFSample> 
     }
 }
 
-/// Ergebnis eines ProcessOutput-Aufrufs mit den Zeitstempeln des Ausgangssamples.
+/// Result of a ProcessOutput call with the timestamps of the output sample.
 enum OutputStep {
     Sample {
         data: Vec<u8>,
@@ -289,7 +288,7 @@ pub struct VideoEncoder {
     output_cb_size: u32,
     need_input: u32,
     last_out_pts: Option<i64>,
-    /// Eingabe-Zeitstempel als Rueckfall, falls ein MFT keinen Ausgangs-Zeitstempel setzt.
+    /// Input timestamp as fallback if an MFT does not set an output timestamp.
     pending_pts: VecDeque<(i64, i64)>,
     config: Option<AvcConfig>,
     config_dirty: bool,
@@ -310,7 +309,7 @@ impl VideoEncoder {
             None
         };
 
-        // --- Ausgangstyp (H.264) ---
+        // --- Output type (H.264) ---
         let out_type = unsafe { MFCreateMediaType()? };
         unsafe {
             out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -322,9 +321,9 @@ impl VideoEncoder {
             out_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))?;
         }
         unsafe { transform.SetOutputType(0, &out_type, 0) }
-            .with_context(|| format!("{name}: Ausgangstyp H.264 wird nicht akzeptiert"))?;
+            .with_context(|| format!("{name}: H.264 output type is not accepted"))?;
 
-        // --- Eingangstyp (NV12, Systemspeicher) ---
+        // --- Input type (NV12, system memory) ---
         let in_type = unsafe { MFCreateMediaType()? };
         unsafe {
             in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -333,14 +332,14 @@ impl VideoEncoder {
             in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(params.fps.max(1), 1))?;
             in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))?;
-            // NV12 mit Zeilenbreite = Breite (kein Padding).
+            // NV12 with row stride = width (no padding).
             in_type.SetUINT32(&MF_MT_DEFAULT_STRIDE, params.width)?;
             in_type.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
         }
         unsafe { transform.SetInputType(0, &in_type, 0) }
-            .with_context(|| format!("{name}: Eingangstyp NV12 {}x{} wird nicht akzeptiert", params.width, params.height))?;
+            .with_context(|| format!("{name}: NV12 input type {}x{} is not accepted", params.width, params.height))?;
 
-        // --- Codec-Eigenschaften (sofern unterstuetzt) ---
+        // --- Codec properties (if supported) ---
         if let Ok(api) = transform.cast::<ICodecAPI>() {
             codec_set_u32(&api, &CODECAPI_AVEncMPVGOPSize, params.gop_frames.max(1));
             codec_set_u32(
@@ -356,7 +355,7 @@ impl VideoEncoder {
             );
             codec_set_u32(&api, &CODECAPI_AVEncCommonBufferSize, params.bitrate_bps.max(100_000));
             codec_set_bool(&api, &CODECAPI_AVEncCommonLowLatency, true);
-            // Keine B-Frames: niedrige Latenz und einfache Zeitstempel.
+            // No B-frames: low latency and simple timestamps.
             codec_set_u32(&api, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
             codec_set_u32(&api, &CODECAPI_AVEncVideoMaxNumRefFrame, 2);
             codec_set_u32(&api, &CODECAPI_AVEncH264CABACEnable, 1);
@@ -428,7 +427,7 @@ impl VideoEncoder {
         }
     }
 
-    /// Neue SPS/PPS seit dem letzten Aufruf (fuer den Muxer).
+    /// New SPS/PPS since the last call (for the muxer).
     pub fn take_config(&mut self) -> Option<AvcConfig> {
         if self.config_dirty {
             self.config_dirty = false;
@@ -453,8 +452,8 @@ impl VideoEncoder {
             }
         }
         Err(match last_err {
-            Some(e) => anyhow!("Ausgangstyp konnte nach Stream-Aenderung nicht gesetzt werden: {e}"),
-            None => anyhow!("kein Ausgangstyp nach Stream-Aenderung verfuegbar"),
+            Some(e) => anyhow!("Output type could not be set after stream change: {e}"),
+            None => anyhow!("no output type available after stream change"),
         })
     }
 
@@ -481,14 +480,14 @@ impl VideoEncoder {
                 .ProcessOutput(0, std::slice::from_mut(&mut data_buffer), &mut status)
         };
 
-        // Samples/Events immer freigeben, egal ob Erfolg oder Fehler.
+        // Always release samples/events, regardless of success or failure.
         let out_sample = unsafe { ManuallyDrop::take(&mut data_buffer.pSample) };
         let out_events = unsafe { ManuallyDrop::take(&mut data_buffer.pEvents) };
         drop(out_events);
 
         match hr {
             Ok(()) => {
-                let sample = out_sample.ok_or_else(|| anyhow!("Encoder lieferte kein Ausgangssample"))?;
+                let sample = out_sample.ok_or_else(|| anyhow!("encoder returned no output sample"))?;
                 let pts = unsafe { sample.GetSampleTime() }.ok();
                 let duration = unsafe { sample.GetSampleDuration() }.ok();
                 let data = sample_to_vec(&sample)?;
@@ -496,12 +495,12 @@ impl VideoEncoder {
             }
             Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(OutputStep::NeedMoreInput),
             Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => Ok(OutputStep::StreamChanged),
-            Err(e) => Err(anyhow!("ProcessOutput fehlgeschlagen: {e}")),
+            Err(e) => Err(anyhow!("ProcessOutput failed: {e}")),
         }
     }
 
-    /// Verarbeitet ein Ausgangssample: AVCC normalisieren, Keyframe erkennen,
-    /// SPS/PPS aus dem Bitstrom uebernehmen (falls kein Sequence-Header da war).
+    /// Processes an output sample: normalize AVCC, detect keyframe,
+    /// take SPS/PPS from the bitstream (if there was no sequence header).
     fn handle_output_data(
         &mut self,
         data: Vec<u8>,
@@ -513,8 +512,8 @@ impl VideoEncoder {
         if data.is_empty() {
             return Ok(());
         }
-        // Zeitstempel kommen aus dem Ausgangssample des Encoders (QPC-Basis).
-        // Falls der MFT keinen setzt, gilt der zugehoerige Eingabe-Zeitstempel.
+        // Timestamps come from the encoder output sample (QPC base).
+        // If the MFT sets none, the matching input timestamp applies.
         let pts = match (pts.or_else(|| fallback.map(|(p, _)| p)), self.last_out_pts) {
             (Some(p), Some(last)) if p <= last => last + 1,
             (Some(p), _) => p,
@@ -541,7 +540,7 @@ impl VideoEncoder {
         Ok(())
     }
 
-    /// Fragt alle anstehenden MFT-Events ab (nur asynchron).
+    /// Queries all pending MFT events (asynchronous only).
     fn poll_events(&mut self, outputs: &mut Vec<RawEncodedVideo>) -> Result<usize> {
         let mut handled = 0usize;
         for _ in 0..64 {
@@ -555,12 +554,12 @@ impl VideoEncoder {
                 {
                     break
                 }
-                Err(e) => return Err(anyhow!("MFT-Event konnte nicht gelesen werden: {e}")),
+                Err(e) => return Err(anyhow!("MFT event could not be read: {e}")),
             };
             let ev_type = unsafe { event.GetType()? };
             let ev_status = unsafe { event.GetStatus()? };
             if ev_status.is_err() {
-                return Err(anyhow!("MFT meldet Fehler im Event: {}", ev_status.message()));
+                return Err(anyhow!("MFT reports an error in the event: {}", ev_status.message()));
             }
             handled += 1;
 
@@ -577,7 +576,7 @@ impl VideoEncoder {
                     }
                 }
             } else if ev_type == MEError.0 as u32 {
-                return Err(anyhow!("MFT meldet MEError"));
+                return Err(anyhow!("MFT reports MEError"));
             }
         }
         Ok(handled)
@@ -590,19 +589,19 @@ impl VideoEncoder {
             frame.sample.0.SetSampleDuration(duration)?;
         }
         if let Err(e) = unsafe { self.transform.ProcessInput(0, &frame.sample.0, 0) } {
-            return Err(anyhow!("ProcessInput fehlgeschlagen: {e}"));
+            return Err(anyhow!("ProcessInput failed: {e}"));
         }
         self.pending_pts.push_back((frame.pts, duration));
         Ok(())
     }
 
-    /// Synchroner MFT (Software): ein Frame hinein, alle verfuegbaren Ausgaben heraus.
+    /// Synchronous MFT (software): one frame in, all available outputs out.
     fn feed_sync(&mut self, frame: RawVideoFrame, outputs: &mut Vec<RawEncodedVideo>) -> Result<()> {
         self.submit(frame)?;
         loop {
             match self.process_one_output()? {
                 OutputStep::Sample { data, pts, duration } => {
-                    // Software-Encoder liefern ggf. zuerst einen Stream-Wechsel.
+                    // Software encoders may first deliver a stream change.
                     self.handle_output_data(data, pts, duration, outputs)?;
                 }
                 OutputStep::NeedMoreInput => break,
@@ -615,7 +614,7 @@ impl VideoEncoder {
         Ok(())
     }
 
-    /// Asynchroner MFT (Hardware): Events abarbeiten, freie Eingabe-Slots fuellen.
+    /// Asynchronous MFT (hardware): process events, fill free input slots.
     fn poll_async(
         &mut self,
         pending: &mut VecDeque<RawVideoFrame>,
@@ -629,7 +628,7 @@ impl VideoEncoder {
             self.submit(frame)?;
             self.need_input -= 1;
         }
-        // Durch ProcessInput ausgeloeste Events (HaveOutput) gleich mitnehmen.
+        // Collect events (HaveOutput) triggered by ProcessInput right away.
         self.poll_events(outputs)?;
         Ok(())
     }
@@ -644,10 +643,10 @@ impl VideoEncoder {
 }
 
 // ---------------------------------------------------------------------------
-// Video-Worker
+// Video worker
 // ---------------------------------------------------------------------------
 
-/// Startet den Video-Encoder-Thread. `rx` liefert Rohframes vom Capture-Thread.
+/// Starts the video encoder thread. `rx` delivers raw frames from the capture thread.
 pub fn spawn_video_worker(
     params: VideoParams,
     rx: Receiver<RawVideoFrame>,
@@ -657,7 +656,7 @@ pub fn spawn_video_worker(
     thread::Builder::new()
         .name("saintclip-video-enc".into())
         .spawn(move || video_worker_main(params, rx, events, generation))
-        .expect("Video-Encoder-Thread konnte nicht gestartet werden")
+        .expect("video encoder thread could not be started")
 }
 
 fn video_worker_main(
@@ -673,12 +672,12 @@ fn video_worker_main(
     if candidates.is_empty() {
         let _ = events.send(EngineEvent::VideoFatal {
             generation,
-            message: "Kein H.264-Encoder (Media Foundation) gefunden.".into(),
+            message: "No H.264 encoder (Media Foundation) found.".into(),
         });
         return;
     }
     log::info(&format!(
-        "Video-Encoder-Kandidaten ({}): {}",
+        "Video encoder candidates ({}): {}",
         params.encoder,
         candidates
             .iter()
@@ -697,7 +696,7 @@ fn video_worker_main(
         match VideoEncoder::open(&cand.activate, &cand.name, cand.hardware, &params) {
             Ok(enc) => {
                 log::info(&format!(
-                    "Video-Encoder aktiv: {} [{}], {}x{} @ {} fps, {} kbit/s",
+                    "Video encoder active: {} [{}], {}x{} @ {} fps, {} kbit/s",
                     enc.label(),
                     if enc.is_hardware() { "Hardware" } else { "Software" },
                     params.width,
@@ -710,7 +709,7 @@ fn video_worker_main(
             }
             Err(e) => {
                 last_error = format!("{}: {e:#}", cand.name);
-                log::warn(&format!("Video-Encoder nicht nutzbar: {last_error}"));
+                log::warn(&format!("Video encoder not usable: {last_error}"));
             }
         }
     }
@@ -718,7 +717,7 @@ fn video_worker_main(
     let Some(mut enc) = active else {
         let _ = events.send(EngineEvent::VideoFatal {
             generation,
-            message: format!("Kein Video-Encoder startbar. Letzter Fehler: {last_error}"),
+            message: format!("No video encoder can be started. Last error: {last_error}"),
         });
         return;
     };
@@ -747,7 +746,7 @@ fn video_worker_main(
     let mut warned_missing_config = false;
 
     'outer: loop {
-        // --- Frames annehmen (gedrosselt auf Ziel-FPS, max. 8 in der Warteschlange) ---
+        // --- Accept frames (throttled to target FPS, max. 8 in the queue) ---
         match rx.recv_timeout(Duration::from_millis(2)) {
             Ok(frame) => {
                 let accept = last_accepted_pts
@@ -761,7 +760,7 @@ fn video_worker_main(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break 'outer,
         }
-        // Weitere Frames ohne Warten nachnehmen, solange Platz ist.
+        // Take more frames without waiting while there is space.
         while pending.len() < 4 {
             match rx.try_recv() {
                 Ok(frame) => {
@@ -777,7 +776,7 @@ fn video_worker_main(
             }
         }
 
-        // --- Encoder fuettern ---
+        // --- Feed encoder ---
         outputs.clear();
         let result = if enc.is_async {
             enc.poll_async(&mut pending, &mut outputs)
@@ -795,11 +794,11 @@ fn video_worker_main(
         if let Err(e) = result {
             consecutive_errors += 1;
             log::warn(&format!(
-                "Video-Encoder {} meldet Fehler (#{consecutive_errors}): {e:#}",
+                "Video encoder {} reports an error (#{consecutive_errors}): {e:#}",
                 enc.label()
             ));
 
-            // Neustart mit dem naechsten Kandidaten (i. d. R. Software-Fallback).
+            // Restart with the next candidate (usually the software fallback).
             enc.shutdown();
             outputs.clear();
             pending.clear();
@@ -812,7 +811,7 @@ fn video_worker_main(
                 match VideoEncoder::open(&cand.activate, &cand.name, cand.hardware, &params) {
                     Ok(new_enc) => {
                         log::info(&format!(
-                            "Video-Encoder gewechselt auf: {} [{}]",
+                            "Video encoder switched to: {} [{}]",
                             new_enc.label(),
                             if new_enc.is_hardware() { "Hardware" } else { "Software" }
                         ));
@@ -821,7 +820,7 @@ fn video_worker_main(
                     }
                     Err(open_err) => {
                         last_error = format!("{}: {open_err:#}", cand.name);
-                        log::warn(&format!("Video-Encoder nicht nutzbar: {last_error}"));
+                        log::warn(&format!("Video encoder not usable: {last_error}"));
                     }
                 }
             }
@@ -848,7 +847,7 @@ fn video_worker_main(
                     let _ = events.send(EngineEvent::VideoFatal {
                         generation,
                         message: format!(
-                            "Video-Encoder ausgefallen und kein Fallback startbar: {last_error}"
+                            "Video encoder failed and no fallback can be started: {last_error}"
                         ),
                     });
                     break 'outer;
@@ -856,7 +855,7 @@ fn video_worker_main(
             }
         }
 
-        // Config-Aenderungen (SPS/PPS) vor den Paketen melden.
+        // Report config changes (SPS/PPS) before the packets.
         if let Some(cfg) = enc.take_config() {
             have_config = true;
             let _ = events.send(EngineEvent::VideoReady {
@@ -875,8 +874,8 @@ fn video_worker_main(
                 if pkt.avcc.data.is_empty() {
                     continue;
                 }
-                // Ohne Keyframe-Kennzeichnung aus dem Bitstrom notfalls IDR erzwingen?
-                // Nein: Keyframe = NAL-Typ 5, das ist zuverlaessig.
+                // Force an IDR if there is no keyframe flag in the bitstream?
+                // No: keyframe = NAL type 5, that is reliable.
                 let sample = EncodedSample {
                     pts: pkt.pts,
                     duration: pkt.duration,
@@ -891,7 +890,7 @@ fn video_worker_main(
             if !outputs.is_empty() && !warned_missing_config {
                 warned_missing_config = true;
                 log::warn(&format!(
-                    "Video-Encoder {} liefert Pakete, aber noch keine SPS/PPS (Sequenzheader). Pakete werden verworfen, bis der Header da ist.",
+                    "Video encoder {} delivers packets, but no SPS/PPS (sequence header) yet. Packets are discarded until the header is there.",
                     enc.label()
                 ));
             }
@@ -900,12 +899,12 @@ fn video_worker_main(
     }
 
     enc.shutdown();
-    log::info("Video-Encoder beendet.");
+    log::info("Video encoder stopped.");
     unsafe { CoUninitialize() }
 }
 
 // ---------------------------------------------------------------------------
-// AAC-Encoder
+// AAC encoder
 // ---------------------------------------------------------------------------
 
 pub struct AacEncoder {
@@ -936,20 +935,20 @@ impl AacEncoder {
                 &output_info,
             )
         };
-        let mut last_err = String::from("kein AAC-Encoder-MFT gefunden");
+        let mut last_err = String::from("no AAC encoder MFT found");
         for (i, act) in candidates.iter().enumerate() {
-            let name = activate_name(act, &format!("AAC-Encoder {}", i + 1));
+            let name = activate_name(act, &format!("AAC encoder {}", i + 1));
             match Self::open_activate(act, &name, bitrate_bps) {
                 Ok(enc) => {
                     log::info(&format!(
-                        "Audio-Encoder aktiv: {name} (AAC-LC 48 kHz Stereo, {} kbit/s)",
+                        "Audio encoder active: {name} (AAC-LC 48 kHz stereo, {} kbit/s)",
                         enc.bitrate_bps() / 1000
                     ));
                     return Ok(enc);
                 }
                 Err(e) => {
                     last_err = format!("{name}: {e:#}");
-                    log::warn(&format!("AAC-Encoder nicht nutzbar: {last_err}"));
+                    log::warn(&format!("AAC encoder not usable: {last_err}"));
                 }
             }
         }
@@ -965,13 +964,13 @@ impl AacEncoder {
             out_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)?;
             out_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels as u32)?;
             out_type.SetUINT32(&MF_MT_AUDIO_CHANNEL_MASK, 0x3)?; // FL | FR
-            // Der Microsoft-AAC-Encoder verlangt AVG_BYTES_PER_SECOND (Bytes/s),
-            // nicht AvgBitrate. Fehlt das Attribut, kommt 0xC00D36E6.
+            // The Microsoft AAC encoder requires AVG_BYTES_PER_SECOND (bytes/s),
+            // not AvgBitrate. If the attribute is missing, 0xC00D36E6 occurs.
             out_type.SetUINT32(
                 &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
                 ((bitrate_bps as u64 + 7) / 8).max(1) as u32,
             )?;
-            out_type.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?; // 0 = roher AAC-Frame (kein ADTS)
+            out_type.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?; // 0 = raw AAC frame (no ADTS)
             out_type.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)?; // AAC-LC
         }
         Ok(out_type)
@@ -981,7 +980,7 @@ impl AacEncoder {
         let transform: IMFTransform = unsafe { activate.ActivateObject()? };
         let bitrate_bps = bitrate_bps.clamp(96_000, 256_000);
 
-        // 1. PCM-Eingang zuerst setzen (16 Bit, 48 kHz, Stereo).
+        // 1. Set the PCM input first (16 bit, 48 kHz, stereo).
         let in_type = unsafe { MFCreateMediaType()? };
         unsafe {
             in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
@@ -994,9 +993,9 @@ impl AacEncoder {
             in_type.SetUINT32(&MF_MT_AUDIO_CHANNEL_MASK, 0x3)?;
         }
         unsafe { transform.SetInputType(0, &in_type, 0) }
-            .context("PCM-Eingangstyp (16 Bit, 48 kHz, Stereo) wird nicht akzeptiert")?;
+            .context("PCM input type (16 bit, 48 kHz, stereo) is not accepted")?;
 
-        // 2. Bevorzugten AAC-Ausgang (AAC-LC, 48 kHz, Stereo, roher Frame) testen.
+        // 2. Test the preferred AAC output (AAC-LC, 48 kHz, stereo, raw frame).
         let preferred = Self::build_output_type(AAC_SAMPLE_RATE, AAC_CHANNELS, bitrate_bps)?;
         let mut accepted = false;
         let mut last_err: Option<windows::core::Error> = None;
@@ -1004,14 +1003,14 @@ impl AacEncoder {
             Ok(()) => accepted = true,
             Err(e) => {
                 log::warn(&format!(
-                    "{name}: bevorzugter AAC-Ausgangstyp ({} kbit/s) abgelehnt ({e}); versuche angebotene Typen.",
+                    "{name}: preferred AAC output type ({} kbit/s) rejected ({e}); trying offered types.",
                     bitrate_bps / 1000
                 ));
                 last_err = Some(e);
             }
         }
         if !accepted {
-            // 3. Die vom MFT angebotenen Ausgangstypen der Reihe nach probieren.
+            // 3. Try the output types offered by the MFT one by one.
             for i in 0..64 {
                 let Ok(candidate) = (unsafe { transform.GetOutputAvailableType(0, i) }) else {
                     break;
@@ -1023,7 +1022,7 @@ impl AacEncoder {
                 let rate = unsafe { candidate.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND) }.unwrap_or(0);
                 let ch = unsafe { candidate.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) }.unwrap_or(0);
                 let payload = unsafe { candidate.GetUINT32(&MF_MT_AAC_PAYLOAD_TYPE) }.unwrap_or(0);
-                // MP4 braucht rohe AAC-Frames; 48 kHz Stereo ist fest verdrahtet.
+                // MP4 needs raw AAC frames; 48 kHz stereo is hard-wired.
                 if rate != AAC_SAMPLE_RATE || ch != AAC_CHANNELS as u32 || payload != 0 {
                     continue;
                 }
@@ -1031,7 +1030,7 @@ impl AacEncoder {
                     Ok(()) => {
                         accepted = true;
                         log::info(&format!(
-                            "{name}: angebotenen AAC-Ausgangstyp #{} uebernommen ({} Hz, {} Kan., roher AAC-Frame).",
+                            "{name}: accepted offered AAC output type #{} ({} Hz, {} ch, raw AAC frame).",
                             i, rate, ch
                         ));
                         break;
@@ -1043,32 +1042,32 @@ impl AacEncoder {
         if !accepted {
             let detail = last_err
                 .map(|e| format!("{e}"))
-                .unwrap_or_else(|| "kein passender Typ angeboten".to_string());
-            bail!("AAC-Ausgangstyp wird nicht akzeptiert ({detail})");
+                .unwrap_or_else(|| "no suitable type offered".to_string());
+            bail!("AAC output type is not accepted ({detail})");
         }
 
-        // 4. Tatsaechlich gesetzten Ausgangstyp pruefen und protokollieren.
+        // 4. Check and log the output type that was actually set.
         let current = unsafe { transform.GetOutputCurrentType(0) }
-            .context("gesetzter AAC-Ausgangstyp nicht lesbar")?;
+            .context("set AAC output type not readable")?;
         let rate = unsafe { current.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND) }.unwrap_or(0);
         let ch = unsafe { current.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) }.unwrap_or(0);
         let payload = unsafe { current.GetUINT32(&MF_MT_AAC_PAYLOAD_TYPE) }.unwrap_or(0);
         let bytes_per_sec = unsafe { current.GetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND) }.unwrap_or(0);
         if rate != AAC_SAMPLE_RATE || ch != AAC_CHANNELS as u32 {
-            bail!("AAC-Encoder liefert unerwartetes Format: {rate} Hz, {ch} Kanaele");
+            bail!("AAC encoder returns an unexpected format: {rate} Hz, {ch} channels");
         }
         if payload != 0 {
-            bail!("AAC-Encoder liefert ADTS statt Roh-AAC (Payload-Typ {payload})");
+            bail!("AAC encoder returns ADTS instead of raw AAC (payload type {payload})");
         }
         let user_data = Self::read_user_data(&current);
         log::info(&format!(
-            "{name}: AAC-Ausgang akzeptiert: {} Hz, {} Kan., {} kbit/s, Payload-Typ {}, MF_MT_USER_DATA {}",
+            "{name}: AAC output accepted: {} Hz, {} ch, {} kbit/s, payload type {}, MF_MT_USER_DATA {}",
             rate,
             ch,
             bytes_per_sec as u64 * 8 / 1000,
             payload,
             if user_data.is_empty() {
-                "(leer)".to_string()
+                "(empty)".to_string()
             } else {
                 user_data
                     .iter()
@@ -1142,7 +1141,7 @@ impl AacEncoder {
 
         match hr {
             Ok(()) => {
-                let sample = out_sample.ok_or_else(|| anyhow!("AAC-Encoder lieferte kein Sample"))?;
+                let sample = out_sample.ok_or_else(|| anyhow!("AAC encoder returned no sample"))?;
                 let pts = unsafe { sample.GetSampleTime() }.ok();
                 let duration = unsafe { sample.GetSampleDuration() }.ok();
                 let data = sample_to_vec(&sample)?;
@@ -1150,7 +1149,7 @@ impl AacEncoder {
             }
             Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(OutputStep::NeedMoreInput),
             Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => Ok(OutputStep::StreamChanged),
-            Err(e) => Err(anyhow!("AAC ProcessOutput fehlgeschlagen: {e}")),
+            Err(e) => Err(anyhow!("AAC ProcessOutput failed: {e}")),
         }
     }
 
@@ -1178,22 +1177,22 @@ impl AacEncoder {
         Ok(())
     }
 
-    /// Kodiert genau 1024 Stereo-Frames (4096 Bytes PCM16). Liefert fertige AAC-Frames.
+    /// Encodes exactly 1024 stereo frames (4096 bytes PCM16). Returns finished AAC frames.
     pub fn encode(&mut self, pts: i64, pcm_le: &[u8]) -> Result<Vec<(i64, Vec<u8>)>> {
         let sample = make_input_sample(pcm_le, pts, AAC_FRAME_DURATION_100NS)?;
         if let Err(e) = unsafe { self.transform.ProcessInput(0, &sample, 0) } {
             if e.code() == MF_E_NOTACCEPTING {
-                // Encoder will erst Ausgang abholen: Ausgaenge leeren und erneut senden.
+                // Encoder wants to collect output first: drain outputs and send again.
                 let mut out = Vec::new();
                 self.drain_outputs(&mut out)?;
                 let sample = make_input_sample(pcm_le, pts, AAC_FRAME_DURATION_100NS)?;
                 self.pending_pts.push_back((pts, AAC_FRAME_DURATION_100NS));
                 unsafe { self.transform.ProcessInput(0, &sample, 0) }
-                    .context("AAC ProcessInput fehlgeschlagen")?;
+                    .context("AAC ProcessInput failed")?;
                 self.drain_outputs(&mut out)?;
                 return Ok(out);
             }
-            return Err(anyhow!("AAC ProcessInput fehlgeschlagen: {e}"));
+            return Err(anyhow!("AAC ProcessInput failed: {e}"));
         }
         self.pending_pts.push_back((pts, AAC_FRAME_DURATION_100NS));
         let mut out = Vec::new();
@@ -1206,7 +1205,7 @@ impl AacEncoder {
     }
 }
 
-/// Startet den Audio-Encoder-Thread. `rx` liefert PCM-Bloecke vom Mixer.
+/// Starts the audio encoder thread. `rx` delivers PCM blocks from the mixer.
 pub fn spawn_audio_worker(
     rx: Receiver<RawAudioBlock>,
     events: Sender<EngineEvent>,
@@ -1224,7 +1223,7 @@ pub fn spawn_audio_worker(
                 Err(e) => {
                     let _ = events.send(EngineEvent::AudioUnavailable {
                         generation,
-                        message: format!("AAC-Encoder nicht verfuegbar: {e:#}"),
+                        message: format!("AAC encoder not available: {e:#}"),
                     });
                     return;
                 }
@@ -1235,7 +1234,7 @@ pub fn spawn_audio_worker(
             while let Ok(block) = rx.recv() {
                 let expected = AAC_FRAME_SAMPLES * AAC_CHANNELS as usize;
                 if block.pcm.len() != expected {
-                    continue; // Mixer liefert immer exakt 1024 Frames.
+                    continue; // Mixer always delivers exactly 1024 frames.
                 }
                 pcm_bytes.clear();
                 for s in &block.pcm {
@@ -1248,7 +1247,7 @@ pub fn spawn_audio_worker(
                             if !logged_first {
                                 logged_first = true;
                                 log::info(&format!(
-                                    "AAC-Encoder {} liefert erste Pakete ({} Bytes).",
+                                    "AAC encoder {} delivers first packets ({} bytes).",
                                     enc.label, data.len()
                                 ));
                             }
@@ -1256,7 +1255,7 @@ pub fn spawn_audio_worker(
                                 pts,
                                 duration: AAC_FRAME_DURATION_100NS,
                                 data,
-                                keyframe: true, // fuer Audio ohne Bedeutung
+                                keyframe: true, // not relevant for audio
                             };
                             if events
                                 .send(EngineEvent::AudioPacket { generation, sample })
@@ -1269,17 +1268,17 @@ pub fn spawn_audio_worker(
                     Err(e) => {
                         let _ = events.send(EngineEvent::AudioUnavailable {
                             generation,
-                            message: format!("AAC-Encoder-Fehler: {e:#}"),
+                            message: format!("AAC encoder error: {e:#}"),
                         });
                         return;
                     }
                 }
             }
             log::info(&format!(
-                "Audio-Encoder {} beendet ({encoded_frames} AAC-Frames kodiert).",
+                "Audio encoder {} stopped ({encoded_frames} AAC frames encoded).",
                 enc.label
             ));
             unsafe { CoUninitialize() }
         })
-        .expect("Audio-Encoder-Thread konnte nicht gestartet werden")
+        .expect("audio encoder thread could not be started")
 }

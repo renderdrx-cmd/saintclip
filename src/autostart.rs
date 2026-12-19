@@ -84,7 +84,7 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
     let subkey = wide(RUN_SUBKEY);
     let name = wide(RUN_VALUE);
     if enabled {
-        let exe = std::env::current_exe().map_err(|e| anyhow!("eigener Pfad nicht lesbar: {e}"))?;
+        let exe = std::env::current_exe().map_err(|e| anyhow!("own path not readable: {e}"))?;
         let command = command_for(&exe);
         let data = wide(&command);
         let bytes =
@@ -103,15 +103,15 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
                 None,
             );
             if res != ERROR_SUCCESS {
-                return Err(anyhow!("Autostart-Schluessel konnte nicht geoeffnet werden: {res:?}"));
+                return Err(anyhow!("Autostart registry key could not be opened: {res:?}"));
             }
             let res = RegSetValueExW(key, PCWSTR(name.as_ptr()), 0, REG_SZ, Some(bytes));
             let _ = RegCloseKey(key);
             if res != ERROR_SUCCESS {
-                return Err(anyhow!("Autostart-Eintrag konnte nicht geschrieben werden: {res:?}"));
+                return Err(anyhow!("Autostart entry could not be written: {res:?}"));
             }
         }
-        log::info(&format!("Autostart aktiviert: {command}"));
+        log::info(&format!("Autostart enabled: {command}"));
     } else {
         unsafe {
             let mut key = HKEY::default();
@@ -123,19 +123,19 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
                 &mut key,
             );
             if res == ERROR_FILE_NOT_FOUND {
-                log::info("Autostart deaktiviert (Eintrag war nicht vorhanden).");
+                log::info("Autostart disabled (entry was not present).");
                 return Ok(());
             }
             if res != ERROR_SUCCESS {
-                return Err(anyhow!("Autostart-Schluessel konnte nicht geoeffnet werden: {res:?}"));
+                return Err(anyhow!("Autostart registry key could not be opened: {res:?}"));
             }
             let res = RegDeleteValueW(key, PCWSTR(name.as_ptr()));
             let _ = RegCloseKey(key);
             if res != ERROR_SUCCESS && res != ERROR_FILE_NOT_FOUND {
-                return Err(anyhow!("Autostart-Eintrag konnte nicht geloescht werden: {res:?}"));
+                return Err(anyhow!("Autostart entry could not be deleted: {res:?}"));
             }
         }
-        log::info("Autostart deaktiviert.");
+        log::info("Autostart disabled.");
     }
     Ok(())
 }

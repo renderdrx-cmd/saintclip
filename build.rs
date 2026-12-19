@@ -14,11 +14,11 @@ fn main() {
     let mut res = winresource::WindowsResource::new();
     res.set_icon("assets/saintclip.ico");
     res.set("ProductName", "saintclip");
-    res.set("FileDescription", "saintclip - Clipping fuer schwache PCs");
+    res.set("FileDescription", "saintclip - lightweight clipping for any PC");
     res.set("CompanyName", "saintclip");
     res.set("LegalCopyright", "saintclip");
     res.set("OriginalFilename", "saintclip.exe");
     if let Err(e) = res.compile() {
-        println!("cargo:warning=Icon-Ressource konnte nicht eingebettet werden: {e}");
+        println!("cargo:warning=icon resource could not be embedded: {e}");
     }
 }

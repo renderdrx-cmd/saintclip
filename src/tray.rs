@@ -90,7 +90,7 @@ pub fn create_app_icon(size: i32) -> Result<HICON> {
             .map_err(|e| anyhow!("CreateDIBSection: {e}"))?;
         if bits.is_null() {
             let _ = DeleteObject(color_bmp);
-            return Err(anyhow!("CreateDIBSection lieferte keinen Speicher"));
+            return Err(anyhow!("CreateDIBSection returned no memory"));
         }
         std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u32, pixels.len());
         // Maske: 1 Bit, alles 0 (deckend); bei 32-Bit-Alpha nicht kritisch.
@@ -187,9 +187,9 @@ impl Tray {
                 .collect();
             let _ = AppendMenuW(menu, MF_STRING, CMD_SAVE as usize, PCWSTR(save_label.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW as usize, w!("Fenster anzeigen"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_FOLDER as usize, w!("Clip-Ordner oeffnen"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG as usize, w!("Einstellungen (config.json)"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW as usize, w!("Show window"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_FOLDER as usize, w!("Open clips folder"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG as usize, w!("Settings (config.json)"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT as usize, w!("Beenden"));
             let mut pt = POINT::default();

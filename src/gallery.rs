@@ -32,7 +32,14 @@ pub struct ClipEntry {
     pub kind: MediaKind,
 }
 
-/// Sortiert die Galerie-Liste nach der gewuenschten Reihenfolge.
+/// Long recordings use the file prefix `saintclip_long_`.
+pub fn is_long_recording(file_name: &str) -> bool {
+    file_name
+        .to_ascii_lowercase()
+        .starts_with("saintclip_long_")
+}
+
+/// Sorts the gallery list in the requested order.
 pub fn sort_clips(clips: &mut [ClipEntry], order: SortOrder) {
     match order {
         SortOrder::Newest => clips.sort_by(|a, b| {
