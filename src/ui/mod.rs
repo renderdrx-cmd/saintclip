@@ -283,6 +283,32 @@ fn desired_hotkeys(cfg: &Config) -> Vec<(i32, Hotkey)> {
     out
 }
 
+/// Stable Win32 hotkey ID for a settings field.
+fn hotkey_target_id(target: HotkeyTarget) -> Option<i32> {
+    match target {
+        HotkeyTarget::Main => Some(HOTKEY_ID),
+        HotkeyTarget::Extra(i) if i < 3 => Some(HKID_EXTRA_BASE + i as i32),
+        HotkeyTarget::Extra(_) => None,
+        HotkeyTarget::Screenshot => Some(HKID_SCREENSHOT),
+        HotkeyTarget::Long => Some(HKID_LONG),
+        HotkeyTarget::Bookmark => Some(HKID_BOOKMARK),
+        HotkeyTarget::GameToggle => Some(HKID_GAME_TOGGLE),
+    }
+}
+
+/// Hotkey configured for one settings field, or None when the field is empty.
+fn configured_hotkey(cfg: &Config, target: HotkeyTarget) -> Option<Hotkey> {
+    let key = match target {
+        HotkeyTarget::Main => cfg.hotkey.as_str(),
+        HotkeyTarget::Extra(i) => cfg.extra_hotkeys.get(i).map(|e| e.key.as_str()).unwrap_or(""),
+        HotkeyTarget::Screenshot => cfg.screenshot_hotkey.as_str(),
+        HotkeyTarget::Long => cfg.long_hotkey.as_str(),
+        HotkeyTarget::Bookmark => cfg.bookmark_hotkey.as_str(),
+        HotkeyTarget::GameToggle => cfg.game_toggle_hotkey.as_str(),
+    };
+    parse_hotkey_combo(key)
+}
+
 fn next_volume_preset(cur: f32) -> f32 {
     const PRESETS: [f32; 6] = [1.0, 0.70, 0.50, 0.35, 0.0, 1.50];
     let idx = PRESETS
@@ -1313,60 +1339,34 @@ impl App {
         failed
     }
 
-    /// Unregisters all old hotkeys and registers the new set. Restores the
-    /// previously registered set on any conflict.
-    fn register_set(&mut self, new_set: &[(i32, Hotkey)]) -> Result<()> {
-        let old = self.hotkeys.clone();
-        for (id, _) in &old {
+    /// Unregisters one hotkey ID, leaving all other hotkeys registered.
+    fn unregister_one(&mut self, id: i32) {
+        if self.hotkeys.iter().any(|(i, _)| *i == id) {
             unsafe {
-                let _ = UnregisterHotKey(self.hwnd, *id);
+                let _ = UnregisterHotKey(self.hwnd, id);
             }
+            self.hotkeys.retain(|(i, _)| *i != id);
         }
-        let mut registered: Vec<(i32, Hotkey)> = Vec::new();
-        let mut failure: Option<(Hotkey, windows::core::Error)> = None;
-        for (id, hk) in new_set {
-            match unsafe {
-                RegisterHotKey(
-                    self.hwnd,
-                    *id,
-                    HOT_KEY_MODIFIERS(hk.modifiers | MOD_NOREPEAT.0),
-                    hk.vk,
-                )
-            } {
-                Ok(()) => registered.push((*id, *hk)),
-                Err(e) => {
-                    failure = Some((*hk, e));
-                    break;
-                }
-            }
+    }
+
+    /// Registers one hotkey ID, leaving all other hotkeys registered.
+    fn register_one(&mut self, id: i32, hk: Hotkey) -> Result<()> {
+        unsafe {
+            RegisterHotKey(
+                self.hwnd,
+                id,
+                HOT_KEY_MODIFIERS(hk.modifiers | MOD_NOREPEAT.0),
+                hk.vk,
+            )
         }
-        if let Some((hk, e)) = failure {
-            for (id, _) in registered {
-                unsafe {
-                    let _ = UnregisterHotKey(self.hwnd, id);
-                }
-            }
-            self.hotkeys.clear();
-            for (id, hk_old) in old {
-                if unsafe {
-                    RegisterHotKey(
-                        self.hwnd,
-                        id,
-                        HOT_KEY_MODIFIERS(hk_old.modifiers | MOD_NOREPEAT.0),
-                        hk_old.vk,
-                    )
-                }
-                .is_ok()
-                {
-                    self.hotkeys.push((id, hk_old));
-                }
-            }
-            return Err(anyhow!(
+        .map_err(|e| {
+            anyhow!(
                 "Hotkey {} could not be registered (already in use?): {e}",
                 hk.display()
-            ));
-        }
-        self.hotkeys = registered;
+            )
+        })?;
+        self.hotkeys.retain(|(i, _)| *i != id);
+        self.hotkeys.push((id, hk));
         Ok(())
     }
 
@@ -1374,12 +1374,9 @@ impl App {
         if self.hotkey_target.is_some() {
             return;
         }
-        // Unregister the current hotkeys but keep the list, so register_set can
-        // restore exactly these if the new set fails (e.g. a key in use).
-        for (id, _) in &self.hotkeys {
-            unsafe {
-                let _ = UnregisterHotKey(self.hwnd, *id);
-            }
+        // Only this field's old hotkey is released. Other hotkeys stay active.
+        if let Some(id) = hotkey_target_id(target) {
+            self.unregister_one(id);
         }
         self.hotkey_target = Some(target);
         self.notice = None;
@@ -1387,18 +1384,22 @@ impl App {
     }
 
     fn cancel_hotkey_capture(&mut self) {
-        if self.hotkey_target.take().is_none() {
+        let Some(target) = self.hotkey_target.take() else {
             return;
-        }
-        let old = desired_hotkeys(&self.config);
-        if let Err(e) = self.register_set(&old) {
-            self.set_notice(format!("{e}"));
+        };
+        if let Some(id) = hotkey_target_id(target) {
+            if let Some(old) = configured_hotkey(&self.config, target) {
+                if let Err(e) = self.register_one(id, old) {
+                    self.set_notice(format!("{e}"));
+                }
+            }
         }
         self.invalidate();
     }
 
-    /// Esc during capture: clears the hotkey ("not set") instead of restoring the
-    /// old value. The cleared hotkey is unregistered; all other hotkeys stay.
+    /// Esc during capture: clears only this field's hotkey ("not set"). The
+    /// field's old hotkey was released on capture start; all other hotkeys are
+    /// left untouched and are not registered again.
     fn clear_hotkey_capture(&mut self) {
         let Some(target) = self.hotkey_target else {
             return;
@@ -1420,23 +1421,17 @@ impl App {
             HotkeyTarget::GameToggle => cfg.game_toggle_hotkey.clear(),
         }
         cfg.sanitize();
-        let desired = desired_hotkeys(&cfg);
-        self.hotkey_target = None;
-        match self.register_set(&desired) {
-            Ok(()) => {
-                self.config = cfg;
-                self.save_config();
-                self.sync_engine_config();
-                self.notice = None;
-                self.update_tray_tip();
-                log::info(&format!("Hotkey cleared for {}.", target.label()));
-                self.invalidate();
-            }
-            Err(e) => {
-                // register_set restored the old hotkeys; keep the old config.
-                self.set_notice(format!("{e}"));
-            }
+        if let Some(id) = hotkey_target_id(target) {
+            self.unregister_one(id);
         }
+        self.hotkey_target = None;
+        self.config = cfg;
+        self.save_config();
+        self.sync_engine_config();
+        self.notice = None;
+        self.update_tray_tip();
+        log::info(&format!("Hotkey cleared for {}.", target.label()));
+        self.invalidate();
     }
 
     fn commit_hotkey(&mut self, combo: Hotkey) {
@@ -1467,7 +1462,11 @@ impl App {
             self.set_notice(format!("Hotkey {} is already in use.", display));
             return;
         }
-        match self.register_set(&desired) {
+        let Some(id) = hotkey_target_id(target) else {
+            self.cancel_hotkey_capture();
+            return;
+        };
+        match self.register_one(id, combo) {
             Ok(()) => {
                 self.hotkey_target = None;
                 self.config = cfg;
@@ -1484,7 +1483,15 @@ impl App {
             }
             Err(e) => {
                 self.hotkey_target = None;
+                // Only this field keeps its old value; other hotkeys were
+                // never changed or released.
+                if let Some(old) = configured_hotkey(&self.config, target) {
+                    if let Err(re) = self.register_one(id, old) {
+                        log::warn(&format!("Could not restore old hotkey: {re}"));
+                    }
+                }
                 self.set_notice(format!("{e}"));
+                self.invalidate();
             }
         }
     }
