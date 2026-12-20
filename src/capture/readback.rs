@@ -51,16 +51,16 @@ pub(super) unsafe fn read_back(
             }
         }
     }
-    let _ = buffer.Unlock();
-    context.Unmap(staging, 0);
-    buffer.SetCurrentLength(len as u32)?;
-
     // Billige Schwarz-Erkennung: nur die Y-Ebene, wenige Stichproben.
+    // Read while the Media Foundation buffer is still locked.
     let is_black = if !dst_ptr.is_null() {
         luma_is_black(dst_ptr as *const u8, w * h)
     } else {
         false
     };
+    let _ = buffer.Unlock();
+    context.Unmap(staging, 0);
+    buffer.SetCurrentLength(len as u32)?;
     let sample = MFCreateSample()?;
     sample.AddBuffer(&buffer)?;
     Ok((sample, buffer, is_black))

@@ -225,15 +225,25 @@ impl SampleRing {
             .last()
             .map(|s| s.pts.saturating_add(s.duration.max(1)))
             .unwrap_or(end_pts);
-        // One AAC frame tolerance at start and end.
-        let partial = first > start_pts.saturating_add(frame)
-            || last_end.saturating_add(frame) < end_pts;
+        // Two AAC frames of tolerance at start and end. AAC timestamps
+        // jitter by one to two frames, so a ring that covers the window must
+        // not be reported as partial.
+        let tolerance = frame.saturating_mul(2);
+        let partial = first > start_pts.saturating_add(tolerance)
+            || last_end.saturating_add(tolerance) < end_pts;
         let max_frames = ((duration + frame - 1) / frame).max(0) as usize;
         if out.len() > max_frames {
             out.truncate(max_frames);
         }
         (out, partial)
     }
+}
+
+/// Drop policy for the bridge rings kept after a profile switch: the fallback
+/// is released as soon as a clip was saved from it or the new ring holds a
+/// full clip. Nothing of the old rings stays allocated after that.
+pub fn should_release_fallback(used_for_save: bool, primary_covers_max_clip: bool) -> bool {
+    used_for_save || primary_covers_max_clip
 }
 
 #[cfg(test)]
@@ -399,5 +409,43 @@ mod tests {
         let (samples, partial) = empty.audio_for_clip_window(0, 10_000_000, AAC_FRAME);
         assert!(samples.is_empty());
         assert!(!partial);
+    }
+
+    #[test]
+    fn aac_jitter_within_two_frames_is_not_partial() {
+        // Audio starts one to two AAC frames after the video window start and
+        // ends one frame early: this is normal AAC jitter, not a short ring.
+        let start = 1_000_000_000i64;
+        let end = start + 25 * 10_000_000;
+        for offset_frames in 0..=2 {
+            let ring = audio_ring_from(
+                start + offset_frames * AAC_FRAME,
+                end - AAC_FRAME,
+            );
+            let (samples, partial) = ring.audio_for_clip_window(start, end, AAC_FRAME);
+            assert!(!samples.is_empty());
+            assert!(
+                !partial,
+                "offset {offset_frames} AAC frames must not be reported as partial"
+            );
+        }
+    }
+
+    #[test]
+    fn audio_ring_clearly_shorter_is_partial() {
+        let start = 1_000_000_000i64;
+        let end = start + 25 * 10_000_000;
+        let ring = audio_ring_from(start + 5 * AAC_FRAME, end);
+        let (samples, partial) = ring.audio_for_clip_window(start, end, AAC_FRAME);
+        assert!(!samples.is_empty());
+        assert!(partial, "a gap of 5 AAC frames must be partial");
+    }
+
+    #[test]
+    fn fallback_is_released_after_save_or_when_new_ring_is_full() {
+        assert!(should_release_fallback(true, false));
+        assert!(should_release_fallback(false, true));
+        assert!(should_release_fallback(true, true));
+        assert!(!should_release_fallback(false, false));
     }
 }

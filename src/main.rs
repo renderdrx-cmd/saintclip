@@ -14,6 +14,7 @@ mod buffer;
 mod capture;
 mod clip;
 mod config;
+mod crash;
 mod encoder;
 mod engine;
 mod favorites;
@@ -94,6 +95,7 @@ fn main() {
     // log file at once, also during startup and in worker threads.
     log::init();
     log::install_panic_hook();
+    crash::install();
 
     // Autostart starts with `--tray`: no window, only tray + hotkeys.
     let tray_only = std::env::args().any(|a| a.eq_ignore_ascii_case("--tray"));
@@ -113,6 +115,7 @@ fn main() {
         if tray_only { ", autostart --tray" } else { "" },
         Config::config_path().display()
     ));
+    crash::spawn_status_monitor();
 
     // For WGC (monitor/window sizes in real pixels) and a crisp UI.
     unsafe {

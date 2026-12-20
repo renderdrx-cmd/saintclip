@@ -963,6 +963,8 @@ fn loopback_thread(
         }
     }
     log::info("System sound capture stopped.");
+    // Release the WASAPI client before CoUninitialize.
+    drop(stream);
     unsafe { CoUninitialize() };
 }
 
@@ -1100,6 +1102,8 @@ fn microphone_thread(
         }
     }
     log::info("Microphone capture stopped.");
+    // Release the WASAPI client before CoUninitialize.
+    drop(stream);
     unsafe { CoUninitialize() };
 }
 
@@ -1170,6 +1174,8 @@ fn app_loopback_thread(
         let _ = client.client.Stop();
     }
     log::info(&format!("App audio stopped: {name}"));
+    // Release the WASAPI client before CoUninitialize.
+    drop(client);
     unsafe { CoUninitialize() }
 }
 

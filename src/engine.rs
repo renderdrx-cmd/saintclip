@@ -12,7 +12,7 @@
 //! (Video bzw. Audio) neu gestartet.
 
 use crate::audio::{start_audio, AudioPipeline, AudioSourceState, AudioStats, VolumeControl};
-use crate::buffer::{EncodedSample, SampleRing};
+use crate::buffer::{should_release_fallback, EncodedSample, SampleRing};
 use crate::capture::{monitor_size, spawn_capture_worker, ShotControl};
 use crate::clip::{assemble_clip, write_clip, write_long_clip, ClipInput};
 use crate::config::Config;
@@ -632,6 +632,20 @@ fn run_engine(
 
     // --- Event loop ---
     loop {
+        // The bridge rings are only needed until the new ring holds a full
+        // clip. Free them right away instead of keeping old video and audio
+        // packets in memory.
+        if fallback.is_some()
+            && video.is_some()
+            && avc.is_some()
+            && should_release_fallback(
+                false,
+                video_ring.covers_clip(config.max_clip_seconds() as i64 * 10_000_000),
+            )
+        {
+            fallback = None;
+            log::info("Previous ring buffer released; the new ring is full.");
+        }
         // Game detection: at most every 5 s, inside the existing engine thread
         // (no extra timer or thread). Used for "Only in games" and per-game rules.
         if needs_game_check(&config) && Instant::now() >= next_game_check {
@@ -868,6 +882,10 @@ fn run_engine(
                             secs,
                             &shot,
                         );
+                    }
+                    if should_release_fallback(true, false) {
+                        fallback = None;
+                        log::info("Previous ring buffer released after bridge save.");
                     }
                 } else if primary_ready {
                     pending_saves.pop_front();
@@ -1129,6 +1147,10 @@ fn run_engine(
                                 secs,
                                 &shot,
                             );
+                        }
+                        if should_release_fallback(true, false) {
+                            fallback = None;
+                            log::info("Previous ring buffer released after bridge save.");
                         }
                     } else if let Some(v) = video.as_ref() {
                         let ready = avc.is_some()
@@ -1416,11 +1438,6 @@ fn run_engine(
                                     SampleRing::new(config.audio_retention_100ns());
                                 let old_audio =
                                     std::mem::replace(&mut audio_ring, fresh_audio);
-                                apply_buffer_limits(
-                                    &mut video_ring,
-                                    &mut audio_ring,
-                                    &config,
-                                );
                                 fallback = Some(ClipFallback {
                                     ring: old_video,
                                     audio_ring: old_audio,
@@ -1429,12 +1446,14 @@ fn run_engine(
                                     height: h,
                                 });
                             } else {
-                                apply_buffer_limits(
-                                    &mut video_ring,
-                                    &mut audio_ring,
-                                    &config,
-                                );
+                                // Drop both old rings and start with fresh ones;
+                                // no old packets stay allocated.
+                                drop(old_video);
+                                let fresh_audio =
+                                    SampleRing::new(config.audio_retention_100ns());
+                                drop(std::mem::replace(&mut audio_ring, fresh_audio));
                             }
+                            apply_buffer_limits(&mut video_ring, &mut audio_ring, &config);
                         } else {
                             video_ring.clear();
                         }
@@ -1582,6 +1601,10 @@ fn run_engine(
     }
     drop(tx);
     log::info("Engine stopped.");
+    unsafe {
+        let _ = windows::Win32::Media::MediaFoundation::MFShutdown();
+        windows::Win32::System::Com::CoUninitialize();
+    }
     Ok(())
 }
 
@@ -1743,6 +1766,7 @@ fn handle_save(
     shot: &Arc<ShotControl>,
 ) {
     set_status(status, |s| s.message = "Saving clip ...".to_string());
+    let requested_secs = seconds;
 
     let result = (|| -> Result<(
         PathBuf,
@@ -1811,6 +1835,15 @@ fn handle_save(
             audio_measure,
             partial_audio,
         )) => {
+            // A clip shorter than requested means the ring was still filling
+            // (for example right after a profile switch or app start).
+            let ring_full = seconds + 0.5 >= requested_secs as f64;
+            if !ring_full {
+                log::info(&format!(
+                    "Ring buffer is not full yet: {:.1} s of {} s available; saving the available part.",
+                    seconds, requested_secs
+                ));
+            }
             // Genau diese Zeile steht auch in Konsole und Logdatei.
             log::info(&format!(
                 "saved: {} ({:.1} s, {:.2} MB, without re-encoding)",
@@ -1878,7 +1911,11 @@ fn handle_save(
                 s.clip_count = s.clip_count.saturating_add(1);
                 s.last_kind = "clip".to_string();
                 s.last_no_audio = !has_audio;
-                s.message = format!("Saved · {:.1} s", seconds);
+                s.message = if ring_full {
+                    format!("Saved · {:.1} s", seconds)
+                } else {
+                    format!("Ring not full yet · {:.1} s of {} s", seconds, requested_secs)
+                };
                 s.error = None;
             });
         }

@@ -917,6 +917,13 @@ fn video_worker_main(
     }
 
     enc.shutdown();
+    // Release every COM/Media Foundation object before CoUninitialize.
+    // Releasing the MFT after CoUninitialize leaks encoder session threads
+    // and memory (or crashes in an unloaded in-proc server).
+    drop(enc);
+    drop(candidates);
+    drop(pending);
+    drop(outputs);
     log::info("Video encoder stopped.");
     unsafe { CoUninitialize() }
 }
@@ -1325,5 +1332,7 @@ fn audio_worker_main(
                 "Audio encoder {} stopped ({encoded_frames} AAC frames encoded).",
                 enc.label
             ));
+            // Release the MFT before CoUninitialize (see video worker).
+            drop(enc);
             unsafe { CoUninitialize() }
 }
