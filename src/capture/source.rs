@@ -11,14 +11,17 @@ pub(super) enum SourceTarget {
 }
 
 /// Ein Monitor mit eigenem WGC-Framepool und Session.
+///
+/// The capture loop polls `TryGetNextFrame` on its own cadence, so no
+/// `FrameArrived` handler is registered (a handler closure would keep a
+/// sender alive and allocate one channel node per frame). Every frame is
+/// closed explicitly so its pool buffer returns to the pool.
 pub(super) struct FrameSource {
     pub(super) target: SourceTarget,
     pub(super) device_name: String,
     pub(super) item: GraphicsCaptureItem,
     pub(super) pool: Direct3D11CaptureFramePool,
     pub(super) session: GraphicsCaptureSession,
-    _token: EventRegistrationToken,
-    _wake_rx: Receiver<()>,
     /// Neuester WGC-Frame; bleibt offen, damit seine Textur bei statischem
     /// Desktop fuer weitere Frames wiederverwendet werden kann.
     pub(super) held: Option<Direct3D11CaptureFrame>,
@@ -50,7 +53,6 @@ impl FrameSource {
             let size = item.Size()?;
             let pw = size.Width.max(2);
             let ph = size.Height.max(2);
-            let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 winrt_device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -61,12 +63,6 @@ impl FrameSource {
                 },
             )
             .context("WGC frame pool could not be created")?;
-            let handler =
-                TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
-                    let _ = wake_tx.send(());
-                    Ok(())
-                });
-            let token = pool.FrameArrived(&handler)?;
             let session = pool.CreateCaptureSession(&item)?;
             // Gelber Rahmen (Windows 11) und optional der Mauszeiger.
             let _ = session.SetIsBorderRequired(false);
@@ -78,8 +74,6 @@ impl FrameSource {
                 item,
                 pool,
                 session,
-                _token: token,
-                _wake_rx: wake_rx,
                 held: None,
                 pool_w: pw,
                 pool_h: ph,
@@ -89,6 +83,8 @@ impl FrameSource {
         }
     }
 
+    /// Releases the WGC session, the pool and every checked-out frame.
+    /// Safe to call more than once.
     pub(super) fn shutdown(&mut self) {
         if let Some(f) = self.held.take() {
             let _ = f.Close();
@@ -112,8 +108,12 @@ impl FrameSource {
                 Height: self.pool_h,
             });
             if content.Width.max(2) != self.pool_w || content.Height.max(2) != self.pool_h {
-                // Groesse hat sich mitten im Frame geaendert: verwerfen.
+                // Groesse hat sich mitten im Frame geaendert: alle Frames
+                // schliessen und verwerfen, damit die Pool-Puffer zurueckkehren.
                 let _ = f.Close();
+                if let Some(old) = newest.take() {
+                    let _ = old.Close();
+                }
                 return Ok(false);
             }
             if let Some(old) = newest.take() {

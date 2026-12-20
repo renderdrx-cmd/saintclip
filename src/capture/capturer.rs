@@ -4,7 +4,14 @@ use super::prelude::*;
 use super::source::FrameSource;
 
 /// WGC + D3D11-Zustand des Capture-Threads.
+///
+/// Drop order matters: WGC sources (frames, sessions, pools) drop before the
+/// WinRT/D3D devices they were created on, and `Drop` closes every source
+/// explicitly so error paths cannot leak a capture session.
 pub(super) struct Capturer {
+    pub(super) sources: Vec<FrameSource>,
+    pub(super) interop: IGraphicsCaptureItemInterop,
+    pub(super) winrt_device: IDirect3DDevice,
     pub(super) device: ID3D11Device,
     pub(super) context: ID3D11DeviceContext,
     pub(super) video_device: ID3D11VideoDevice,
@@ -21,13 +28,18 @@ pub(super) struct Capturer {
     pub(super) composite_w: u32,
     pub(super) composite_h: u32,
     pub(super) all_monitors: bool,
-    pub(super) sources: Vec<FrameSource>,
-    pub(super) interop: IGraphicsCaptureItemInterop,
-    pub(super) winrt_device: IDirect3DDevice,
     pub(super) include_cursor: bool,
     /// Optional output aspect ratio (width, height) for a centered crop.
     pub(super) aspect: Option<(u32, u32)>,
     pub(super) label: String,
+}
+
+impl Drop for Capturer {
+    fn drop(&mut self) {
+        // Close every WGC source even when the capture loop ended with an
+        // error before its normal shutdown call.
+        self.close();
+    }
 }
 
 impl Capturer {

@@ -193,6 +193,7 @@ impl SampleRing {
     }
 
     /// Audio packets in the time window [start_pts, end_pts).
+    #[allow(dead_code)]
     pub fn audio_for_clip(&self, start_pts: i64, end_pts: i64) -> Vec<EncodedSample> {
         self.samples
             .iter()
@@ -202,9 +203,17 @@ impl SampleRing {
     }
 
     /// Audio packets for a video window `[start_pts, end_pts)`, trimmed to the
-    /// video duration. Returns `partial = true` when the ring does not cover
-    /// the whole window (old audio ring too short), so the caller can log
+    /// video duration. Returns `partial = true` only when the audio ring is
+    /// honestly shorter than the video window, so the caller can log
     /// "partial audio".
+    ///
+    /// AAC timestamps jitter by one to two frames and the audio capture adds a
+    /// small latency. Therefore:
+    /// - the selection window is aligned to the audio ring's own time base
+    ///   (`offset` between audio and video ring end), so a constant PTS offset
+    ///   between the two rings does not cut frames at the start or the end;
+    /// - a shortfall of up to [`AAC_JITTER_TOLERANCE_FRAMES`] frames counts as
+    ///   full coverage, not as partial audio.
     pub fn audio_for_clip_window(
         &self,
         start_pts: i64,
@@ -213,37 +222,134 @@ impl SampleRing {
     ) -> (Vec<EncodedSample>, bool) {
         let duration = end_pts.saturating_sub(start_pts).max(0);
         let frame = audio_frame_duration.max(1);
-        let mut out = self.audio_for_clip(start_pts, end_pts);
-        if out.is_empty() {
-            // No audio frame in the window: partial only when the ring has
-            // audio at all (for example only older or newer packets).
-            let partial = duration > 0 && !self.is_empty();
-            return (out, partial);
+        if duration == 0 || self.samples.is_empty() {
+            return (Vec::new(), false);
         }
-        let first = out[0].pts;
-        let last_end = out
-            .last()
-            .map(|s| s.pts.saturating_add(s.duration.max(1)))
+        let tolerance = frame.saturating_mul(AAC_JITTER_TOLERANCE_FRAMES);
+        let ring_first = self
+            .samples
+            .front()
+            .map(|s| s.pts)
+            .unwrap_or(start_pts);
+        let ring_last_end = self
+            .samples
+            .back()
+            .map(|s| s.pts.saturating_add(s.duration.max(frame)))
             .unwrap_or(end_pts);
-        // Two AAC frames of tolerance at start and end. AAC timestamps
-        // jitter by one to two frames, so a ring that covers the window must
-        // not be reported as partial.
-        let tolerance = frame.saturating_mul(2);
-        let partial = first > start_pts.saturating_add(tolerance)
-            || last_end.saturating_add(tolerance) < end_pts;
+        // PTS offset between the audio ring and the video ring. Align the
+        // selection window to the audio ring's time base; the output keeps
+        // the available frames for exactly the video duration.
+        let offset = ring_last_end.saturating_sub(end_pts);
+        let aligned_start = start_pts.saturating_add(offset);
+        let aligned_end = end_pts.saturating_add(offset);
+        let mut out: Vec<EncodedSample> = self
+            .samples
+            .iter()
+            .filter(|s| {
+                let s_end = s.pts.saturating_add(s.duration.max(1));
+                s_end > aligned_start && s.pts < aligned_end
+            })
+            .cloned()
+            .collect();
         let max_frames = ((duration + frame - 1) / frame).max(0) as usize;
         if out.len() > max_frames {
             out.truncate(max_frames);
         }
+        if out.is_empty() {
+            // No audio frame in the window: partial only when the ring has
+            // audio at all (for example only older or newer packets).
+            return (out, true);
+        }
+        // Partial means the ring is honestly shorter than the video window.
+        // The ring span does not depend on a constant PTS offset between the
+        // audio and the video ring. The end gap catches audio that stops too
+        // early (for example a frozen bridge ring from long ago).
+        let ring_span = ring_last_end.saturating_sub(ring_first);
+        let end_gap = end_pts.saturating_sub(ring_last_end);
+        let partial =
+            ring_span.saturating_add(tolerance) < duration || end_gap > tolerance;
         (out, partial)
     }
 }
+
+/// Up to this many AAC frames of missing audio (jitter plus capture latency,
+/// about 170 ms at 48 kHz) are not reported as partial audio.
+pub const AAC_JITTER_TOLERANCE_FRAMES: i64 = 8;
 
 /// Drop policy for the bridge rings kept after a profile switch: the fallback
 /// is released as soon as a clip was saved from it or the new ring holds a
 /// full clip. Nothing of the old rings stays allocated after that.
 pub fn should_release_fallback(used_for_save: bool, primary_covers_max_clip: bool) -> bool {
     used_for_save || primary_covers_max_clip
+}
+
+/// Policy for a profile switch while an older bridge ring already exists.
+/// A partly filled ring does not replace a full older bridge (it is dropped
+/// instead), so at most one old ring pair is alive at any time.
+pub fn keep_switched_bridge(has_fallback: bool, old_video_covers_clip: bool) -> bool {
+    !has_fallback || old_video_covers_clip
+}
+
+/// Ownership of the two bridge rings (video + audio) kept from before a
+/// profile switch. The slot owns both rings together: installing a new pair
+/// hands the previous pair back to the caller, taking the pair empties the
+/// slot. No ring is ever copied, kept twice, or dropped twice.
+#[derive(Default)]
+pub struct BridgeRings {
+    video: Option<SampleRing>,
+    audio: Option<SampleRing>,
+}
+
+impl BridgeRings {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.video.is_none() && self.audio.is_none()
+    }
+
+    /// Both rings, or `None` when the slot is empty.
+    pub fn pair(&self) -> Option<(&SampleRing, &SampleRing)> {
+        match (&self.video, &self.audio) {
+            (Some(v), Some(a)) => Some((v, a)),
+            _ => None,
+        }
+    }
+
+    /// Total payload bytes held by the bridge rings (diagnostics).
+    #[allow(dead_code)]
+    pub fn bytes(&self) -> usize {
+        self.video.as_ref().map(|r| r.bytes()).unwrap_or(0)
+            + self.audio.as_ref().map(|r| r.bytes()).unwrap_or(0)
+    }
+
+    /// Installs a new ring pair. Returns the previous pair, if any, so the
+    /// caller owns it and can drop it right away (and log the release).
+    pub fn install(
+        &mut self,
+        video: SampleRing,
+        audio: SampleRing,
+    ) -> Option<(SampleRing, SampleRing)> {
+        let previous = match (self.video.take(), self.audio.take()) {
+            (Some(v), Some(a)) => Some((v, a)),
+            _ => None,
+        };
+        self.video = Some(video);
+        self.audio = Some(audio);
+        previous
+    }
+
+    /// Takes the ring pair out; the slot is empty afterwards. `None` when
+    /// nothing was stored, so a double release never drops anything twice.
+    #[allow(dead_code)]
+    pub fn take(&mut self) -> Option<(SampleRing, SampleRing)> {
+        match (self.video.take(), self.audio.take()) {
+            (Some(v), Some(a)) => Some((v, a)),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -376,8 +482,11 @@ mod tests {
         assert!(!partial, "old audio ring covers the old video window");
         let first = samples.first().unwrap().pts;
         let last = samples.last().unwrap();
-        assert!(first >= range.start_pts);
-        assert!(last.pts < range.end_pts);
+        // The selection window is aligned to the audio ring's PTS, so a
+        // frame may start slightly before the video start or end; the frame
+        // count stays within one AAC frame of the video duration.
+        assert!(first <= range.start_pts + AAC_JITTER_TOLERANCE_FRAMES * AAC_FRAME);
+        assert!(last.pts < range.end_pts + AAC_JITTER_TOLERANCE_FRAMES * AAC_FRAME);
         let audio_len = samples.len() as i64 * AAC_FRAME;
         assert!(audio_len <= video_len + AAC_FRAME);
         assert!(audio_len >= video_len - 2 * AAC_FRAME);
@@ -412,15 +521,16 @@ mod tests {
     }
 
     #[test]
-    fn aac_jitter_within_two_frames_is_not_partial() {
-        // Audio starts one to two AAC frames after the video window start and
-        // ends one frame early: this is normal AAC jitter, not a short ring.
+    fn aac_jitter_within_tolerance_is_not_partial() {
+        // Audio starts up to 4 AAC frames after the video window start and
+        // ends early: normal AAC jitter, not a short ring.
         let start = 1_000_000_000i64;
         let end = start + 25 * 10_000_000;
-        for offset_frames in 0..=2 {
+        assert!(AAC_JITTER_TOLERANCE_FRAMES >= 4);
+        for offset_frames in 0..=4 {
             let ring = audio_ring_from(
                 start + offset_frames * AAC_FRAME,
-                end - AAC_FRAME,
+                end + offset_frames * AAC_FRAME,
             );
             let (samples, partial) = ring.audio_for_clip_window(start, end, AAC_FRAME);
             assert!(!samples.is_empty());
@@ -432,13 +542,39 @@ mod tests {
     }
 
     #[test]
+    fn audio_pts_offset_between_rings_is_not_partial() {
+        // The audio ring has a constant PTS offset of 500 ms against the
+        // video ring, but holds the full clip length. This is not partial.
+        let start = 1_000_000_000i64;
+        let end = start + 25 * 10_000_000;
+        let offset = 23 * AAC_FRAME;
+        let ring = audio_ring_from(start + offset, end + offset);
+        let (samples, partial) = ring.audio_for_clip_window(start, end, AAC_FRAME);
+        assert!(!samples.is_empty());
+        assert!(!partial, "a constant PTS offset must not be partial audio");
+        let expected = (25 * 10_000_000 + AAC_FRAME - 1) / AAC_FRAME;
+        assert_eq!(samples.len() as i64, expected);
+    }
+
+    #[test]
     fn audio_ring_clearly_shorter_is_partial() {
         let start = 1_000_000_000i64;
         let end = start + 25 * 10_000_000;
-        let ring = audio_ring_from(start + 5 * AAC_FRAME, end);
+        // The ring misses 20 AAC frames (~0.43 s) at the start.
+        let ring = audio_ring_from(start + 20 * AAC_FRAME, end + AAC_FRAME);
         let (samples, partial) = ring.audio_for_clip_window(start, end, AAC_FRAME);
         assert!(!samples.is_empty());
-        assert!(partial, "a gap of 5 AAC frames must be partial");
+        assert!(partial, "a gap of 20 AAC frames must be partial");
+    }
+
+    #[test]
+    fn audio_ring_that_stops_early_is_partial() {
+        let start = 1_000_000_000i64;
+        let end = start + 25 * 10_000_000;
+        // Ring ends 0.5 s before the video window ends.
+        let ring = audio_ring_from(start, end - 23 * AAC_FRAME);
+        let (_, partial) = ring.audio_for_clip_window(start, end, AAC_FRAME);
+        assert!(partial, "audio that stops well before the clip end is partial");
     }
 
     #[test]
@@ -447,5 +583,76 @@ mod tests {
         assert!(should_release_fallback(false, true));
         assert!(should_release_fallback(true, true));
         assert!(!should_release_fallback(false, false));
+    }
+
+    #[test]
+    fn rapid_switch_does_not_replace_full_bridge_with_partial_ring() {
+        assert!(keep_switched_bridge(false, false));
+        assert!(keep_switched_bridge(true, true));
+        assert!(!keep_switched_bridge(true, false));
+    }
+
+    fn video_ring_from(secs_from: i64, secs_to: i64) -> SampleRing {
+        let mut ring = SampleRing::new(60 * 10_000_000);
+        let mut i = secs_from;
+        while i < secs_to * 10 {
+            let mut s = sample(i * 1_000_000, i % 10 == 0, 1);
+            s.duration = 1_000_000;
+            s.data = vec![1u8; 64];
+            ring.push(s);
+            i += 1;
+        }
+        ring
+    }
+
+    #[test]
+    fn bridge_rings_have_single_owner_and_no_double_drop() {
+        let mut bridge = BridgeRings::new();
+        assert!(bridge.is_empty());
+        assert!(bridge.pair().is_none());
+        assert!(bridge.take().is_none());
+
+        let v1 = video_ring_from(0, 10);
+        let a1 = audio_ring_from(0, 10 * 10_000_000);
+        let v1_bytes = v1.bytes();
+        assert!(v1_bytes > 0);
+        assert!(bridge.install(v1, a1).is_none());
+        assert!(!bridge.is_empty());
+        let (v, a) = bridge.pair().expect("pair present");
+        assert!(v.bytes() > 0 && a.bytes() > 0);
+
+        // Installing a second pair hands the first pair back exactly once.
+        let v2 = video_ring_from(0, 20);
+        let a2 = audio_ring_from(0, 10 * 10_000_000);
+        let old = bridge.install(v2, a2).expect("previous pair returned");
+        assert_eq!(old.0.bytes(), v1_bytes);
+        assert!(bridge.pair().is_some());
+
+        // Taking the current pair empties the slot; a second take is a no-op.
+        let taken = bridge.take().expect("pair taken");
+        assert!(taken.0.bytes() > 0);
+        assert!(bridge.is_empty());
+        assert!(bridge.take().is_none());
+    }
+
+    #[test]
+    fn twenty_profile_switches_keep_at_most_one_bridge_pair() {
+        let mut bridge = BridgeRings::new();
+        let mut dropped = 0usize;
+        for n in 0..20i64 {
+            let old_video = video_ring_from(n * 10, n * 10 + 10);
+            let old_audio = audio_ring_from(n * 10 * 10_000_000, (n * 10 + 10) * 10_000_000);
+            if let Some(old) = bridge.install(old_video, old_audio) {
+                // Explicit drop: the previous rings are released right here.
+                drop(old);
+                dropped += 1;
+            }
+            // At most one video and one audio ring are alive in the bridge.
+            assert!(bridge.pair().is_some());
+        }
+        assert_eq!(dropped, 19);
+        let last = bridge.take().expect("last bridge pair");
+        drop(last);
+        assert!(bridge.is_empty());
     }
 }

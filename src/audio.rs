@@ -604,8 +604,16 @@ unsafe extern "system" fn handler_activate_completed(
     this: *mut c_void,
     activateoperation: *mut c_void,
 ) -> HRESULT {
+    if this.is_null() || activateoperation.is_null() {
+        return HRESULT(-2147467261); // E_POINTER
+    }
     let handler = &*(this as *const ActivationHandler);
-    let op = IActivateAudioInterfaceAsyncOperation::from_raw(activateoperation);
+    // The operation pointer is borrowed from the caller. Wrapping it in
+    // ManuallyDrop prevents a Release of a reference this callback does not
+    // own (that would free the operation while COM still uses it).
+    let op = std::mem::ManuallyDrop::new(IActivateAudioInterfaceAsyncOperation::from_raw(
+        activateoperation,
+    ));
     let mut hr = HRESULT(0);
     let mut unk: Option<IUnknown> = None;
     let _ = op.GetActivateResult(&mut hr, &mut unk);
@@ -615,7 +623,6 @@ unsafe extern "system" fn handler_activate_completed(
             let _ = tx.send(result);
         }
     }
-    drop(op);
     HRESULT(0)
 }
 
@@ -1119,6 +1126,9 @@ fn app_loopback_thread(
     }
     if let Err(e) = client.start() {
         log::warn(&format!("app audio '{name}' could not be started: {e}"));
+        // Release the WASAPI client before CoUninitialize and close COM.
+        drop(client);
+        unsafe { CoUninitialize() }
         return;
     }
     log::info(&format!(

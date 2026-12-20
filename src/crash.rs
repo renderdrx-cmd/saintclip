@@ -2,9 +2,12 @@
 //!
 //! A vectored exception handler and an unhandled-exception filter write the
 //! exception (code, address, thread, raw backtrace) into the log at once and
-//! write a small minidump (`MiniDumpNormal`) into
-//! `%APPDATA%\saintclip\crashes`. A Rust panic never gets here; the panic hook
-//! in `log.rs` handles panics. In addition a light thread logs working set,
+//! write a small minidump (`MiniDumpNormal`, or `MiniDumpWithFullMemory` when
+//! `SAINTCLIP_FULL_DUMP=1` is set) into `%APPDATA%\saintclip\crashes`.
+//! Heap corruption (0xC0000374) and similar fail-fast codes get the minidump
+//! already at first chance, because the process can end before the unhandled
+//! exception filter runs. The unhandled filter accepts every code. A Rust
+//! panic never gets here; the panic hook in `log.rs` handles panics. In addition a light thread logs working set,
 //! private bytes, thread count and open handles every 10 s, so even a hard
 //! end leaves a last trace in the log.
 //!
@@ -23,12 +26,61 @@ pub fn crash_dir() -> PathBuf {
 
 /// Minidump file name: `crash_<UTC time>_<pid>_<hex code>.dmp`.
 pub fn minidump_path(code: u32, pid: u32, now: SystemTime) -> PathBuf {
+    minidump_path_attempt(code, pid, now, 0)
+}
+
+/// Minidump path for a retry; `attempt` 0 has no suffix so the common name
+/// stays `crash_..._<pid>_<code>.dmp`.
+pub fn minidump_path_attempt(code: u32, pid: u32, now: SystemTime, attempt: u32) -> PathBuf {
+    let suffix = if attempt == 0 {
+        String::new()
+    } else {
+        format!("_{attempt}")
+    };
     crash_dir().join(format!(
-        "crash_{}_{}_{:08X}.dmp",
+        "crash_{}_{}_{:08X}{}.dmp",
         file_timestamp(now),
         pid,
-        code
+        code,
+        suffix
     ))
+}
+
+/// Codes that can end the process with a fail-fast before the unhandled
+/// exception filter runs (for example heap corruption 0xC0000374). For these
+/// the minidump is written at first chance in the vectored handler.
+pub fn should_dump_at_first_chance(code: u32) -> bool {
+    matches!(
+        code,
+        0xC0000374 // Heap corruption: heap manager can terminate the process directly
+            | 0xC0000409 // Stack buffer overrun (__fastfail)
+            | 0xC00000FD // Stack overflow
+            | 0xC000001D // Illegal instruction
+            | 0xC0000094 // Integer divide by zero
+            | 0xC0000096 // Privileged instruction
+    )
+}
+
+/// The unhandled exception filter handles every exception code, not only the
+/// known fault list.
+pub fn unhandled_code_is_handled(_code: u32) -> bool {
+    true
+}
+
+/// True when no minidump was written yet; prevents a second dump for the same
+/// crash (first-chance + unhandled filter).
+pub fn unhandled_needs_dump(dump_already_written: bool) -> bool {
+    !dump_already_written
+}
+
+/// Full-memory dumps are only written on request: set
+/// `SAINTCLIP_FULL_DUMP=1` in the environment. Otherwise a small
+/// `MiniDumpNormal` (exception, threads, stacks) is written.
+pub fn full_dump_requested(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1") | Some("true") | Some("yes") | Some("on")
+    )
 }
 
 /// Short name of common fatal exception codes.
@@ -115,9 +167,10 @@ mod win {
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE};
     use windows::Win32::System::Diagnostics::Debug::{
-        AddVectoredExceptionHandler, MiniDumpNormal, MiniDumpWriteDump, RtlCaptureStackBackTrace,
-        SetUnhandledExceptionFilter, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_EXECUTE_HANDLER,
-        EXCEPTION_POINTERS, MINIDUMP_EXCEPTION_INFORMATION,
+        AddVectoredExceptionHandler, MiniDumpNormal, MiniDumpWithFullMemory, MiniDumpWriteDump,
+        RtlCaptureStackBackTrace, SetUnhandledExceptionFilter, EXCEPTION_CONTINUE_SEARCH,
+        EXCEPTION_EXECUTE_HANDLER, EXCEPTION_POINTERS, MINIDUMP_EXCEPTION_INFORMATION,
+        MINIDUMP_TYPE,
     };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
@@ -130,6 +183,16 @@ mod win {
     };
 
     static IN_HANDLER: AtomicBool = AtomicBool::new(false);
+    /// Set as soon as one minidump for this crash was written.
+    static DUMP_TAKEN: AtomicBool = AtomicBool::new(false);
+
+    fn dump_type() -> MINIDUMP_TYPE {
+        if full_dump_requested(std::env::var("SAINTCLIP_FULL_DUMP").ok().as_deref()) {
+            MINIDUMP_TYPE(MiniDumpNormal.0 | MiniDumpWithFullMemory.0)
+        } else {
+            MiniDumpNormal
+        }
+    }
 
     fn capture_frames() -> Vec<usize> {
         let mut buf: [*mut core::ffi::c_void; 32] = [std::ptr::null_mut(); 32];
@@ -148,7 +211,15 @@ mod win {
         use std::os::windows::io::AsRawHandle;
         let dir = crash_dir();
         std::fs::create_dir_all(&dir)?;
-        let path = minidump_path(code, GetCurrentProcessId(), SystemTime::now());
+        let pid = GetCurrentProcessId();
+        let now = SystemTime::now();
+        let mut path = minidump_path(code, pid, now);
+        for attempt in 1..100 {
+            if !path.exists() {
+                break;
+            }
+            path = minidump_path_attempt(code, pid, now, attempt);
+        }
         let file = std::fs::File::create(&path)?;
         let hfile = HANDLE(file.as_raw_handle() as *mut core::ffi::c_void);
         let mei = MINIDUMP_EXCEPTION_INFORMATION {
@@ -158,9 +229,9 @@ mod win {
         };
         MiniDumpWriteDump(
             GetCurrentProcess(),
-            GetCurrentProcessId(),
+            pid,
             hfile,
-            MiniDumpNormal,
+            dump_type(),
             Some(std::ptr::addr_of!(mei)),
             None,
             None,
@@ -177,14 +248,31 @@ mod win {
             let rec = &*ptrs.ExceptionRecord;
             let code = rec.ExceptionCode.0 as u32;
             if is_fatal_code(code) {
+                let thread_id = GetCurrentThreadId();
                 let frames = capture_frames();
                 log::error(&format_exception_report(
                     "First-chance exception",
                     code,
                     rec.ExceptionAddress as usize,
-                    GetCurrentThreadId(),
+                    thread_id,
                     &frames,
                 ));
+                // Heap corruption and other fail-fast prone codes can end
+                // the process before the unhandled exception filter runs.
+                // Write the minidump right here, once per crash.
+                if should_dump_at_first_chance(code)
+                    && !DUMP_TAKEN.swap(true, Ordering::SeqCst)
+                {
+                    match write_minidump(info, code, thread_id) {
+                        Ok(path) => log::error(&format!(
+                            "Minidump written at first chance: {}",
+                            path.display()
+                        )),
+                        Err(e) => log::error(&format!(
+                            "Minidump could not be written at first chance: {e}"
+                        )),
+                    }
+                }
             }
         }
         IN_HANDLER.store(false, Ordering::SeqCst);
@@ -208,9 +296,20 @@ mod win {
                 thread_id,
                 &frames,
             ));
-            match write_minidump(info, code, thread_id) {
-                Ok(path) => log::info(&format!("Minidump written: {}", path.display())),
-                Err(e) => log::error(&format!("Minidump could not be written: {e}")),
+            // Every unhandled code gets a dump unless the vectored handler
+            // already wrote one for this crash.
+            if unhandled_code_is_handled(code)
+                && unhandled_needs_dump(DUMP_TAKEN.swap(true, Ordering::SeqCst))
+            {
+                match write_minidump(info, code, thread_id) {
+                    Ok(path) => log::error(&format!(
+                        "Minidump written: {}",
+                        path.display()
+                    )),
+                    Err(e) => log::error(&format!("Minidump could not be written: {e}")),
+                }
+            } else {
+                log::error("Minidump was already written at first chance.");
             }
         }
         IN_HANDLER.store(false, Ordering::SeqCst);
@@ -336,13 +435,56 @@ mod tests {
     }
 
     #[test]
-    fn minidump_goes_to_crashes_folder() {
+    fn minidump_goes_to_crashes_folder_for_every_fault_code() {
         let now = UNIX_EPOCH + std::time::Duration::from_secs(1_763_000_000);
-        let p = minidump_path(0xC0000005, 1234, now);
-        assert!(p.starts_with(crash_dir()), "{}", p.display());
-        let name = p.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(name.starts_with("crash_"), "{name}");
-        assert!(name.ends_with("_1234_C0000005.dmp"), "{name}");
+        for code in [0xC0000005u32, 0xC0000374, 0xC0000409, 0xC00000FD, 0xE0000001] {
+            let p = minidump_path(code, 1234, now);
+            assert!(p.starts_with(crash_dir()), "{}", p.display());
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(name.starts_with("crash_"), "{name}");
+            assert!(name.ends_with(&format!("_1234_{code:08X}.dmp")), "{name}");
+        }
+        let retry = minidump_path_attempt(0xC0000374, 1234, now, 2);
+        let name = retry.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.ends_with("_1234_C0000374_2.dmp"), "{name}");
+    }
+
+    #[test]
+    fn heap_corruption_gets_a_first_chance_dump_and_handler_covers_all_codes() {
+        // Heap corruption must write a dump before a possible fail-fast.
+        assert!(should_dump_at_first_chance(0xC0000374));
+        assert!(should_dump_at_first_chance(0xC0000409));
+        assert!(should_dump_at_first_chance(0xC00000FD));
+        // Normal stopped codes do not need a first-chance dump here.
+        assert!(!should_dump_at_first_chance(0x80000003));
+        // The unhandled filter handles every code, also unknown ones.
+        for code in [0xC0000374u32, 0xC0000005, 0xE06D7363, 0xDEADC0DE, 0x80000003] {
+            assert!(unhandled_code_is_handled(code));
+            let text = format_exception_report(
+                "Unhandled exception",
+                code,
+                0x1000,
+                7,
+                &[0x2000],
+            );
+            assert!(text.contains(&format!("0x{code:08X}")), "{text}");
+        }
+        let heap = format_exception_report(
+            "Unhandled exception",
+            0xC0000374,
+            0x1000,
+            7,
+            &[],
+        );
+        assert!(heap.contains("Heap corruption"), "{heap}");
+        // Only one dump per crash, even if first-chance and unhandled run.
+        assert!(unhandled_needs_dump(false));
+        assert!(!unhandled_needs_dump(true));
+        // Full-memory dumps only on request.
+        assert!(full_dump_requested(Some("1")));
+        assert!(full_dump_requested(Some(" true ")));
+        assert!(!full_dump_requested(None));
+        assert!(!full_dump_requested(Some("0")));
     }
 
     #[test]

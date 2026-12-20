@@ -7,13 +7,12 @@ pub(crate) use crate::log;
 pub use anyhow::{anyhow, bail, Context, Result};
 pub use std::path::PathBuf;
 pub use std::sync::atomic::{AtomicBool, Ordering};
-pub use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
+pub use std::sync::mpsc::{Sender, SyncSender, TrySendError};
 pub use std::sync::{Arc, Mutex};
 pub use std::thread::{self, JoinHandle};
 pub use std::time::Duration;
 pub use std::mem::ManuallyDrop;
-pub use windows::core::{factory, Interface, IInspectable};
-pub use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
+pub use windows::core::{factory, Interface};
 pub use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };

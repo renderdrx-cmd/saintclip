@@ -25,6 +25,7 @@ mod log;
 mod mp4;
 mod player;
 mod screenshot;
+mod state;
 mod storage;
 mod theme;
 mod thumbs;

@@ -12,7 +12,9 @@
 //! (Video bzw. Audio) neu gestartet.
 
 use crate::audio::{start_audio, AudioPipeline, AudioSourceState, AudioStats, VolumeControl};
-use crate::buffer::{should_release_fallback, EncodedSample, SampleRing};
+use crate::buffer::{
+    keep_switched_bridge, should_release_fallback, BridgeRings, EncodedSample, SampleRing,
+};
 use crate::capture::{monitor_size, spawn_capture_worker, ShotControl};
 use crate::clip::{assemble_clip, write_clip, write_long_clip, ClipInput};
 use crate::config::Config;
@@ -20,6 +22,7 @@ use crate::encoder::{
     spawn_audio_worker, spawn_video_worker, AvcConfig, RawAudioBlock, RawVideoFrame, VideoParams,
 };
 use crate::log;
+use crate::state::LongControl;
 use crate::storage;
 use crate::thumbs;
 use anyhow::{anyhow, bail, Context, Result};
@@ -484,10 +487,8 @@ impl ClipAudioMeasure {
 /// seconds after a profile switch so a clip saved right away has the full
 /// length instead of the few frames of the new encoder.
 struct ClipFallback {
-    ring: SampleRing,
-    /// Old audio ring with the same QPC time base as `ring`. It is moved here
-    /// (not copied) so bridge clips keep their sound.
-    audio_ring: SampleRing,
+    /// Old video and audio ring, owned together as one pair.
+    rings: BridgeRings,
     avc: AvcConfig,
     width: u32,
     height: u32,
@@ -495,7 +496,57 @@ struct ClipFallback {
 
 impl ClipFallback {
     fn covers(&self, seconds: u32) -> bool {
-        self.ring.covers_clip(seconds as i64 * 10_000_000)
+        self.rings
+            .pair()
+            .is_some_and(|(video, _)| video.covers_clip(seconds as i64 * 10_000_000))
+    }
+}
+
+/// Why the bridge rings are released. The log line is written by
+/// `release_bridge`, the only place that takes the fallback out.
+#[derive(Clone, Copy)]
+enum BridgeRelease {
+    /// The new ring covers the longest clip again.
+    NewRingFull,
+    /// A clip was saved from the old ring.
+    AfterBridgeSave,
+    /// A newer bridge ring replaces the old one.
+    Replaced,
+    /// A very fast second switch: the partly filled ring is dropped too.
+    RapidSwitch,
+    /// Capture, encoder or settings reset the bridge.
+    Reset(&'static str),
+}
+
+impl BridgeRelease {
+    fn log_line(self) -> String {
+        match self {
+            BridgeRelease::NewRingFull => {
+                "Previous ring buffer released; the new ring is full.".to_string()
+            }
+            BridgeRelease::AfterBridgeSave => {
+                "Previous ring buffer released after bridge save. The next clip has full length again once the new ring is full.".to_string()
+            }
+            BridgeRelease::Replaced => {
+                "Previous ring buffer released: replaced by a newer bridge ring.".to_string()
+            }
+            BridgeRelease::RapidSwitch => {
+                "Previous ring buffer released: rapid profile switch, both old rings are dropped and the new ring starts fresh.".to_string()
+            }
+            BridgeRelease::Reset(what) => {
+                format!("Previous ring buffer released: {what}.")
+            }
+        }
+    }
+}
+
+/// The single owner action for the bridge rings: takes the fallback out,
+/// drops the old video and audio ring (no copy, no third buffer) and logs the
+/// release exactly once. A second call does nothing and logs nothing.
+fn release_bridge(fallback: &mut Option<ClipFallback>, reason: BridgeRelease) {
+    if let Some(old) = fallback.take() {
+        drop(old);
+        log::info(&reason.log_line());
     }
 }
 
@@ -536,6 +587,8 @@ fn run_engine(
     let mut video: Option<VideoPipeline> = None;
     let mut audio: Option<AudioState> = None;
     let mut long: Option<LongRec> = None;
+    let mut long_control = LongControl::default();
+    let mut pending_bookmark = false;
     let mut long_gen: u32 = 100_000;
     let mut last_game: Option<String> = None;
     let mut next_game_check = Instant::now() + Duration::from_secs(5);
@@ -633,8 +686,8 @@ fn run_engine(
     // --- Event loop ---
     loop {
         // The bridge rings are only needed until the new ring holds a full
-        // clip. Free them right away instead of keeping old video and audio
-        // packets in memory.
+        // clip. This is the only place that releases them when the new ring
+        // is full; the fallback slot is freed right away, no copy stays.
         if fallback.is_some()
             && video.is_some()
             && avc.is_some()
@@ -643,8 +696,7 @@ fn run_engine(
                 video_ring.covers_clip(config.max_clip_seconds() as i64 * 10_000_000),
             )
         {
-            fallback = None;
-            log::info("Previous ring buffer released; the new ring is full.");
+            release_bridge(&mut fallback, BridgeRelease::NewRingFull);
         }
         // Game detection: at most every 5 s, inside the existing engine thread
         // (no extra timer or thread). Used for "Only in games" and per-game rules.
@@ -696,6 +748,7 @@ fn run_engine(
                     "off" => {
                         if rule_session {
                             if let Some(l) = long.take() {
+                                long_control.reset();
                                 finalize_long(l, &config, status);
                             }
                             rule_session = false;
@@ -711,7 +764,10 @@ fn run_engine(
                             video_ring.clear();
                             audio_ring.clear();
                             avc = None;
-                            fallback = None;
+                            release_bridge(
+                                &mut fallback,
+                                BridgeRelease::Reset("capture paused"),
+                            );
                             paused = true;
                             set_status(status, |s| {
                                 s.state = "Paused".to_string();
@@ -724,7 +780,16 @@ fn run_engine(
                         }
                     }
                     "session" => {
-                        if long.is_none() {
+                        if long.is_none() && long_control.begin() {
+                            // State first: the recording counts as running
+                            // before the pipelines start, so a Bookmark right
+                            // after the start is accepted.
+                            set_status(status, |s| {
+                                s.state = "Starting ...".to_string();
+                                s.long_recording = true;
+                                s.message = "Game session recording ...".to_string();
+                                s.error = None;
+                            });
                             if let Some(v) = video.take() {
                                 v.stop();
                             }
@@ -734,7 +799,10 @@ fn run_engine(
                             video_ring.clear();
                             audio_ring.clear();
                             avc = None;
-                            fallback = None;
+                            release_bridge(
+                                &mut fallback,
+                                BridgeRelease::Reset("long recording started"),
+                            );
                             long_gen = long_gen.wrapping_add(2).max(1);
                             let l_vg = long_gen;
                             let l_ag = long_gen.wrapping_add(1).max(1);
@@ -767,19 +835,22 @@ fn run_engine(
                                         video_gen: l_vg,
                                         audio_gen_id: l_ag,
                                     });
+                                    long_control.activate();
+                                    if let Some(l) = long.as_mut() {
+                                        if pending_bookmark {
+                                            pending_bookmark = false;
+                                            add_bookmark(l, status);
+                                        }
+                                    }
                                     rule_session = true;
                                     paused = false;
-                                    set_status(status, |s| {
-                                        s.state = "Starting ...".to_string();
-                                        s.long_recording = true;
-                                        s.message = "Game session recording ...".to_string();
-                                        s.error = None;
-                                    });
                                 }
                                 Err(e) => {
+                                    long_control.reset();
                                     let msg = format!("Session recording could not start: {e:#}");
                                     log::error(&msg);
                                     set_status(status, |s| {
+                                        s.long_recording = false;
                                         s.last_kind = "error".to_string();
                                         s.error = Some(msg.clone());
                                         s.message = msg;
@@ -791,6 +862,7 @@ fn run_engine(
                     _ => {
                         if rule_session {
                             if let Some(l) = long.take() {
+                                long_control.reset();
                                 finalize_long(l, &config, status);
                             }
                             rule_session = false;
@@ -805,7 +877,10 @@ fn run_engine(
                             video_ring.clear();
                             audio_ring.clear();
                             avc = None;
-                            fallback = None;
+                            release_bridge(
+                                &mut fallback,
+                                BridgeRelease::Reset("capture restarted"),
+                            );
                             video_gen = video_gen.wrapping_add(1).max(1);
                             match VideoPipeline::start(&eff, tx.clone(), video_gen, shot.clone()) {
                                 Ok(v) => {
@@ -870,22 +945,23 @@ fn run_engine(
                 if fallback_ready {
                     pending_saves.pop_front();
                     if let Some(f) = fallback.as_ref() {
-                        handle_save(
-                            &config,
-                            &f.ring,
-                            &f.audio_ring,
-                            Some(&f.avc),
-                            f.width,
-                            f.height,
-                            audio.as_ref(),
-                            status,
-                            secs,
-                            &shot,
-                        );
+                        if let Some((ring, audio_ring)) = f.rings.pair() {
+                            handle_save(
+                                &config,
+                                ring,
+                                audio_ring,
+                                Some(&f.avc),
+                                f.width,
+                                f.height,
+                                audio.as_ref(),
+                                status,
+                                secs,
+                                &shot,
+                            );
+                        }
                     }
                     if should_release_fallback(true, false) {
-                        fallback = None;
-                        log::info("Previous ring buffer released after bridge save.");
+                        release_bridge(&mut fallback, BridgeRelease::AfterBridgeSave);
                     }
                 } else if primary_ready {
                     pending_saves.pop_front();
@@ -977,13 +1053,19 @@ fn run_engine(
                 }
                 if reset {
                     video_ring.clear();
-                    fallback = None;
+                    release_bridge(
+                        &mut fallback,
+                        BridgeRelease::Reset("encoder restarted"),
+                    );
                     avc = None;
                 } else if let Some(new_cfg) = &cfg {
                     if avc.as_ref().is_some_and(|old| old != new_cfg) {
                         // SPS/PPS haben sich geaendert: alte Pakete passen nicht mehr.
                         video_ring.clear();
-                        fallback = None;
+                        release_bridge(
+                            &mut fallback,
+                            BridgeRelease::Reset("sequence header changed"),
+                        );
                         avc = None;
                     }
                 }
@@ -1011,14 +1093,8 @@ fn run_engine(
                     continue;
                 }
                 video_ring.push(sample);
-                if fallback.is_some()
-                    && avc.is_some()
-                    && video_ring.covers_clip(config.max_clip_seconds() as i64 * 10_000_000)
-                {
-                    // The new encoder has a full buffer again: the frozen old
-                    // ring is no longer needed.
-                    fallback = None;
-                }
+                // The bridge rings are released at the top of the event loop
+                // by the one owner action (release_bridge), never here.
                 update_buffer_status(status, &video_ring, &audio_ring);
             }
             EngineEvent::AudioPacket { generation, sample } => {
@@ -1039,6 +1115,7 @@ fn run_engine(
                     if is_long {
                         log::error(&format!("Long recording: encoder error: {message}"));
                         if let Some(l) = long.take() {
+                            long_control.reset();
                             finalize_long(l, &config, status);
                         }
                     }
@@ -1134,23 +1211,24 @@ fn run_engine(
                         }
                     } else if fallback_ready {
                         if let Some(f) = fallback.as_ref() {
-                            log::info("Using the previous ring buffer to keep the full clip length");
-                            handle_save(
-                                &config,
-                                &f.ring,
-                                &f.audio_ring,
-                                Some(&f.avc),
-                                f.width,
-                                f.height,
-                                audio.as_ref(),
-                                status,
-                                secs,
-                                &shot,
-                            );
+                            if let Some((ring, audio_ring)) = f.rings.pair() {
+                                log::info("Using the previous ring buffer to keep the full clip length");
+                                handle_save(
+                                    &config,
+                                    ring,
+                                    audio_ring,
+                                    Some(&f.avc),
+                                    f.width,
+                                    f.height,
+                                    audio.as_ref(),
+                                    status,
+                                    secs,
+                                    &shot,
+                                );
+                            }
                         }
                         if should_release_fallback(true, false) {
-                            fallback = None;
-                            log::info("Previous ring buffer released after bridge save.");
+                            release_bridge(&mut fallback, BridgeRelease::AfterBridgeSave);
                         }
                     } else if let Some(v) = video.as_ref() {
                         let ready = avc.is_some()
@@ -1224,9 +1302,17 @@ fn run_engine(
             }
             EngineEvent::LongToggle => {
                 if let Some(l) = long.take() {
+                    long_control.reset();
                     log::info("Stopping long recording ...");
                     finalize_long(l, &config, status);
-                } else {
+                } else if long_control.begin() {
+                    // State first: the long recording counts as running before
+                    // the pipelines start, so a fast Bookmark is accepted.
+                    set_status(status, |s| {
+                        s.long_recording = true;
+                        s.message = "Long recording starting ...".to_string();
+                        s.error = None;
+                    });
                     long_gen = long_gen.wrapping_add(2).max(1);
                     let l_vg = long_gen;
                     let l_ag = long_gen.wrapping_add(1).max(1);
@@ -1259,6 +1345,13 @@ fn run_engine(
                                 video_gen: l_vg,
                                 audio_gen_id: l_ag,
                             });
+                            long_control.activate();
+                            if let Some(l) = long.as_mut() {
+                                if pending_bookmark {
+                                    pending_bookmark = false;
+                                    add_bookmark(l, status);
+                                }
+                            }
                             set_status(status, |s| {
                                 s.long_recording = true;
                                 s.message = "Long recording running ...".to_string();
@@ -1266,9 +1359,11 @@ fn run_engine(
                             });
                         }
                         Err(e) => {
+                            long_control.reset();
                             let msg = format!("Long recording could not start: {e:#}");
                             log::error(&msg);
                             set_status(status, |s| {
+                                s.long_recording = false;
                                 s.message = msg.clone();
                                 s.error = Some(msg);
                             });
@@ -1277,16 +1372,17 @@ fn run_engine(
                 }
             }
             EngineEvent::Bookmark => {
-                if let Some(l) = long.as_mut() {
-                    let secs = l.elapsed_secs();
-                    l.marks.push(secs);
-                    let n = l.marks.len();
-                    log::info(&format!("Bookmark set: {} (mark {n})", fmt_mark(secs)));
-                    set_status(status, |s| {
-                        s.message = format!("Bookmark {n} set at {}", fmt_mark(secs));
-                        s.last_kind = "bookmark".to_string();
-                        s.last_event = s.last_event.wrapping_add(1);
-                    });
+                if long_control.accepts_bookmark() {
+                    if let Some(l) = long.as_mut() {
+                        add_bookmark(l, status);
+                    } else {
+                        // State says "starting" (pipelines are being created).
+                        // Keep the mark and set it once the recording runs.
+                        pending_bookmark = true;
+                        set_status(status, |s| {
+                            s.message = "Bookmark noted; long recording is starting.".to_string();
+                        });
+                    }
                 } else {
                     set_status(status, |s| {
                         s.message = "Bookmark works only during a long recording".to_string();
@@ -1309,7 +1405,10 @@ fn run_engine(
                     video_ring.clear();
                     audio_ring.clear();
                     avc = None;
-                    fallback = None;
+                    release_bridge(
+                        &mut fallback,
+                        BridgeRelease::Reset("recording paused by hotkey"),
+                    );
                     paused = true;
                     set_status(status, |s| {
                         s.state = "Paused".to_string();
@@ -1323,7 +1422,10 @@ fn run_engine(
                     video_ring.clear();
                     audio_ring.clear();
                     avc = None;
-                    fallback = None;
+                    release_bridge(
+                        &mut fallback,
+                        BridgeRelease::Reset("recording resumed by hotkey"),
+                    );
                     video_gen = video_gen.wrapping_add(1).max(1);
                     match VideoPipeline::start(&config, tx.clone(), video_gen, shot.clone()) {
                         Ok(v) => {
@@ -1405,6 +1507,7 @@ fn run_engine(
                 if long.is_some() && (video_changed || audio_changed) {
                     log::info("Long recording is stopped and saved because settings changed ...");
                     if let Some(l) = long.take() {
+                        long_control.reset();
                         finalize_long(l, &config, status);
                     }
                 }
@@ -1430,25 +1533,36 @@ fn run_engine(
                             let fresh_video = SampleRing::new(config.video_retention_100ns());
                             let old_video = std::mem::replace(&mut video_ring, fresh_video);
                             // Keep a full earlier buffer if this one is only
-                            // partly filled (rapid profile switches).
-                            let keep = fallback.is_none()
-                                || old_video.covers_clip(config.clip_seconds as i64 * 10_000_000);
+                            // partly filled (rapid profile switches). At most
+                            // one old ring pair is alive at any time.
+                            let keep = keep_switched_bridge(
+                                fallback.is_some(),
+                                old_video.covers_clip(config.clip_seconds as i64 * 10_000_000),
+                            );
                             if keep {
+                                if fallback.is_some() {
+                                    release_bridge(&mut fallback, BridgeRelease::Replaced);
+                                }
                                 let fresh_audio =
                                     SampleRing::new(config.audio_retention_100ns());
                                 let old_audio =
                                     std::mem::replace(&mut audio_ring, fresh_audio);
+                                let mut rings = BridgeRings::new();
+                                let _ = rings.install(old_video, old_audio);
                                 fallback = Some(ClipFallback {
-                                    ring: old_video,
-                                    audio_ring: old_audio,
+                                    rings,
                                     avc: old_avc,
                                     width: w,
                                     height: h,
                                 });
                             } else {
-                                // Drop both old rings and start with fresh ones;
-                                // no old packets stay allocated.
+                                // Drop both old rings and the older fallback,
+                                // and start with fresh rings; no stale ring
+                                // stays allocated.
                                 drop(old_video);
+                                if fallback.is_some() {
+                                    release_bridge(&mut fallback, BridgeRelease::RapidSwitch);
+                                }
                                 let fresh_audio =
                                     SampleRing::new(config.audio_retention_100ns());
                                 drop(std::mem::replace(&mut audio_ring, fresh_audio));
@@ -1456,9 +1570,17 @@ fn run_engine(
                             apply_buffer_limits(&mut video_ring, &mut audio_ring, &config);
                         } else {
                             video_ring.clear();
+                            release_bridge(
+                                &mut fallback,
+                                BridgeRelease::Reset("capture restarted"),
+                            );
                         }
                     } else {
                         video_ring.clear();
+                        release_bridge(
+                            &mut fallback,
+                            BridgeRelease::Reset("encoder not ready for a bridge ring"),
+                        );
                     }
                     if let Some(v) = video.take() {
                         v.stop();
@@ -1535,7 +1657,10 @@ fn run_engine(
                                 video_ring.clear();
                                 audio_ring.clear();
                                 avc = None;
-                                fallback = None;
+                                release_bridge(
+                                    &mut fallback,
+                                    BridgeRelease::Reset("capture resumed"),
+                                );
                                 video_gen = video_gen.wrapping_add(1).max(1);
                                 match VideoPipeline::start(&config, tx.clone(), video_gen, shot.clone()) {
                                     Ok(v) => {
@@ -1639,6 +1764,19 @@ fn fmt_mark(secs: f64) -> String {
     let m = ((t % 3600.0) / 60.0) as u64;
     let s = t % 60.0;
     format!("{h:02}:{m:02}:{s:04.1}")
+}
+
+/// Adds one bookmark to the running long recording.
+fn add_bookmark(l: &mut LongRec, status: &SharedStatus) {
+    let secs = l.elapsed_secs();
+    l.marks.push(secs);
+    let n = l.marks.len();
+    log::info(&format!("Bookmark set: {} (mark {n})", fmt_mark(secs)));
+    set_status(status, |s| {
+        s.message = format!("Bookmark {n} set at {}", fmt_mark(secs));
+        s.last_kind = "bookmark".to_string();
+        s.last_event = s.last_event.wrapping_add(1);
+    });
 }
 
 /// Beendet die lange Aufnahme, schreibt die MP4 und die Marken-Datei daneben.

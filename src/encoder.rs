@@ -83,6 +83,39 @@ impl std::fmt::Debug for MftCandidate {
     }
 }
 
+/// Release guard for an object created with `IMFActivate::ActivateObject`.
+/// Media Foundation requires `ShutdownObject` before the activation object and
+/// the transform are released; otherwise hardware encoder sessions keep
+/// their worker threads and GPU memory alive. If setup fails early, the guard
+/// calls `ShutdownObject` on drop.
+struct ActivateGuard {
+    activate: IMFActivate,
+    armed: bool,
+}
+
+impl ActivateGuard {
+    fn new(activate: &IMFActivate) -> Self {
+        Self {
+            activate: activate.clone(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ActivateGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            unsafe {
+                let _ = self.activate.ShutdownObject();
+            }
+        }
+    }
+}
+
 fn wide_to_string(buf: &[u16]) -> String {
     let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end])
@@ -287,6 +320,10 @@ pub struct VideoEncoder {
     hardware: bool,
     transform: IMFTransform,
     events: Option<IMFMediaEventGenerator>,
+    /// Activation object that created `transform`; `ShutdownObject` runs
+    /// before the transform is released.
+    activate: IMFActivate,
+    shutdown_done: bool,
     is_async: bool,
     output_provided_by_mft: bool,
     output_cb_size: u32,
@@ -302,6 +339,7 @@ pub struct VideoEncoder {
 impl VideoEncoder {
     fn open(activate: &IMFActivate, name: &str, hardware: bool, params: &VideoParams) -> Result<Self> {
         let transform: IMFTransform = unsafe { activate.ActivateObject()? };
+        let mut guard = ActivateGuard::new(activate);
         let attrs = unsafe { transform.GetAttributes()? };
         let is_async = unsafe { attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) } != 0;
         if is_async {
@@ -382,6 +420,8 @@ impl VideoEncoder {
             hardware,
             transform,
             events,
+            activate: activate.clone(),
+            shutdown_done: false,
             is_async,
             output_provided_by_mft,
             output_cb_size: out_info.cbSize,
@@ -393,6 +433,7 @@ impl VideoEncoder {
             frame_duration,
         };
         enc.refresh_sequence_header();
+        guard.disarm();
         Ok(enc)
     }
 
@@ -637,12 +678,36 @@ impl VideoEncoder {
         Ok(())
     }
 
+    /// Stops the transform and releases the hardware session. Idempotent;
+    /// also runs on drop so no error path can leak an encoder session.
     fn shutdown(&mut self) {
+        if self.shutdown_done {
+            return;
+        }
+        self.shutdown_done = true;
         unsafe {
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-            let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
         }
+        // Drop all queued MFT events before shutdown.
+        if let Some(events) = self.events.as_ref() {
+            for _ in 0..128 {
+                match unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                    Ok(ev) => drop(ev),
+                    Err(_) => break,
+                }
+            }
+        }
+        unsafe {
+            let _ = self.activate.ShutdownObject();
+        }
+    }
+}
+
+impl Drop for VideoEncoder {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -690,6 +755,7 @@ fn video_worker_main(
             generation,
             message: "No H.264 encoder (Media Foundation) found.".into(),
         });
+        unsafe { CoUninitialize() }
         return;
     }
     log::info(&format!(
@@ -735,6 +801,8 @@ fn video_worker_main(
             generation,
             message: format!("No video encoder can be started. Last error: {last_error}"),
         });
+        drop(candidates);
+        unsafe { CoUninitialize() }
         return;
     };
 
@@ -815,9 +883,9 @@ fn video_worker_main(
             ));
 
             // Restart with the next candidate (usually the software fallback).
-            enc.shutdown();
             outputs.clear();
             pending.clear();
+            enc.shutdown();
             last_accepted_pts = None;
 
             let mut reopened: Option<VideoEncoder> = None;
@@ -916,14 +984,14 @@ fn video_worker_main(
         }
     }
 
-    enc.shutdown();
-    // Release every COM/Media Foundation object before CoUninitialize.
+    // Release samples and the encoder session before CoUninitialize.
     // Releasing the MFT after CoUninitialize leaks encoder session threads
     // and memory (or crashes in an unloaded in-proc server).
-    drop(enc);
-    drop(candidates);
     drop(pending);
     drop(outputs);
+    enc.shutdown();
+    drop(enc);
+    drop(candidates);
     log::info("Video encoder stopped.");
     unsafe { CoUninitialize() }
 }
@@ -934,12 +1002,20 @@ fn video_worker_main(
 
 pub struct AacEncoder {
     transform: IMFTransform,
+    activate: IMFActivate,
+    shutdown_done: bool,
     label: String,
     bitrate_bps: u32,
     output_provided_by_mft: bool,
     output_cb_size: u32,
     pending_pts: VecDeque<(i64, i64)>,
     last_out_pts: Option<i64>,
+}
+
+impl Drop for AacEncoder {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 impl AacEncoder {
@@ -1003,6 +1079,7 @@ impl AacEncoder {
 
     fn open_activate(activate: &IMFActivate, name: &str, bitrate_bps: u32) -> Result<Self> {
         let transform: IMFTransform = unsafe { activate.ActivateObject()? };
+        let mut guard = ActivateGuard::new(activate);
         let bitrate_bps = bitrate_bps.clamp(96_000, 256_000);
 
         // 1. Set the PCM input first (16 bit, 48 kHz, stereo).
@@ -1113,15 +1190,34 @@ impl AacEncoder {
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
         }
 
-        Ok(Self {
+        let enc = Self {
             transform,
+            activate: activate.clone(),
+            shutdown_done: false,
             label: name.to_string(),
             output_provided_by_mft,
             output_cb_size: out_info.cbSize,
             pending_pts: VecDeque::new(),
             last_out_pts: None,
             bitrate_bps,
-        })
+        };
+        guard.disarm();
+        Ok(enc)
+    }
+
+    /// Stops the transform and releases the activation object. Idempotent;
+    /// also runs on drop so no error path can leak the encoder session.
+    fn shutdown(&mut self) {
+        if self.shutdown_done {
+            return;
+        }
+        self.shutdown_done = true;
+        unsafe {
+            let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            let _ = self.activate.ShutdownObject();
+        }
     }
 
     fn read_user_data(media_type: &IMFMediaType) -> Vec<u8> {
@@ -1271,6 +1367,7 @@ fn audio_worker_main(
                         generation,
                         message: format!("AAC encoder not available: {e:#}"),
                     });
+                    unsafe { CoUninitialize() }
                     return;
                 }
             };
@@ -1278,7 +1375,7 @@ fn audio_worker_main(
             let mut peaks: VecDeque<(f32, f32)> = VecDeque::new();
             let mut encoded_frames: u64 = 0;
             let mut logged_first = false;
-            while let Ok(block) = rx.recv() {
+            'audio: while let Ok(block) = rx.recv() {
                 let expected = AAC_FRAME_SAMPLES * AAC_CHANNELS as usize;
                 if block.pcm.len() != expected {
                     continue; // Mixer always delivers exactly 1024 frames.
@@ -1315,7 +1412,7 @@ fn audio_worker_main(
                                 .send(EngineEvent::AudioPacket { generation, sample })
                                 .is_err()
                             {
-                                return;
+                                break 'audio;
                             }
                         }
                     }
@@ -1324,7 +1421,7 @@ fn audio_worker_main(
                             generation,
                             message: format!("AAC encoder error: {e:#}"),
                         });
-                        return;
+                        break 'audio;
                     }
                 }
             }
@@ -1333,6 +1430,7 @@ fn audio_worker_main(
                 enc.label
             ));
             // Release the MFT before CoUninitialize (see video worker).
+            enc.shutdown();
             drop(enc);
             unsafe { CoUninitialize() }
 }
