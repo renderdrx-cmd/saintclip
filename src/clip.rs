@@ -117,6 +117,8 @@ mod tests {
             duration: 333_333,
             data,
             keyframe: key,
+            audio_system_peak: 0.0,
+            audio_mic_peak: 0.0,
         }
     }
 

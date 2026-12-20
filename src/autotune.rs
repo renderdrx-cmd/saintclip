@@ -565,7 +565,9 @@ mod tests {
         assert_eq!(p.quality.fps, 60);
         assert_eq!(p.quality.quality, "high");
         assert_eq!(p.quality.bitrate_kbps, 21_000);
-        assert_eq!(p.balanced.resolution, "source");
+        // Integrated GPU without dedicated VRAM keeps Balanced at 1080p,
+        // while Quality always uses the source resolution.
+        assert_eq!(p.balanced.resolution, "1080p");
         assert_eq!(p.balanced.fps, 60);
         assert_eq!(p.balanced.quality, "medium");
         assert_eq!(p.balanced.bitrate_kbps, 10_500);

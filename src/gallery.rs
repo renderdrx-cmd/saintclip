@@ -289,6 +289,8 @@ mod tests {
                 duration: 1_000_000,
                 data: vec![0, 0, 0, 2, 0x65, 0x01],
                 keyframe: i % 10 == 0,
+                audio_system_peak: 0.0,
+                audio_mic_peak: 0.0,
             })
             .collect();
         let mp4 = build_mp4(

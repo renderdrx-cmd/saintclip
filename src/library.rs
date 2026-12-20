@@ -27,6 +27,8 @@ pub struct ClipMeta {
     pub tags: Vec<String>,
     /// File size in bytes at import time, used as extra duplicate hint.
     pub size_bytes: u64,
+    /// True when the saved clip has no audible signal (silent AAC track).
+    pub no_audio: bool,
 }
 
 impl Default for ClipMeta {
@@ -37,6 +39,7 @@ impl Default for ClipMeta {
             albums: Vec::new(),
             tags: Vec::new(),
             size_bytes: 0,
+            no_audio: false,
         }
     }
 }
@@ -441,7 +444,29 @@ impl Library {
             albums: clean_albums,
             tags: clean_tags,
             size_bytes,
+            no_audio: false,
         });
+    }
+
+    /// True when the clip was saved without audible signal.
+    pub fn has_no_audio(&self, path: &Path) -> bool {
+        self.clip(path).map(|c| c.no_audio).unwrap_or(false)
+    }
+
+    /// Marks a saved clip as "no audio" (or clears the mark). Creates a
+    /// metadata entry only when the mark is set.
+    pub fn set_no_audio(&mut self, path: &Path, no_audio: bool) {
+        if let Some(existing) = self.clip_mut(path) {
+            existing.no_audio = no_audio;
+            return;
+        }
+        if !no_audio {
+            return;
+        }
+        self.add_clip(path, false, &[], &[], 0);
+        if let Some(existing) = self.clip_mut(path) {
+            existing.no_audio = true;
+        }
     }
 
     pub fn tags_for(&self, path: &Path) -> &[String] {
@@ -464,7 +489,11 @@ impl Library {
         let clean = clean_tag_list(tags);
         if let Some(existing) = self.clip_mut(path) {
             existing.tags = clean;
-            if !existing.imported && existing.albums.is_empty() && existing.tags.is_empty() {
+            if !existing.imported
+                && !existing.no_audio
+                && existing.albums.is_empty()
+                && existing.tags.is_empty()
+            {
                 let key = path_key(path);
                 self.clips.retain(|c| path_key_str(&c.path) != key);
             }
@@ -493,7 +522,11 @@ impl Library {
     pub fn remove_clip_from_album(&mut self, path: &Path, album: &str) {
         if let Some(existing) = self.clip_mut(path) {
             existing.albums.retain(|a| !same_name(a, album));
-            if !existing.imported && existing.albums.is_empty() && existing.tags.is_empty() {
+            if !existing.imported
+                && !existing.no_audio
+                && existing.albums.is_empty()
+                && existing.tags.is_empty()
+            {
                 let key = path_key(path);
                 self.clips.retain(|c| path_key_str(&c.path) != key);
             }

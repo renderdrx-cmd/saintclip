@@ -1395,6 +1395,31 @@ impl Renderer {
                 s,
             )?;
         }
+        // "no audio" chip at top left when the saved clip has no signal.
+        if !is_photo && !clip.missing && app.library.has_no_audio(&clip.path) {
+            let label = "no audio";
+            let w = px(12.0) + label.chars().count() as f32 * px(5.6);
+            let r = Rect::new(
+                card.thumb.x + px(7.0),
+                card.thumb.y + px(7.0),
+                w,
+                px(18.0),
+            );
+            self.fill_round(r, 5.0 * s, 0x000000, 0.62)?;
+            self.text(
+                label,
+                r,
+                9.5,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                0xe9e9e9,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+                true,
+                s,
+            )?;
+        }
+
         // Duration / type chip at bottom right of the thumbnail.
         let chip_label = if clip.missing {
             "missing".to_string()

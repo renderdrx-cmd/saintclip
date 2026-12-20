@@ -3505,6 +3505,12 @@ impl App {
             self.last_clip_count = st.clip_count;
             changed = true;
             self.notice = None;
+            if matches!(st.last_kind.as_str(), "clip" | "long") {
+                if let Some(path) = &st.last_clip {
+                    self.library.set_no_audio(path, st.last_no_audio);
+                    self.save_library();
+                }
+            }
             self.reload_gallery();
             if self.config.sound_alerts && st.last_kind != "error" {
                 play_alert();

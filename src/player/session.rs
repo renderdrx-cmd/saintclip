@@ -121,7 +121,7 @@ pub fn worker_main(
         },
         None => None,
     };
-    let has_audio = pcm.is_some() && wave.is_some();
+    let has_audio = pcm.as_ref().is_some_and(|p| p.has_signal) && wave.is_some();
 
     let mut worker = Worker {
         path,

@@ -14,7 +14,7 @@ use crate::log;
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -271,56 +271,22 @@ fn app_gain(list: &[(String, f32)], name: &str) -> f32 {
         .unwrap_or(1.0)
 }
 
-/// Measurements for diagnostics: are audio blocks flowing, and is there signal in them?
-/// This tells the log whether system sound and microphone are really in the track.
+/// Live diagnostics for the UI microphone meter.
 #[derive(Default)]
 pub struct AudioStats {
-    pub mixed_blocks: AtomicU64,
-    pub system_signal_blocks: AtomicU64,
-    pub mic_signal_blocks: AtomicU64,
-    system_peak_bits: AtomicU32,
-    mic_peak_bits: AtomicU32,
     /// Short-lived microphone level (0.0..1.0) for the live meter in the UI.
     mic_level_bits: AtomicU32,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct AudioStatsSnapshot {
-    pub mixed_blocks: u64,
-    pub system_signal_blocks: u64,
-    pub mic_signal_blocks: u64,
-    pub system_peak: f32,
-    pub mic_peak: f32,
     /// Current microphone level with decay (0.0..1.0).
     pub mic_level: f32,
 }
 
 impl AudioStats {
-    fn raise_peak(slot: &AtomicU32, value: f32) {
-        let mut cur = slot.load(Ordering::Relaxed);
-        loop {
-            if value <= f32::from_bits(cur) {
-                break;
-            }
-            match slot.compare_exchange_weak(
-                cur,
-                value.to_bits(),
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(v) => cur = v,
-            }
-        }
-    }
-
     pub fn snapshot(&self) -> AudioStatsSnapshot {
         AudioStatsSnapshot {
-            mixed_blocks: self.mixed_blocks.load(Ordering::Relaxed),
-            system_signal_blocks: self.system_signal_blocks.load(Ordering::Relaxed),
-            mic_signal_blocks: self.mic_signal_blocks.load(Ordering::Relaxed),
-            system_peak: f32::from_bits(self.system_peak_bits.load(Ordering::Relaxed)),
-            mic_peak: f32::from_bits(self.mic_peak_bits.load(Ordering::Relaxed)),
             mic_level: f32::from_bits(self.mic_level_bits.load(Ordering::Relaxed)),
         }
     }
@@ -840,6 +806,7 @@ fn loopback_thread(
     initial_error: Option<String>,
     tx: SyncSender<MixerInput>,
     stop: Arc<AtomicBool>,
+    state: Arc<AudioSourceState>,
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -860,12 +827,14 @@ fn loopback_thread(
                     c.format.bits,
                     if c.format.is_float { ", float" } else { "" }
                 ));
+                state.set(true, Some(&c.name));
                 stream = Some(c);
             }
             Err(e) => start_error = Some(audio_error_text(&e)),
         }
     }
     if let Some(err) = start_error {
+        state.set(false, None);
         let now_ms = started.elapsed().as_millis() as u64;
         let _ = retry.on_lost(now_ms);
         log::warn(&format!("System sound unavailable: {err}. Retrying."));
@@ -926,6 +895,7 @@ fn loopback_thread(
                     let _ = c.client.Stop();
                 }
             }
+            state.set(false, None);
             let now_ms = started.elapsed().as_millis() as u64;
             if fresh {
                 // Reopen worked, but the stream failed again at once. Stay in
@@ -950,6 +920,7 @@ fn loopback_thread(
         if stream.is_none() && Instant::now() >= next_retry {
             match reopen_loopback_started() {
                 Ok(c) => {
+                    state.set(true, Some(&c.name));
                     stream = Some(c);
                     fresh = true;
                     fresh_reads = 0;
@@ -985,6 +956,7 @@ fn loopback_thread(
         }
         thread::sleep(Duration::from_millis(3));
     }
+    state.set(false, None);
     if let Some(c) = stream.as_ref() {
         unsafe {
             let _ = c.client.Stop();
@@ -1003,6 +975,7 @@ fn microphone_thread(
     request: String,
     tx: SyncSender<MixerInput>,
     stop: Arc<AtomicBool>,
+    state: Arc<AudioSourceState>,
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -1023,12 +996,14 @@ fn microphone_thread(
                     c.format.bits,
                     if c.format.is_float { ", float" } else { "" }
                 ));
+                state.set(true, Some(&c.name));
                 stream = Some(c);
             }
             Err(e) => start_error = Some(audio_error_text(&e)),
         }
     }
     if let Some(err) = start_error {
+        state.set(false, None);
         let now_ms = started.elapsed().as_millis() as u64;
         let _ = retry.on_lost(now_ms);
         log::warn(&format!("Microphone unavailable: {err}. Retrying."));
@@ -1077,6 +1052,7 @@ fn microphone_thread(
                     let _ = c.client.Stop();
                 }
             }
+            state.set(false, None);
             let now_ms = started.elapsed().as_millis() as u64;
             if fresh {
                 fresh = false;
@@ -1099,6 +1075,7 @@ fn microphone_thread(
         if stream.is_none() && Instant::now() >= next_retry {
             match reopen_microphone_started(&request) {
                 Ok(c) => {
+                    state.set(true, Some(&c.name));
                     stream = Some(c);
                     fresh = true;
                     fresh_reads = 0;
@@ -1116,6 +1093,7 @@ fn microphone_thread(
         }
         thread::sleep(Duration::from_millis(5));
     }
+    state.set(false, None);
     if let Some(c) = stream.as_ref() {
         unsafe {
             let _ = c.client.Stop();
@@ -1319,18 +1297,16 @@ fn mixer_thread(
                 let v = (s + m).clamp(-1.0, 1.0);
                 pcm.push((v * 32767.0).round() as i16);
             }
-            // Diagnostics: are blocks flowing, and is there signal in system sound/microphone?
-            stats.mixed_blocks.fetch_add(1, Ordering::Relaxed);
-            if sys_peak > 0.001 {
-                stats.system_signal_blocks.fetch_add(1, Ordering::Relaxed);
-            }
-            if mic_peak > 0.0005 {
-                stats.mic_signal_blocks.fetch_add(1, Ordering::Relaxed);
-            }
-            AudioStats::raise_peak(&stats.system_peak_bits, sys_peak);
-            AudioStats::raise_peak(&stats.mic_peak_bits, mic_peak);
             AudioStats::set_level(&stats.mic_level_bits, mic_peak);
-            if pcm_tx.send(RawAudioBlock { pts, pcm }).is_err() {
+            if pcm_tx
+                .send(RawAudioBlock {
+                    pts,
+                    pcm,
+                    system_peak: sys_peak,
+                    mic_peak,
+                })
+                .is_err()
+            {
                 return; // audio encoder stopped
             }
         }
@@ -1357,16 +1333,52 @@ fn mixer_thread(
     log::info("Audio mixer stopped.");
 }
 
+/// Live state of one capture source. The capture thread updates it when the
+/// device is lost or opens again, so save logs always show the real state.
+pub struct AudioSourceState {
+    online: AtomicBool,
+    label: Mutex<String>,
+}
+
+impl AudioSourceState {
+    pub fn new(label: &str) -> Arc<Self> {
+        Arc::new(Self {
+            online: AtomicBool::new(false),
+            label: Mutex::new(label.to_string()),
+        })
+    }
+
+    pub fn is_online(&self) -> bool {
+        self.online.load(Ordering::Relaxed)
+    }
+
+    pub fn label(&self) -> String {
+        self.label
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| String::new())
+    }
+
+    fn set(&self, online: bool, label: Option<&str>) {
+        self.online.store(online, Ordering::Relaxed);
+        if let Some(l) = label {
+            if let Ok(mut g) = self.label.lock() {
+                *g = l.to_string();
+            }
+        }
+    }
+}
+
 /// Running audio capture. `stop()` stops all threads cleanly.
 pub struct AudioPipeline {
     stop: Arc<AtomicBool>,
     handles: Vec<JoinHandle<()>>,
     mixer: Option<JoinHandle<()>>,
-    pub system_label: String,
-    pub microphone_label: Option<String>,
-    /// True when the device was unavailable at start and is being retried.
-    pub system_retrying: bool,
-    pub microphone_retrying: bool,
+    /// Device name and live availability of both sources.
+    pub system: Arc<AudioSourceState>,
+    pub microphone: Arc<AudioSourceState>,
+    /// True when the microphone is configured (not "off").
+    pub microphone_enabled: bool,
 }
 
 impl AudioPipeline {
@@ -1409,14 +1421,20 @@ pub fn start_audio(
     } else {
         (None, None, None)
     };
-    let microphone_retrying = mic_enabled && microphone_label.is_none();
+    let system_state = AudioSourceState::new("System sound");
+    let microphone_state = AudioSourceState::new(
+        microphone_label
+            .as_deref()
+            .unwrap_or("Microphone"),
+    );
+    if let Some(m) = mic.as_ref() {
+        microphone_state.set(true, Some(&m.name));
+    }
 
     let stop = Arc::new(AtomicBool::new(false));
     let (mix_tx, mix_rx) = sync_channel::<MixerInput>(512);
 
     let mut handles = Vec::new();
-    let system_label: String;
-    let system_retrying: bool;
 
     // Per-app volume: only active when at least one app differs from 100 %.
     // Then every active audio app gets its own process loopback thread;
@@ -1479,8 +1497,7 @@ pub fn start_audio(
         if app_failed {
             log::warn("Audio per app: at least one active app could not be captured.");
         }
-        system_label = label;
-        system_retrying = false;
+        system_state.set(true, Some(&label));
     } else {
         if app_mode {
             log::warn(
@@ -1491,13 +1508,14 @@ pub fn start_audio(
             Ok(c) => (Some(c), None),
             Err(e) => (None, Some(audio_error_text(&e))),
         };
-        system_retrying = loopback.is_none();
-        system_label = loopback
-            .as_ref()
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| "System sound (retrying)".to_string());
+        if let Some(c) = loopback.as_ref() {
+            system_state.set(true, Some(&c.name));
+        } else {
+            system_state.set(false, None);
+        }
         let tx = mix_tx.clone();
         let stop = stop.clone();
+        let state = system_state.clone();
         let client = loopback.map(SendClient);
         let h = thread::Builder::new()
             .name("saintclip-audio-loopback".into())
@@ -1507,6 +1525,7 @@ pub fn start_audio(
                     loopback_error,
                     tx,
                     stop,
+                    state,
                 )
             })
             .context("loopback thread could not be started")?;
@@ -1515,6 +1534,7 @@ pub fn start_audio(
     if mic.is_some() || mic_initial_error.is_some() {
         let tx = mix_tx.clone();
         let stop = stop.clone();
+        let state = microphone_state.clone();
         let client = mic.map(SendClient);
         let mic_request = config.microphone.clone();
         let h = thread::Builder::new()
@@ -1526,6 +1546,7 @@ pub fn start_audio(
                     mic_request,
                     tx,
                     stop,
+                    state,
                 )
             })
             .context("microphone thread could not be started")?;
@@ -1547,10 +1568,9 @@ pub fn start_audio(
         stop,
         handles,
         mixer: Some(mixer),
-        system_label,
-        microphone_label,
-        system_retrying,
-        microphone_retrying,
+        system: system_state,
+        microphone: microphone_state,
+        microphone_enabled: mic_enabled,
     })
 }
 

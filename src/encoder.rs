@@ -48,6 +48,10 @@ pub struct RawVideoFrame {
 pub struct RawAudioBlock {
     pub pts: i64,
     pub pcm: Vec<i16>,
+    /// Peak of each source in this block (0.0..1.0); used for the per-clip
+    /// "no audio" check without any extra buffer.
+    pub system_peak: f32,
+    pub mic_peak: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -881,6 +885,8 @@ fn video_worker_main(
                     duration: pkt.duration,
                     data: pkt.avcc.data,
                     keyframe: pkt.avcc.keyframe,
+                    audio_system_peak: 0.0,
+                    audio_mic_peak: 0.0,
                 };
                 if events.send(EngineEvent::VideoPacket { generation, sample }).is_err() {
                     break 'outer;
@@ -1229,6 +1235,7 @@ pub fn spawn_audio_worker(
                 }
             };
             let mut pcm_bytes = Vec::with_capacity(AAC_FRAME_SAMPLES * 4);
+            let mut peaks: VecDeque<(f32, f32)> = VecDeque::new();
             let mut encoded_frames: u64 = 0;
             let mut logged_first = false;
             while let Ok(block) = rx.recv() {
@@ -1240,9 +1247,14 @@ pub fn spawn_audio_worker(
                 for s in &block.pcm {
                     pcm_bytes.extend_from_slice(&s.to_le_bytes());
                 }
+                peaks.push_back((block.system_peak, block.mic_peak));
+                while peaks.len() > 64 {
+                    let _ = peaks.pop_front();
+                }
                 match enc.encode(block.pts, &pcm_bytes) {
                     Ok(frames) => {
                         for (pts, data) in frames {
+                            let (system_peak, mic_peak) = peaks.pop_front().unwrap_or((0.0, 0.0));
                             encoded_frames += 1;
                             if !logged_first {
                                 logged_first = true;
@@ -1256,6 +1268,8 @@ pub fn spawn_audio_worker(
                                 duration: AAC_FRAME_DURATION_100NS,
                                 data,
                                 keyframe: true, // not relevant for audio
+                                audio_system_peak: system_peak,
+                                audio_mic_peak: mic_peak,
                             };
                             if events
                                 .send(EngineEvent::AudioPacket { generation, sample })

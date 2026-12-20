@@ -17,6 +17,9 @@ pub struct EncodedSample {
     pub data: Vec<u8>,
     /// Video only: is this frame a keyframe (IDR)?
     pub keyframe: bool,
+    /// Audio only: peak of the system sound / microphone PCM block (0.0..1.0).
+    pub audio_system_peak: f32,
+    pub audio_mic_peak: f32,
 }
 
 /// Result of the clip selection from the video ring.
@@ -134,6 +137,13 @@ impl SampleRing {
         self.samples.front().map(|s| s.pts)
     }
 
+    /// True when the ring holds at least the full requested clip length.
+    pub fn covers_clip(&self, clip_len_100ns: i64) -> bool {
+        let want = clip_len_100ns.max(1);
+        self.find_clip(want)
+            .is_some_and(|r| r.end_pts.saturating_sub(r.start_pts) >= want)
+    }
+
     /// Finds the clip range: the start is the last keyframe at or before
     /// `newest - clip_len`. If there is none, the first available keyframe is
     /// used (the clip is then shorter).
@@ -202,6 +212,8 @@ mod tests {
             duration: 333_333,
             data: vec![tag; 4],
             keyframe: key,
+            audio_system_peak: 0.0,
+            audio_mic_peak: 0.0,
         }
     }
 

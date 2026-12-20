@@ -10,6 +10,8 @@ pub(crate) struct PcmInfo {
     pub(crate) sample_rate: u32,
     /// Chunk-Groesse in Bytes (10tel-Sekunde, Vielfaches von BlockAlign).
     pub(crate) chunk_bytes: usize,
+    /// False when the decoded track is effectively silent.
+    pub(crate) has_signal: bool,
 }
 
 /// Dekodiert die Audiospur einmalig nach PCM 16 Bit. Fehler ergeben `None`
@@ -89,10 +91,22 @@ pub(super) unsafe fn load_audio(path: &Path) -> Option<PcmInfo> {
     }
     let chunk_bytes = ((sample_rate as usize * block_align) / 10).max(block_align);
     let chunk_bytes = chunk_bytes - (chunk_bytes % block_align);
+    // Cheap peak check over the decoded PCM: a silent AAC track (peak ~0)
+    // counts as "no audio".
+    let mut peak: i32 = 0;
+    for pair in bytes.chunks_exact(2) {
+        let v = i16::from_le_bytes([pair[0], pair[1]]) as i32;
+        let a = v.abs();
+        if a > peak {
+            peak = a;
+        }
+    }
+    let has_signal = peak as f32 / 32768.0 > 0.0005;
     Some(PcmInfo {
         bytes,
         channels: channels as u16,
         sample_rate,
         chunk_bytes,
+        has_signal,
     })
 }

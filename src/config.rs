@@ -507,7 +507,8 @@ impl Config {
                 break;
             }
             let name = g.name.trim().to_string();
-            if name.is_empty() || games.iter().any(|x| x.name.eq_ignore_ascii_case(&name)) {
+            let key = game_name_key(&name);
+            if name.is_empty() || games.iter().any(|x| game_name_key(&x.name) == key) {
                 continue;
             }
             let mode = g.mode.trim().to_ascii_lowercase();
@@ -534,14 +535,10 @@ impl Config {
 
     /// Escapes a process name for matching (`foo.exe` and `foo` are equal).
     pub fn game_rule(&self, exe: &str) -> Option<&GameSetting> {
-        let stem = |s: &str| {
-            let l = s.trim().to_ascii_lowercase();
-            l.strip_suffix(".exe").unwrap_or(&l).to_string()
-        };
-        let want = stem(exe);
+        let want = game_name_key(exe);
         self.custom_games
             .iter()
-            .find(|g| stem(&g.name) == want || g.name.trim().eq_ignore_ascii_case(exe.trim()))
+            .find(|g| game_name_key(&g.name) == want)
     }
 
     /// Copies this config and applies the quality preset of a game rule.
@@ -745,6 +742,12 @@ impl Config {
             height: h,
         }
     }
+}
+
+/// Matching key for a game rule: trimmed, lower case, without ".exe".
+fn game_name_key(name: &str) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
 }
 
 /// Normalisiert einen gespeicherten Hotkey. Leer bedeutet "nicht belegt" und
