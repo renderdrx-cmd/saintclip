@@ -59,7 +59,9 @@ windows = { version = "0.58", features = [
 opt-level = "s"
 lto = true
 codegen-units = 1
-panic = "abort"
+# Unwind (not abort): worker threads catch panics and the panic hook logs the
+# backtrace before a thread ends. A panic must never end the app silently.
+panic = "unwind"
 strip = true
 
 [build-dependencies]

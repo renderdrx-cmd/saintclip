@@ -659,7 +659,19 @@ pub fn spawn_video_worker(
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("saintclip-video-enc".into())
-        .spawn(move || video_worker_main(params, rx, events, generation))
+        .spawn(move || {
+            let events_panic = events.clone();
+            log::guard_worker(
+                "saintclip-video-enc",
+                |msg| {
+                    let _ = events_panic.send(EngineEvent::VideoFatal {
+                        generation,
+                        message: format!("Video encoder thread panicked: {msg}"),
+                    });
+                },
+                || video_worker_main(params, rx, events, generation),
+            );
+        })
         .expect("video encoder thread could not be started")
 }
 
@@ -1221,6 +1233,27 @@ pub fn spawn_audio_worker(
     thread::Builder::new()
         .name("saintclip-audio-enc".into())
         .spawn(move || {
+            let events_panic = events.clone();
+            log::guard_worker(
+                "saintclip-audio-enc",
+                |msg| {
+                    let _ = events_panic.send(EngineEvent::AudioUnavailable {
+                        generation,
+                        message: format!("Audio encoder thread panicked: {msg}"),
+                    });
+                },
+                || audio_worker_main(rx, events, generation, bitrate_bps),
+            );
+        })
+        .expect("audio encoder thread could not be started")
+}
+
+fn audio_worker_main(
+    rx: Receiver<RawAudioBlock>,
+    events: Sender<EngineEvent>,
+    generation: u32,
+    bitrate_bps: u32,
+) {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
@@ -1293,6 +1326,4 @@ pub fn spawn_audio_worker(
                 enc.label
             ));
             unsafe { CoUninitialize() }
-        })
-        .expect("audio encoder thread could not be started")
 }

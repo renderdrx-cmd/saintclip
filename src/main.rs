@@ -90,6 +90,11 @@ fn another_instance_running(tray_only: bool) -> bool {
 }
 
 fn main() {
+    // Log and panic hook first: every panic (with backtrace) goes into the
+    // log file at once, also during startup and in worker threads.
+    log::init();
+    log::install_panic_hook();
+
     // Autostart starts with `--tray`: no window, only tray + hotkeys.
     let tray_only = std::env::args().any(|a| a.eq_ignore_ascii_case("--tray"));
 
@@ -182,6 +187,8 @@ fn main() {
                     | windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
             );
         }
+        log::error("saintclip main exits with code 1 (fatal start error).");
         std::process::exit(1);
     }
+    log::info("saintclip main exits normally (exit code 0).");
 }

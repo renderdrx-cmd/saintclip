@@ -205,7 +205,22 @@ pub fn start_engine(config: Config) -> (EngineHandle, SharedStatus) {
     let tx_for_thread = tx.clone();
     let join = thread::Builder::new()
         .name("saintclip-engine".into())
-        .spawn(move || engine_thread_main(config, status_for_thread, rx, tx_for_thread))
+        .spawn(move || {
+            let status_panic = status_for_thread.clone();
+            log::guard_worker(
+                "saintclip-engine",
+                |msg| {
+                    let msg = format!("Engine stopped after a panic: {msg}");
+                    log::error(&msg);
+                    set_status(&status_panic, |s| {
+                        s.state = "Error".to_string();
+                        s.error = Some(msg.clone());
+                        s.message = msg;
+                    });
+                },
+                || engine_thread_main(config, status_for_thread, rx, tx_for_thread),
+            );
+        })
         .expect("engine thread could not be started");
     (
         EngineHandle {
@@ -470,6 +485,9 @@ impl ClipAudioMeasure {
 /// length instead of the few frames of the new encoder.
 struct ClipFallback {
     ring: SampleRing,
+    /// Old audio ring with the same QPC time base as `ring`. It is moved here
+    /// (not copied) so bridge clips keep their sound.
+    audio_ring: SampleRing,
     avc: AvcConfig,
     width: u32,
     height: u32,
@@ -841,7 +859,7 @@ fn run_engine(
                         handle_save(
                             &config,
                             &f.ring,
-                            &audio_ring,
+                            &f.audio_ring,
                             Some(&f.avc),
                             f.width,
                             f.height,
@@ -1102,7 +1120,7 @@ fn run_engine(
                             handle_save(
                                 &config,
                                 &f.ring,
-                                &audio_ring,
+                                &f.audio_ring,
                                 Some(&f.avc),
                                 f.width,
                                 f.height,
@@ -1377,27 +1395,45 @@ fn run_engine(
                 update_buffer_status(status, &video_ring, &audio_ring);
 
                 if video_changed && !paused {
-                    // Keep the old ring as a short bridge: a clip saved right
-                    // after a profile switch uses it, so it has full length
-                    // while the new encoder fills its own ring.
+                    // Keep the old rings as a short bridge: a clip saved right
+                    // after a profile switch uses the old video and the old
+                    // audio that matches its timestamps, so it has full length
+                    // and sound while the new encoder fills its own rings. The
+                    // rings are moved, not copied: no extra buffer and no extra
+                    // audio copy.
                     if let Some(old_avc) = avc.take() {
                         if let Some((w, h)) =
                             video.as_ref().map(|v| (v.width, v.height))
                         {
-                            let fresh = SampleRing::new(config.video_retention_100ns());
-                            let old = std::mem::replace(&mut video_ring, fresh);
-                            apply_buffer_limits(&mut video_ring, &mut audio_ring, &config);
+                            let fresh_video = SampleRing::new(config.video_retention_100ns());
+                            let old_video = std::mem::replace(&mut video_ring, fresh_video);
                             // Keep a full earlier buffer if this one is only
                             // partly filled (rapid profile switches).
-                            if fallback.is_none()
-                                || old.covers_clip(config.clip_seconds as i64 * 10_000_000)
-                            {
+                            let keep = fallback.is_none()
+                                || old_video.covers_clip(config.clip_seconds as i64 * 10_000_000);
+                            if keep {
+                                let fresh_audio =
+                                    SampleRing::new(config.audio_retention_100ns());
+                                let old_audio =
+                                    std::mem::replace(&mut audio_ring, fresh_audio);
+                                apply_buffer_limits(
+                                    &mut video_ring,
+                                    &mut audio_ring,
+                                    &config,
+                                );
                                 fallback = Some(ClipFallback {
-                                    ring: old,
+                                    ring: old_video,
+                                    audio_ring: old_audio,
                                     avc: old_avc,
                                     width: w,
                                     height: h,
                                 });
+                            } else {
+                                apply_buffer_limits(
+                                    &mut video_ring,
+                                    &mut audio_ring,
+                                    &config,
+                                );
                             }
                         } else {
                             video_ring.clear();
@@ -1691,6 +1727,9 @@ fn update_buffer_status(status: &SharedStatus, video: &SampleRing, audio: &Sampl
     }
 }
 
+/// Duration of one AAC frame at 48 kHz / 1024 samples (100 ns units).
+const AUDIO_FRAME_100NS: i64 = 213_333;
+
 fn handle_save(
     config: &Config,
     video_ring: &SampleRing,
@@ -1705,12 +1744,25 @@ fn handle_save(
 ) {
     set_status(status, |s| s.message = "Saving clip ...".to_string());
 
-    let result = (|| -> Result<(PathBuf, f64, usize, usize, usize, f64, ClipAudioMeasure)> {
+    let result = (|| -> Result<(
+        PathBuf,
+        f64,
+        usize,
+        usize,
+        usize,
+        f64,
+        ClipAudioMeasure,
+        bool,
+    )> {
         let avc = avc.ok_or_else(|| anyhow!("no video data yet (SPS/PPS missing)"))?;
         let (video_samples, range) = video_ring
             .samples_for_clip(seconds as i64 * 10_000_000)
             .ok_or_else(|| anyhow!("no keyframe in the buffer yet"))?;
-        let audio_samples = audio_ring.audio_for_clip(range.start_pts, range.end_pts);
+        let (audio_samples, partial_audio) = audio_ring.audio_for_clip_window(
+            range.start_pts,
+            range.end_pts,
+            AUDIO_FRAME_100NS,
+        );
         let audio_measure = ClipAudioMeasure::from_samples(&audio_samples);
         let audio_opt = if audio_samples.is_empty() {
             None
@@ -1736,11 +1788,29 @@ fn handle_save(
         shot.request_thumb(thumbs::thumb_path_for(&path));
         storage::enforce_limit(config);
         let seconds = (range.end_pts - range.start_pts) as f64 / 10_000_000.0;
-        Ok((path, seconds, size, video_count, audio_count, audio_seconds, audio_measure))
+        Ok((
+            path,
+            seconds,
+            size,
+            video_count,
+            audio_count,
+            audio_seconds,
+            audio_measure,
+            partial_audio,
+        ))
     })();
 
     match result {
-        Ok((path, seconds, size, video_count, audio_count, audio_seconds, audio_measure)) => {
+        Ok((
+            path,
+            seconds,
+            size,
+            video_count,
+            audio_count,
+            audio_seconds,
+            audio_measure,
+            partial_audio,
+        )) => {
             // Genau diese Zeile steht auch in Konsole und Logdatei.
             log::info(&format!(
                 "saved: {} ({:.1} s, {:.2} MB, without re-encoding)",
@@ -1783,8 +1853,13 @@ fn handle_save(
             } else {
                 format!("YES, {audio_count} AAC frames ({audio_seconds:.2} s)")
             };
+            let partial_text = if partial_audio {
+                format!("partial audio ({audio_seconds:.2} of {seconds:.2} s); ")
+            } else {
+                String::new()
+            };
             let details = format!(
-                "audio track: {track_text}; PC audio: {sys_state} (signal in {}/{} blocks, peak {:.3}); microphone: {mic_state} (signal in {}/{} blocks, peak {:.3}); result: {}",
+                "{partial_text}audio track: {track_text}; PC audio: {sys_state} (signal in {}/{} blocks, peak {:.3}); microphone: {mic_state} (signal in {}/{} blocks, peak {:.3}); result: {}",
                 audio_measure.system_hits,
                 audio_measure.blocks,
                 audio_measure.system_peak,

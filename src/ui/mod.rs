@@ -2955,9 +2955,12 @@ impl App {
             CMD_OPEN_FOLDER => self.open_folder(),
             CMD_OPEN_CONFIG => self.open_config(),
             CMD_SHOW => self.show_window(),
-            CMD_EXIT => unsafe {
-                let _ = DestroyWindow(self.hwnd);
-            },
+            CMD_EXIT => {
+                log::info("Exit requested from the tray menu (window will be destroyed).");
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+            }
             _ => {}
         }
     }
@@ -3724,7 +3727,25 @@ fn register_window_class(hinstance: HINSTANCE, icon: HICON) -> Result<()> {
     Ok(())
 }
 
+/// Window procedure entry: catches panics so they never unwind across the
+/// Win32 callback boundary (which would abort the process). The panic hook
+/// logs message and backtrace; the app keeps running.
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wnd_proc_inner(hwnd, msg, wparam, lparam)
+    })) {
+        Ok(result) => result,
+        Err(payload) => {
+            let reason = log::panic_message(payload.as_ref());
+            log::error(&format!(
+                "Panic in the window procedure handled (message 0x{msg:04X}): {reason}; the app continues."
+            ));
+            LRESULT(0)
+        }
+    }
+}
+
+unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         let cs = lparam.0 as *const CREATESTRUCTW;
         if !cs.is_null() {
@@ -3747,8 +3768,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 crate::config::hotkey_label(&app.config.hotkey),
                 app.config.clip_seconds
             );
-            if let Err(e) = tray.add(&tip) {
-                log::warn(&format!("Could not set the tray icon: {e:#}"));
+            match tray.add(&tip) {
+                Ok(()) => log::info("Tray icon rebuilt after Explorer restart."),
+                Err(e) => log::warn(&format!("Could not set the tray icon: {e:#}")),
             }
         }
         return LRESULT(0);
@@ -3946,7 +3968,27 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let _ = ShowWindow(hwnd, SW_HIDE);
             LRESULT(0)
         }
+        WM_QUERYENDSESSION => {
+            log::info(&format!(
+                "Windows is ending the session (WM_QUERYENDSESSION, flags 0x{:X}); app allows shutdown.",
+                lparam.0
+            ));
+            LRESULT(1)
+        }
+        WM_ENDSESSION => {
+            let ending = wparam.0 != 0;
+            log::info(&format!(
+                "Windows session end notification (WM_ENDSESSION, ending={ending})."
+            ));
+            if ending {
+                log::info("Session end: cleaning up and exiting with code 0.");
+                app.cleanup();
+                PostQuitMessage(0);
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
+            log::info("Main window destroyed (WM_DESTROY); cleaning up and exiting with code 0.");
             app.cleanup();
             PostQuitMessage(0);
             LRESULT(0)
@@ -4169,14 +4211,28 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
     }
     app.tick();
 
-    // Message loop.
+    // Message loop. Every way out is logged with reason and exit code.
     let mut msg = MSG::default();
-    unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+    let (exit_reason, exit_code) = unsafe {
+        loop {
+            let r = GetMessageW(&mut msg, None, 0, 0);
+            if r.0 == 0 {
+                break ("WM_QUIT received", msg.wParam.0 as i32);
+            }
+            if r.0 == -1 {
+                log::error(&format!(
+                    "Message loop error: GetMessageW failed ({:?}); the app exits.",
+                    windows::Win32::Foundation::GetLastError()
+                ));
+                break ("GetMessageW failed", 1);
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-    }
+    };
+    log::info(&format!(
+        "UI message loop ended: {exit_reason} (exit code {exit_code})."
+    ));
 
     drop(app);
     log::info("saintclip stopped.");

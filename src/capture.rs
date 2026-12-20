@@ -119,22 +119,34 @@ pub fn spawn_capture_worker(
     thread::Builder::new()
         .name("saintclip-capture".into())
         .spawn(move || {
-            // Jeder Thread braucht eine eigene COM-Initialisierung (MTA).
-            unsafe {
-                let _ = windows::Win32::System::Com::CoInitializeEx(
-                    None,
-                    windows::Win32::System::Com::COINIT_MULTITHREADED,
-                );
-            }
-            if let Err(e) = capture_main(config, tx, &events, &stop, generation, shot) {
-                log::error(&format!("Capture error: {e:#}"));
-                let _ = events.send(EngineEvent::CaptureError {
-                    generation,
-                    message: format!("{e:#}"),
-                });
-            }
-            log::info("Capture thread stopped.");
-            unsafe { windows::Win32::System::Com::CoUninitialize() };
+            let events_panic = events.clone();
+            log::guard_worker(
+                "saintclip-capture",
+                |msg| {
+                    let _ = events_panic.send(EngineEvent::CaptureError {
+                        generation,
+                        message: format!("Capture thread panicked: {msg}"),
+                    });
+                },
+                || {
+                    // Jeder Thread braucht eine eigene COM-Initialisierung (MTA).
+                    unsafe {
+                        let _ = windows::Win32::System::Com::CoInitializeEx(
+                            None,
+                            windows::Win32::System::Com::COINIT_MULTITHREADED,
+                        );
+                    }
+                    if let Err(e) = capture_main(config, tx, &events, &stop, generation, shot) {
+                        log::error(&format!("Capture error: {e:#}"));
+                        let _ = events.send(EngineEvent::CaptureError {
+                            generation,
+                            message: format!("{e:#}"),
+                        });
+                    }
+                    log::info("Capture thread stopped.");
+                    unsafe { windows::Win32::System::Com::CoUninitialize() };
+                },
+            );
         })
         .expect("capture thread could not be started")
 }

@@ -62,8 +62,21 @@ impl Player {
         let join = thread::Builder::new()
             .name("saintclip-player".into())
             .spawn(move || {
-                let notify_hwnd = HWND(notify_raw as *mut core::ffi::c_void);
-                worker_main(path_buf, notify_hwnd, muted, shared_thread, rx, init_tx);
+                let shared_panic = shared_thread.clone();
+                log::guard_worker(
+                    "saintclip-player",
+                    |msg| {
+                        if let Ok(mut s) = shared_panic.lock() {
+                            s.error = Some(format!("Player stopped after a panic: {msg}"));
+                            s.playing = false;
+                            s.clock_start = None;
+                        }
+                    },
+                    || {
+                        let notify_hwnd = HWND(notify_raw as *mut core::ffi::c_void);
+                        worker_main(path_buf, notify_hwnd, muted, shared_thread, rx, init_tx);
+                    },
+                );
             })
             .context("Player thread could not be started")?;
         match init_rx.recv() {

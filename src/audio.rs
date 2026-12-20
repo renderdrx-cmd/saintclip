@@ -1458,7 +1458,11 @@ pub fn start_audio(
                     match thread::Builder::new()
                         .name(format!("saintclip-audio-app-{name}"))
                         .spawn(move || {
-                            app_loopback_thread(app_name, send_client.into_inner(), tx, stop)
+                            log::guard_worker(
+                                "saintclip-audio-app",
+                                |_| {},
+                                || app_loopback_thread(app_name, send_client.into_inner(), tx, stop),
+                            );
                         })
                     {
                         Ok(h) => {
@@ -1516,17 +1520,27 @@ pub fn start_audio(
         let tx = mix_tx.clone();
         let stop = stop.clone();
         let state = system_state.clone();
+        let state_panic = state.clone();
         let client = loopback.map(SendClient);
         let h = thread::Builder::new()
             .name("saintclip-audio-loopback".into())
             .spawn(move || {
-                loopback_thread(
-                    client.map(|c| c.into_inner()),
-                    loopback_error,
-                    tx,
-                    stop,
-                    state,
-                )
+                log::guard_worker(
+                    "saintclip-audio-loopback",
+                    |_| {
+                        state_panic.set(false, None);
+                        log::warn("PC audio capture stopped after a panic.");
+                    },
+                    || {
+                        loopback_thread(
+                            client.map(|c| c.into_inner()),
+                            loopback_error,
+                            tx,
+                            stop,
+                            state,
+                        )
+                    },
+                );
             })
             .context("loopback thread could not be started")?;
         handles.push(h);
@@ -1535,19 +1549,29 @@ pub fn start_audio(
         let tx = mix_tx.clone();
         let stop = stop.clone();
         let state = microphone_state.clone();
+        let state_panic = state.clone();
         let client = mic.map(SendClient);
         let mic_request = config.microphone.clone();
         let h = thread::Builder::new()
             .name("saintclip-audio-mic".into())
             .spawn(move || {
-                microphone_thread(
-                    client.map(|c| c.into_inner()),
-                    mic_initial_error,
-                    mic_request,
-                    tx,
-                    stop,
-                    state,
-                )
+                log::guard_worker(
+                    "saintclip-audio-mic",
+                    |_| {
+                        state_panic.set(false, None);
+                        log::warn("Microphone capture stopped after a panic.");
+                    },
+                    || {
+                        microphone_thread(
+                            client.map(|c| c.into_inner()),
+                            mic_initial_error,
+                            mic_request,
+                            tx,
+                            stop,
+                            state,
+                        )
+                    },
+                );
             })
             .context("microphone thread could not be started")?;
         handles.push(h);
@@ -1560,7 +1584,13 @@ pub fn start_audio(
         let stats = stats.clone();
         thread::Builder::new()
             .name("saintclip-audio-mixer".into())
-            .spawn(move || mixer_thread(mix_rx, pcm_tx, stop, volumes, stats))
+            .spawn(move || {
+                log::guard_worker(
+                    "saintclip-audio-mixer",
+                    |_| {},
+                    || mixer_thread(mix_rx, pcm_tx, stop, volumes, stats),
+                );
+            })
             .context("audio mixer thread could not be started")?
     };
 

@@ -200,6 +200,40 @@ impl SampleRing {
             .cloned()
             .collect()
     }
+
+    /// Audio packets for a video window `[start_pts, end_pts)`, trimmed to the
+    /// video duration. Returns `partial = true` when the ring does not cover
+    /// the whole window (old audio ring too short), so the caller can log
+    /// "partial audio".
+    pub fn audio_for_clip_window(
+        &self,
+        start_pts: i64,
+        end_pts: i64,
+        audio_frame_duration: i64,
+    ) -> (Vec<EncodedSample>, bool) {
+        let duration = end_pts.saturating_sub(start_pts).max(0);
+        let frame = audio_frame_duration.max(1);
+        let mut out = self.audio_for_clip(start_pts, end_pts);
+        if out.is_empty() {
+            // No audio frame in the window: partial only when the ring has
+            // audio at all (for example only older or newer packets).
+            let partial = duration > 0 && !self.is_empty();
+            return (out, partial);
+        }
+        let first = out[0].pts;
+        let last_end = out
+            .last()
+            .map(|s| s.pts.saturating_add(s.duration.max(1)))
+            .unwrap_or(end_pts);
+        // One AAC frame tolerance at start and end.
+        let partial = first > start_pts.saturating_add(frame)
+            || last_end.saturating_add(frame) < end_pts;
+        let max_frames = ((duration + frame - 1) / frame).max(0) as usize;
+        if out.len() > max_frames {
+            out.truncate(max_frames);
+        }
+        (out, partial)
+    }
 }
 
 #[cfg(test)]
@@ -296,5 +330,74 @@ mod tests {
         assert_eq!(a.len(), 10);
         assert_eq!(a.first().unwrap().pts, 10_000_000);
         assert_eq!(a.last().unwrap().pts, 19_000_000);
+    }
+
+    const AAC_FRAME: i64 = 213_333;
+
+    fn audio_ring_from(start: i64, end: i64) -> SampleRing {
+        let mut ring = SampleRing::new(40 * 10_000_000);
+        let mut pts = start;
+        while pts < end {
+            let mut a = sample(pts, true, 2);
+            a.duration = AAC_FRAME;
+            a.audio_system_peak = 0.25;
+            ring.push(a);
+            pts += AAC_FRAME;
+        }
+        ring
+    }
+
+    #[test]
+    fn bridge_clip_muxes_old_audio_ring_for_old_video_window() {
+        // Old video ring after a profile switch: 20 s clip window.
+        let mut video = SampleRing::new(32 * 10_000_000);
+        for i in 0..320 {
+            let mut s = sample(i * 1_000_000, i % 10 == 0, 1);
+            s.duration = 1_000_000;
+            video.push(s);
+        }
+        let (_, range) = video.samples_for_clip(20 * 10_000_000).unwrap();
+        let video_len = range.end_pts - range.start_pts;
+        // Old audio ring holds audio on the same QPC time base.
+        let old_audio = audio_ring_from(range.start_pts, range.end_pts + AAC_FRAME);
+        let (samples, partial) =
+            old_audio.audio_for_clip_window(range.start_pts, range.end_pts, AAC_FRAME);
+        assert!(!samples.is_empty(), "bridge clip must get audio");
+        assert!(!partial, "old audio ring covers the old video window");
+        let first = samples.first().unwrap().pts;
+        let last = samples.last().unwrap();
+        assert!(first >= range.start_pts);
+        assert!(last.pts < range.end_pts);
+        let audio_len = samples.len() as i64 * AAC_FRAME;
+        assert!(audio_len <= video_len + AAC_FRAME);
+        assert!(audio_len >= video_len - 2 * AAC_FRAME);
+        assert!(samples.iter().any(|s| s.audio_system_peak > 0.0));
+    }
+
+    #[test]
+    fn bridge_clip_marks_short_old_audio_ring_as_partial() {
+        let mut video = SampleRing::new(32 * 10_000_000);
+        for i in 0..320 {
+            let mut s = sample(i * 1_000_000, i % 10 == 0, 1);
+            s.duration = 1_000_000;
+            video.push(s);
+        }
+        let (_, range) = video.samples_for_clip(20 * 10_000_000).unwrap();
+        // Old audio ring starts 5 s after the video window starts.
+        let short_audio =
+            audio_ring_from(range.start_pts + 5 * 10_000_000, range.end_pts + AAC_FRAME);
+        let (samples, partial) =
+            short_audio.audio_for_clip_window(range.start_pts, range.end_pts, AAC_FRAME);
+        assert!(partial, "short old audio ring must be reported as partial");
+        assert!(!samples.is_empty(), "available audio part is still used");
+        assert!(samples.first().unwrap().pts >= range.start_pts + 5 * 10_000_000);
+    }
+
+    #[test]
+    fn audio_for_clip_window_without_audio_is_not_partial() {
+        let empty = SampleRing::new(10_000_000);
+        let (samples, partial) = empty.audio_for_clip_window(0, 10_000_000, AAC_FRAME);
+        assert!(samples.is_empty());
+        assert!(!partial);
     }
 }
