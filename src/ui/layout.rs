@@ -180,6 +180,28 @@ pub enum WKind {
     Hotkey { key: String, capturing: bool },
     Button { primary: bool },
     Meter { level: f32 },
+    AudioRow { checked: bool, frac: f32, enabled: bool, icon: AudioIcon },
+}
+
+#[derive(Debug, Clone)]
+pub enum AudioIcon {
+    Game,
+    Microphone,
+    ClipSound,
+    App(String),
+}
+
+/// Click area of the checkbox in a Recording Audio row.
+pub fn audio_check_rect(r: Rect, s: f32) -> Rect {
+    let size = 20.0 * s;
+    Rect::new(r.x + 14.0 * s, r.y + (r.h - size) * 0.5, size, size)
+}
+
+/// Slider area in a Recording Audio row (before the percent text).
+pub fn audio_slider_rect(r: Rect, s: f32) -> Rect {
+    let w = 190.0 * s;
+    let h = 28.0 * s;
+    Rect::new(r.right() - 64.0 * s - w, r.y + (r.h - h) * 0.5, w, h)
 }
 
 /// One option inside a segmented control.
@@ -207,7 +229,9 @@ pub struct SettingsLayout {
     pub sidebar: Rect,
     pub logo: Rect,
     pub back: Rect,
-    pub nav: Vec<(Section, Rect)>,
+    pub search: Rect,
+    /// Group title, header rect, and the visible page rows of the group.
+    pub nav_groups: Vec<(String, Rect, Vec<(Section, Rect)>)>,
     pub version: Rect,
     pub content: Rect,
     pub widgets: Vec<Widget>,
@@ -244,12 +268,61 @@ pub fn filter_label(f: Filter) -> &'static str {
     }
 }
 
+pub const SETTINGS_GROUPS: &[(&str, &[Section])] = &[
+    (
+        "RECORDING",
+        &[
+            Section::CaptureHotkeys,
+            Section::RecorderSettings,
+            Section::Quality,
+            Section::Audio,
+            Section::VideoOverlays,
+            Section::ScreenRecording,
+            Section::CustomGames,
+        ],
+    ),
+    ("STORAGE", &[Section::PcStorage, Section::Library]),
+    (
+        "APP SETTINGS",
+        &[
+            Section::VideoEditor,
+            Section::SoundAlerts,
+            Section::Overlay,
+            Section::General,
+            Section::Advanced,
+            Section::Updates,
+            Section::HelpFeedback,
+        ],
+    ),
+];
+
+/// Name of the page in the sidebar.
+pub fn section_nav_title(sec: Section) -> &'static str {
+    match sec {
+        Section::CaptureHotkeys => "Capture Hotkeys",
+        Section::RecorderSettings => "Recorder Settings",
+        Section::Quality => "Quality",
+        Section::Audio => "Audio",
+        Section::VideoOverlays => "Video Overlays",
+        Section::ScreenRecording => "Screen Recording",
+        Section::CustomGames => "Custom Game Settings",
+        Section::PcStorage => "PC Storage",
+        Section::Library => "Library",
+        Section::VideoEditor => "Video Editor",
+        Section::SoundAlerts => "Sound Alerts",
+        Section::Overlay => "Overlay",
+        Section::General => "General",
+        Section::Advanced => "Advanced",
+        Section::Updates => "Updates",
+        Section::HelpFeedback => "Help / Feedback",
+    }
+}
+
+/// Heading of the opened settings page.
 pub fn section_title(sec: Section) -> &'static str {
     match sec {
-        Section::Recording => "Recording",
-        Section::Storage => "Storage",
-        Section::Library => "Library",
-        Section::App => "App",
+        Section::Audio => "Recording Audio",
+        _ => section_nav_title(sec),
     }
 }
 
@@ -837,19 +910,35 @@ fn compute_settings(app: &super::App, s: f32, w: f32, h: f32) -> SettingsLayout 
     let side_w = px(190.0, s);
     let sidebar = Rect::new(0.0, 0.0, side_w, h);
     let logo = Rect::new(px(16.0, s), px(12.0, s), side_w - px(32.0, s), px(32.0, s));
-    let back = Rect::new(px(10.0, s), px(56.0, s), side_w - px(20.0, s), px(34.0, s));
-    let version = Rect::new(px(18.0, s), h - px(34.0, s), side_w - px(36.0, s), px(22.0, s));
-    let mut nav = Vec::new();
-    for (i, sec) in [Section::Recording, Section::Storage, Section::Library, Section::App].into_iter().enumerate() {
-        nav.push((
-            sec,
-            Rect::new(
-                px(10.0, s),
-                px(104.0, s) + i as f32 * px(40.0, s),
-                side_w - px(20.0, s),
-                px(34.0, s),
-            ),
-        ));
+    let back = Rect::new(px(10.0, s), px(48.0, s), side_w - px(20.0, s), px(28.0, s));
+    let search = Rect::new(px(10.0, s), px(84.0, s), side_w - px(20.0, s), px(30.0, s));
+    let version = Rect::new(px(18.0, s), h - px(30.0, s), side_w - px(36.0, s), px(22.0, s));
+    let query = app.settings_search.trim().to_lowercase();
+    let mut nav_groups: Vec<(String, Rect, Vec<(Section, Rect)>)> = Vec::new();
+    let mut nav_y = px(120.0, s);
+    for (group, sections) in SETTINGS_GROUPS {
+        let visible: Vec<Section> = sections
+            .iter()
+            .copied()
+            .filter(|sec| {
+                query.is_empty() || section_nav_title(*sec).to_lowercase().contains(&query)
+            })
+            .collect();
+        if visible.is_empty() {
+            continue;
+        }
+        let header = Rect::new(px(18.0, s), nav_y, side_w - px(36.0, s), px(16.0, s));
+        nav_y += px(17.0, s);
+        let mut rows = Vec::new();
+        for sec in visible {
+            rows.push((
+                sec,
+                Rect::new(px(10.0, s), nav_y, side_w - px(20.0, s), px(24.0, s)),
+            ));
+            nav_y += px(26.0, s);
+        }
+        nav_groups.push((group.to_string(), header, rows));
+        nav_y += px(6.0, s);
     }
     let cx = side_w + px(24.0, s);
     let cw = (w - cx - px(24.0, s)).max(px(240.0, s));
@@ -861,12 +950,7 @@ fn compute_settings(app: &super::App, s: f32, w: f32, h: f32) -> SettingsLayout 
     let total_h = b.y - top;
     let view_h = (h - px(28.0, s) - top).max(px(40.0, s));
     let max_scroll = (total_h - view_h + px(16.0, s)).max(0.0);
-    let idx = match app.settings_section {
-        Section::Recording => 0,
-        Section::Storage => 1,
-        Section::Library => 2,
-        Section::App => 3,
-    };
+    let idx = app.settings_section.index();
     let scroll = app.settings_scroll[idx].clamp(0.0, max_scroll);
     let mut widgets = b.widgets;
     for wd in &mut widgets {
@@ -887,7 +971,8 @@ fn compute_settings(app: &super::App, s: f32, w: f32, h: f32) -> SettingsLayout 
         sidebar,
         logo,
         back,
-        nav,
+        search,
+        nav_groups,
         version,
         content: Rect::new(cx, top, cw, view_h),
         widgets,
@@ -1078,6 +1163,22 @@ impl<'a> Builder<'a> {
         self.push(WKind::Meter { level }, label, "", "", None, 30.0);
     }
 
+    fn audio_row(&mut self, label: &str, key: &str, checked: bool, frac: f32, icon: AudioIcon) {
+        let frac = frac.clamp(0.0, 1.0);
+        let pct = format!("{} %", (frac * 100.0).round() as u32);
+        let rect = Rect::new(self.x, self.y, self.w, px(48.0, self.s));
+        self.y += px(48.0, self.s);
+        self.widgets.push(Widget {
+            rect,
+            kind: WKind::AudioRow { checked, frac, enabled: true, icon },
+            label: label.to_string(),
+            value: pct,
+            active: key.to_string(),
+            act: Some(Act::AudioToggle(key.to_string())),
+            row: 0,
+        });
+    }
+
     fn section_start(&mut self) {}
 }
 
@@ -1101,11 +1202,43 @@ pub fn short_path(path: &str, max_chars: usize) -> String {
 
 fn build_section(b: &mut Builder, app: &super::App) {
     match b.app.settings_section {
-        Section::Recording => build_recording(b, app),
-        Section::Storage => build_storage(b, app),
+        Section::CaptureHotkeys => build_capture_hotkeys(b, app),
+        Section::RecorderSettings => build_recorder_settings(b, app),
+        Section::Quality => build_quality(b, app),
+        Section::Audio => build_audio(b, app),
+        Section::VideoOverlays => build_video_overlays(b, app),
+        Section::ScreenRecording => build_screen_recording(b, app),
+        Section::CustomGames => build_custom_games(b, app),
+        Section::PcStorage => build_storage(b, app),
         Section::Library => build_library(b, app),
-        Section::App => build_app(b, app),
+        Section::VideoEditor => build_video_editor(b, app),
+        Section::SoundAlerts => build_sound_alerts(b, app),
+        Section::Overlay => build_overlay(b, app),
+        Section::General => build_general(b, app),
+        Section::Advanced => build_advanced(b, app),
+        Section::Updates => build_updates(b, app),
+        Section::HelpFeedback => build_help_feedback(b, app),
     }
+}
+
+fn audio_app_key(name: &str) -> String {
+    let trimmed = name.trim();
+    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base);
+    stem.trim().to_lowercase()
+}
+
+fn audio_app_display(name: &str) -> String {
+    let trimmed = name.trim();
+    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base);
+    stem.trim().to_string()
 }
 
 fn build_library(b: &mut Builder, app: &super::App) {
@@ -1131,17 +1264,11 @@ fn build_library(b: &mut Builder, app: &super::App) {
     b.gap(20.0);
 }
 
-fn build_recording(b: &mut Builder, app: &super::App) {
+fn build_capture_hotkeys(b: &mut Builder, app: &super::App) {
     let c = &app.config;
-    let s = b.s;
 
-    // ---------------- Clip settings ----------------
-    b.sub("Clip settings", "Clip hotkeys and lengths, screenshots and game detection");
-    b.toggle(
-        "Capture clips",
-        c.clips_enabled,
-        Act::SetKey("clips_enabled", None),
-    );
+    // ---------------- Capture hotkeys ----------------
+    b.sub("Capture Hotkeys", "Clip hotkeys and lengths, long recording, bookmarks and screenshots");
     b.hotkey(
         "Clip 1 hotkey",
         &c.hotkey,
@@ -1193,14 +1320,22 @@ fn build_recording(b: &mut Builder, app: &super::App) {
         app.hotkey_target == Some(HotkeyTarget::Screenshot),
         HotkeyTarget::Screenshot,
     );
+    b.gap(20.0);
+}
+
+fn build_recorder_settings(b: &mut Builder, app: &super::App) {
+    let c = &app.config;
+    b.sub("Recorder Settings", "When the recorder captures");
+    b.toggle(
+        "Capture clips",
+        c.clips_enabled,
+        Act::SetKey("clips_enabled", None),
+    );
     b.toggle(
         "Game detection",
         c.game_detection,
         Act::SetKey("game_detection", None),
     );
-
-    // ---------------- Recorder ----------------
-    b.sub("Recorder", "When the recorder captures");
     b.segs(
         "Recording mode",
         vec![
@@ -1220,7 +1355,11 @@ fn build_recording(b: &mut Builder, app: &super::App) {
         );
     }
 
-    // ---------------- Quality ----------------
+    b.gap(20.0);
+}
+
+fn build_quality(b: &mut Builder, app: &super::App) {
+    let c = &app.config;
     b.sub("Quality", "Profile for this PC, or set resolution, frame rate and bitrate yourself");
     b.segs(
         "Profile",
@@ -1317,58 +1456,90 @@ fn build_recording(b: &mut Builder, app: &super::App) {
         b.text("Detects your PC and applies the profile that fits best (Quality, Balanced or Potato).");
     }
 
-    // ---------------- Audio ----------------
-    b.sub("Audio", "PC audio, app volumes and microphone");
-    b.segs(
-        "PC audio",
-        vec![("all", "All PC audio"), ("apps", "Specific apps")],
-        &c.audio_mode,
-        "audio_mode",
-    );
-    if c.audio_mode == "all" {
-        b.slider(
-            "PC audio volume",
-            &format!("{} %", (c.system_volume * 100.0).round() as u32),
-            c.system_volume / 2.0,
-            true,
-            SliderId::SystemVolume,
-        );
-    } else {
-        if app.audio_apps.is_empty() {
-            b.text("No active audio apps found. Start an app that plays audio.");
-        }
-        let mut names: Vec<String> = app.audio_apps.clone();
-        for a in &c.app_volumes {
-            if !names.iter().any(|n| n.eq_ignore_ascii_case(&a.name)) {
-                names.push(a.name.clone());
-            }
-        }
-        for name in names {
-            let v = c
-                .app_volumes
-                .iter()
-                .find(|a| a.name.eq_ignore_ascii_case(&name))
-                .map(|a| a.volume)
-                .unwrap_or(1.0);
-            b.dropdown(
-                &name,
-                &format!("{} %", (v * 100.0).round() as i32),
-                Act::SetKey("app_volume", Some(name.clone())),
-            );
-        }
-        b.text("Click an app to switch between 100 / 70 / 50 / 35 / 0 / 150 %.");
-    }
-    b.divider();
-    let mic_value = app.mic_selected_value();
-    b.dropdown("Microphone", &app.microphone_label(), Act::Popup(PopupKind::Microphone));
-    let _ = mic_value;
     b.slider(
-        "Microphone input level",
-        &format!("{} %", (c.microphone_volume * 100.0).round() as u32),
-        c.microphone_volume / 2.0,
-        !app.microphone_is_off(),
-        SliderId::MicVolume,
+        "Audio bitrate",
+        &format!("{} kbit/s", c.audio_bitrate_kbps),
+        frac_u32(
+            c.audio_bitrate_kbps,
+            crate::config::MIN_AUDIO_BITRATE_KBPS,
+            crate::config::MAX_AUDIO_BITRATE_KBPS,
+        ),
+        true,
+        SliderId::AudioBitrate,
     );
+    b.gap(20.0);
+}
+
+fn build_audio(b: &mut Builder, app: &super::App) {
+    let c = &app.config;
+    let mode_label = if c.audio_mode == "apps" {
+        "Specific apps"
+    } else {
+        "All apps"
+    };
+    b.dropdown("Audio Processes", mode_label, Act::Popup(PopupKind::AudioMode));
+    b.gap(4.0);
+    b.audio_row(
+        "Game Audio",
+        "__system",
+        c.system_audio_enabled,
+        c.system_volume,
+        AudioIcon::Game,
+    );
+    b.audio_row(
+        "Microphone",
+        "__mic",
+        c.microphone_audio_enabled,
+        c.microphone_volume,
+        AudioIcon::Microphone,
+    );
+    b.audio_row(
+        "saintclip Sound",
+        "__clip_sound",
+        c.clip_sound_enabled,
+        c.clip_sound_volume,
+        AudioIcon::ClipSound,
+    );
+    let mut names: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for n in app
+        .audio_apps
+        .iter()
+        .chain(c.app_volumes.iter().map(|a| &a.name))
+    {
+        let key = audio_app_key(n);
+        if key.is_empty() || seen.iter().any(|k| k == &key) {
+            continue;
+        }
+        seen.push(key);
+        names.push(n.clone());
+    }
+    for name in names {
+        let vol = c
+            .app_volumes
+            .iter()
+            .find(|a| audio_app_key(&a.name) == audio_app_key(&name))
+            .map(|a| a.volume)
+            .unwrap_or(1.0);
+        let display = audio_app_display(&name);
+        b.audio_row(
+            &display,
+            &format!("app:{name}"),
+            vol > 0.001,
+            vol,
+            AudioIcon::App(display.clone()),
+        );
+    }
+    b.gap(4.0);
+    b.dim_text("Additional apps will appear here when they start playing audio while saintclip is running.");
+    b.gap(8.0);
+    b.divider();
+    b.toggle_disabled("Separate Audio Tracks");
+    b.dim_text("Save your audio tracks separately in your video. This will allow you to mute specific tracks separately in the saintclip editor.");
+    b.dim_text("Separate audio tracks are not available in this version.");
+    b.divider();
+    b.sub("Microphone", "Input device and live test");
+    b.dropdown("Microphone device", &app.microphone_label(), Act::Popup(PopupKind::Microphone));
     let test_on = app.mic_test;
     b.toggle("Mic test (live level)", test_on, Act::SetKey("mic_test", None));
     if test_on {
@@ -1430,7 +1601,11 @@ fn build_recording(b: &mut Builder, app: &super::App) {
         b.dim_text("Install a speech pack in Windows Settings → Language → Speech.");
     }
 
-    // ---------------- Webcam ----------------
+    b.gap(20.0);
+}
+
+fn build_video_overlays(b: &mut Builder, app: &super::App) {
+    let c = &app.config;
     b.divider();
     b.sub(
         "Webcam",
@@ -1509,21 +1684,43 @@ fn build_recording(b: &mut Builder, app: &super::App) {
     b.toggle("Mouse clicks", c.input_mouse, Act::SetKey("input_mouse", None));
     b.dim_text("Shows up to 3 recent keys or clicks for about 1 s, then fades out. Nothing is stored or sent.");
 
-    // ---------------- Monitor ----------------
-    b.sub("Monitor", "Primary monitor, all monitors side by side or a single monitor");
+    b.gap(20.0);
+}
+
+fn build_screen_recording(b: &mut Builder, app: &super::App) {
+    let c = &app.config;
+    b.sub("Screen Recording", "Monitor, mouse cursor and aspect ratio");
     b.dropdown(
         &app.selected_monitor_label(),
         "Choose monitor",
         Act::Popup(PopupKind::Monitor),
     );
+    b.toggle(
+        "Capture mouse cursor",
+        c.capture_cursor,
+        Act::SetKey("capture_cursor", None),
+    );
+    b.segs(
+        "Aspect ratio",
+        vec![
+            ("monitor", "Monitor"),
+            ("16:9", "16:9"),
+            ("16:10", "16:10"),
+            ("4:3", "4:3"),
+        ],
+        &c.aspect_ratio,
+        "aspect_ratio",
+    );
+    b.gap(20.0);
+}
 
-    // ---------------- Custom game settings ----------------
-    b.sub("Custom game settings", "Per game: recording mode and own quality");
+fn build_custom_games(b: &mut Builder, app: &super::App) {
+    let c = &app.config;
+    b.sub("Custom Game Settings", "Per game: recording mode and own quality");
     if c.custom_games.is_empty() {
         b.text("No custom game settings. All games use the settings above.");
     }
     for (i, g) in c.custom_games.iter().enumerate() {
-        let _ = s;
         if !g.path.is_empty() {
             b.dim_text(&short_path(&g.path, 64));
         }
@@ -1614,11 +1811,22 @@ fn build_storage(b: &mut Builder, app: &super::App) {
     b.gap(20.0);
 }
 
-fn build_app(b: &mut Builder, app: &super::App) {
-    let c = &app.config;
-    b.sub("Sound alerts", "Short quiet sound on clip, bookmark and screenshot");
-    b.toggle("Sound alerts", c.sound_alerts, Act::SetKey("sound_alerts", None));
+fn build_video_editor(b: &mut Builder, _app: &super::App) {
+    b.sub("Video Editor", "Trim, text, stickers and playback speed");
+    b.dim_text("The video editor has no separate settings. Trim, text, stickers and playback speed are in the clip editor.");
+    b.gap(20.0);
+}
 
+fn build_sound_alerts(b: &mut Builder, app: &super::App) {
+    let c = &app.config;
+    b.sub("Sound Alerts", "Short quiet sound on clip, bookmark and screenshot");
+    b.toggle("Sound alerts", c.sound_alerts, Act::SetKey("sound_alerts", None));
+    b.dim_text("Volume and on/off for saintclip sounds in the clip are in Settings → Audio.");
+    b.gap(20.0);
+}
+
+fn build_overlay(b: &mut Builder, app: &super::App) {
+    let c = &app.config;
     b.sub("Overlay", "Small toast when a clip is saved; shown above fullscreen games");
     b.toggle("Toast", c.toast, Act::SetKey("toast", None));
     let pos = if c.toast { c.toast_position.as_str() } else { "" };
@@ -1633,28 +1841,11 @@ fn build_app(b: &mut Builder, app: &super::App) {
         pos,
         "toast_pos",
     );
+    b.gap(20.0);
+}
 
-    b.sub("Updates", "Checks GitHub Releases only: no telemetry, no account, no upload");
-    b.toggle(
-        "Download updates automatically",
-        c.auto_download_updates,
-        Act::SetKey("auto_download_updates", None),
-    );
-    b.toggle(
-        "Install updates automatically",
-        c.auto_install_updates,
-        Act::SetKey("auto_install_updates", None),
-    );
-    b.button("Check for updates", false, Act::Button("check_updates"));
-    b.text(&app.update_status());
-    if app.update_show_download() {
-        b.button("Download update", false, Act::Button("download_update"));
-    }
-    if app.update_show_install() {
-        b.button("Install update", true, Act::Button("install_update"));
-    }
-    b.text("Updates are installed only when idle (no long recording, player closed).");
-
+fn build_general(b: &mut Builder, app: &super::App) {
+    let c = &app.config;
     b.sub("Discord", "Shows what you are doing in Discord (local pipe only)");
     if crate::discord::app_id_configured() {
         b.toggle(
@@ -1686,35 +1877,12 @@ fn build_app(b: &mut Builder, app: &super::App) {
         c.start_minimized,
         Act::SetKey("start_minimized", None),
     );
+    b.gap(20.0);
+}
 
+fn build_advanced(b: &mut Builder, app: &super::App) {
+    let c = &app.config;
     b.sub("Advanced", "Fine tuning");
-    b.toggle(
-        "Capture mouse cursor",
-        c.capture_cursor,
-        Act::SetKey("capture_cursor", None),
-    );
-    b.segs(
-        "Aspect ratio",
-        vec![
-            ("monitor", "Monitor"),
-            ("16:9", "16:9"),
-            ("16:10", "16:10"),
-            ("4:3", "4:3"),
-        ],
-        &c.aspect_ratio,
-        "aspect_ratio",
-    );
-    b.slider(
-        "Audio bitrate",
-        &format!("{} kbit/s", c.audio_bitrate_kbps),
-        frac_u32(
-            c.audio_bitrate_kbps,
-            crate::config::MIN_AUDIO_BITRATE_KBPS,
-            crate::config::MAX_AUDIO_BITRATE_KBPS,
-        ),
-        true,
-        SliderId::AudioBitrate,
-    );
     b.slider(
         "Buffer size (RAM)",
         &format!("{} MB", c.buffer_mb),
@@ -1731,8 +1899,36 @@ fn build_app(b: &mut Builder, app: &super::App) {
     }
     b.button("Open logs folder", false, Act::Button("open_logs"));
     b.button("Copy log", false, Act::Button("copy_log"));
+    b.gap(20.0);
+}
 
-    b.sub("Help", "Support");
+fn build_updates(b: &mut Builder, app: &super::App) {
+    let c = &app.config;
+    b.sub("Updates", "Checks GitHub Releases only: no telemetry, no account, no upload");
+    b.toggle(
+        "Download updates automatically",
+        c.auto_download_updates,
+        Act::SetKey("auto_download_updates", None),
+    );
+    b.toggle(
+        "Install updates automatically",
+        c.auto_install_updates,
+        Act::SetKey("auto_install_updates", None),
+    );
+    b.button("Check for updates", false, Act::Button("check_updates"));
+    b.text(&app.update_status());
+    if app.update_show_download() {
+        b.button("Download update", false, Act::Button("download_update"));
+    }
+    if app.update_show_install() {
+        b.button("Install update", true, Act::Button("install_update"));
+    }
+    b.text("Updates are installed only when idle (no long recording, player closed).");
+    b.gap(20.0);
+}
+
+fn build_help_feedback(b: &mut Builder, _app: &super::App) {
+    b.sub("Help / Feedback", "Support");
     b.button("Report a bug", false, Act::Button("report_bug"));
     b.button("Open logs", false, Act::Button("open_logs"));
     b.text("Report a bug opens an email to renderdrx@gmail.com.");

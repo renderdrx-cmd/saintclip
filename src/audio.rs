@@ -12,7 +12,7 @@ use crate::config::{AppVolume, Config};
 use crate::encoder::RawAudioBlock;
 use crate::log;
 use anyhow::{anyhow, bail, Context, Result};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
@@ -1114,6 +1114,29 @@ fn microphone_thread(
     unsafe { CoUninitialize() };
 }
 
+/// Starts the process loopback thread for one app.
+fn spawn_app_loopback(
+    name: String,
+    pid: u32,
+    tx: SyncSender<MixerInput>,
+    stop: Arc<AtomicBool>,
+) -> Result<JoinHandle<()>> {
+    let mut client = open_process_loopback(pid)?;
+    client.name = name.clone();
+    let app_name = name.clone();
+    let send_client = SendClient(client);
+    thread::Builder::new()
+        .name(format!("saintclip-audio-app-{name}"))
+        .spawn(move || {
+            log::guard_worker(
+                "saintclip-audio-app",
+                |_| {},
+                || app_loopback_thread(app_name, send_client.into_inner(), tx, stop),
+            );
+        })
+        .context("app audio thread could not be started")
+}
+
 /// Process loopback thread for one app: reads only this app's sound.
 fn app_loopback_thread(
     name: String,
@@ -1471,11 +1494,7 @@ pub fn start_audio(
         ));
     }
 
-    let mic_req = config.microphone.trim();
-    let mic_enabled = !(mic_req.is_empty()
-        || mic_req.eq_ignore_ascii_case("off")
-        || mic_req.eq_ignore_ascii_case("aus")
-        || mic_req == "-");
+    let mic_enabled = config.microphone_requested() && config.microphone_audio_enabled;
     let (mic, microphone_label, mic_initial_error) = if mic_enabled {
         match open_microphone(&config.microphone) {
             Ok(Some(mic)) => {
@@ -1504,50 +1523,84 @@ pub fn start_audio(
 
     let mut handles = Vec::new();
 
-    // Per-app volume: only active when at least one app differs from 100 %.
-    // Then every active audio app gets its own process loopback thread;
-    // otherwise the cheap device loopback is used.
-    let app_mode = config
-        .app_volumes
-        .iter()
-        .any(|a| (a.volume - 1.0).abs() > 0.001 && !normalize_app_name(&a.name).is_empty());
+    // Specific apps: every active audio app gets its own process loopback
+    // thread (new apps are added by the watcher below). In "All apps" mode the
+    // cheap device loopback is used unless one app has a custom volume.
+    let app_mode = config.audio_mode == "apps"
+        || config
+            .app_volumes
+            .iter()
+            .any(|a| (a.volume - 1.0).abs() > 0.001 && !normalize_app_name(&a.name).is_empty());
     let mut started_apps: Vec<String> = Vec::new();
     let mut app_failed = false;
+    let seen_apps: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     if app_mode {
         let apps = enumerate_active_apps();
         for (name, pid) in &apps {
-            match open_process_loopback(*pid) {
-                Ok(mut client) => {
-                    client.name = name.clone();
-                    let tx = mix_tx.clone();
-                    let stop = stop.clone();
-                    let app_name = name.clone();
-                    let send_client = SendClient(client);
-                    match thread::Builder::new()
-                        .name(format!("saintclip-audio-app-{name}"))
-                        .spawn(move || {
-                            log::guard_worker(
-                                "saintclip-audio-app",
-                                |_| {},
-                                || app_loopback_thread(app_name, send_client.into_inner(), tx, stop),
-                            );
-                        })
-                    {
-                        Ok(h) => {
-                            started_apps.push(name.clone());
-                            handles.push(h);
-                        }
-                        Err(e) => {
-                            log::warn(&format!("app audio thread '{name}' failed: {e}"));
-                            app_failed = true;
-                        }
-                    }
+            let key = normalize_app_name(name);
+            if key.is_empty() || !seen_apps.lock().map(|mut g| g.insert(key)).unwrap_or(false) {
+                continue;
+            }
+            match spawn_app_loopback(name.clone(), *pid, mix_tx.clone(), stop.clone()) {
+                Ok(h) => {
+                    started_apps.push(name.clone());
+                    handles.push(h);
                 }
                 Err(e) => {
                     log::warn(&format!("app audio '{name}' (PID {pid}) not available: {e:#}"));
                     app_failed = true;
                 }
             }
+        }
+        // New apps that start playing audio while recording appear
+        // automatically: one cheap enum every 1.5 s, no extra audio work.
+        let watch_tx = mix_tx.clone();
+        let watch_stop = stop.clone();
+        let watch_seen = seen_apps.clone();
+        if let Ok(h) = thread::Builder::new()
+            .name("saintclip-audio-app-watch".into())
+            .spawn(move || {
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                }
+                let mut children: Vec<JoinHandle<()>> = Vec::new();
+                while !watch_stop.load(Ordering::Relaxed) {
+                    for (name, pid) in enumerate_active_apps() {
+                        let key = normalize_app_name(&name);
+                        if key.is_empty() {
+                            continue;
+                        }
+                        let is_new = watch_seen
+                            .lock()
+                            .map(|mut g| g.insert(key))
+                            .unwrap_or(false);
+                        if !is_new {
+                            continue;
+                        }
+                        match spawn_app_loopback(name.clone(), pid, watch_tx.clone(), watch_stop.clone()) {
+                            Ok(h) => {
+                                log::info(&format!("App audio added while recording: {name}"));
+                                children.push(h);
+                            }
+                            Err(e) => {
+                                log::warn(&format!("app audio '{name}' (PID {pid}) not available: {e:#}"));
+                            }
+                        }
+                    }
+                    for _ in 0..15 {
+                        if watch_stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                for h in children {
+                    let _ = h.join();
+                }
+                unsafe { CoUninitialize() }
+            })
+        {
+            handles.push(h);
         }
     }
     if app_mode && !started_apps.is_empty() {

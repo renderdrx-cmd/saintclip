@@ -505,11 +505,8 @@ fn start_audio_state(
         }
         Err(e) => {
             let msg = format!("Audio not available: {e:#}");
-            microphone_enabled = !config.microphone.trim().is_empty()
-                && !matches!(
-                    config.microphone.trim().to_ascii_lowercase().as_str(),
-                    "off" | "aus" | "-"
-                );
+            microphone_enabled = config.microphone_requested()
+                && config.microphone_audio_enabled;
             system_state = AudioSourceState::new("System sound");
             microphone_state = AudioSourceState::new("Microphone");
             let prefix = if generation >= 100_000 {
@@ -668,7 +665,10 @@ fn run_engine(
     }
     config.sanitize();
 
-    let volumes = VolumeControl::new(config.system_volume, config.microphone_volume);
+    let volumes = VolumeControl::new(
+        config.effective_system_volume(),
+        config.effective_microphone_volume(),
+    );
     let mut video_ring = SampleRing::new(config.video_retention_100ns());
     let mut audio_ring = SampleRing::new(config.audio_retention_100ns());
     apply_buffer_limits(&mut video_ring, &mut audio_ring, &config);
@@ -1631,7 +1631,15 @@ fn run_engine(
                     || new.input_size != config.input_size
                     || new.input_keys != config.input_keys
                     || new.input_mouse != config.input_mouse;
+                let wants_app_mode = |cfg: &Config| {
+                    cfg.audio_mode == "apps"
+                        || cfg.app_volumes.iter().any(|a| {
+                            (a.volume - 1.0).abs() > 0.001 && !a.name.trim().is_empty()
+                        })
+                };
                 let audio_changed = new.microphone != config.microphone
+                    || new.microphone_audio_enabled != config.microphone_audio_enabled
+                    || wants_app_mode(&new) != wants_app_mode(&config)
                     || new.audio_bitrate_kbps != config.audio_bitrate_kbps
                     || new.audio_mono != config.audio_mono
                     || new.ptt_enabled != config.ptt_enabled
@@ -1668,7 +1676,10 @@ fn run_engine(
                     }
                 }
                 config = new;
-                volumes.set(config.system_volume, config.microphone_volume);
+                volumes.set(
+                    config.effective_system_volume(),
+                    config.effective_microphone_volume(),
+                );
                 volumes.set_app_volumes(&config.app_volumes);
                 video_ring.set_retention(config.video_retention_100ns());
                 audio_ring.set_retention(config.audio_retention_100ns());

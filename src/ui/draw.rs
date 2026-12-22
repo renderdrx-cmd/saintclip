@@ -1812,26 +1812,75 @@ impl Renderer {
             false,
             s,
         )?;
-        for (sec, rect) in &sl.nav {
-            let active = app.settings_section == *sec;
-            let hover = rect.contains(mouse.0, mouse.1);
-            if active {
-                self.fill_round(*rect, 7.0 * s, t.text, 0.10)?;
-            } else if hover {
-                self.fill_round(*rect, 7.0 * s, t.text, 0.05)?;
-            }
+        // Search settings
+        self.fill_round(sl.search, 7.0 * s, t.line, 0.55)?;
+        self.stroke_round(
+            sl.search,
+            7.0 * s,
+            if app.settings_search_focus { t.text } else { t.line },
+            1.0,
+            s,
+        )?;
+        let s_text = if app.settings_search.is_empty() && !app.settings_search_focus {
+            "Search Settings".to_string()
+        } else if app.settings_search.is_empty() {
+            "|".to_string()
+        } else if app.settings_search_focus {
+            format!("{}|", app.settings_search)
+        } else {
+            app.settings_search.clone()
+        };
+        self.text(
+            &s_text,
+            Rect::new(sl.search.x + px(11.0), sl.search.y, sl.search.w - px(22.0), sl.search.h),
+            12.0,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            if app.settings_search.is_empty() && !app.settings_search_focus {
+                t.dimmed
+            } else {
+                t.text
+            },
+            1.0,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+            true,
+            s,
+        )?;
+        // Grouped page list
+        for (group, header, rows) in &sl.nav_groups {
             self.text(
-                super::layout::section_title(*sec),
-                Rect::new(rect.x + px(12.0), rect.y, rect.w - px(24.0), rect.h),
-                13.0,
-                if active { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_MEDIUM },
-                if active { t.text } else { t.secondary },
+                group,
+                *header,
+                9.5,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                t.dimmed,
                 1.0,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 false,
                 false,
                 s,
             )?;
+            for (sec, rect) in rows {
+                let active = app.settings_section == *sec;
+                let hover = rect.contains(mouse.0, mouse.1);
+                if active {
+                    self.fill_round(*rect, 7.0 * s, t.text, 0.10)?;
+                } else if hover {
+                    self.fill_round(*rect, 7.0 * s, t.text, 0.05)?;
+                }
+                self.text(
+                    super::layout::section_nav_title(*sec),
+                    Rect::new(rect.x + px(12.0), rect.y, rect.w - px(24.0), rect.h),
+                    12.5,
+                    if active { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_MEDIUM },
+                    if active { t.text } else { t.secondary },
+                    1.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                    false,
+                    s,
+                )?;
+            }
         }
         let ver_hover = sl.version.contains(mouse.0, mouse.1);
         self.text(
@@ -2163,6 +2212,108 @@ impl Renderer {
                 if w > 1.0 {
                     self.fill_round(Rect::new(bar.x, bar.y, w, bar.h), 4.0 * s, t.text, 0.9)?;
                 }
+            }
+            WKind::AudioRow { checked, frac, enabled, icon } => {
+                self.fill_rect(
+                    Rect::new(r.x, r.bottom() - 1.0, r.w, 1.0),
+                    t.line,
+                    0.7,
+                )?;
+                let cr = super::layout::audio_check_rect(r, s);
+                if *checked {
+                    self.fill_round(cr, 4.0 * s, t.text, 1.0)?;
+                    let cx = cr.x + cr.w * 0.5;
+                    let cy = cr.y + cr.h * 0.5;
+                    self.line(
+                        cx - 4.5 * s,
+                        cy + 0.5 * s,
+                        cx - 1.2 * s,
+                        cy + 3.6 * s,
+                        t.bg,
+                        1.0,
+                        1.8 * s,
+                    )?;
+                    self.line(
+                        cx - 1.2 * s,
+                        cy + 3.6 * s,
+                        cx + 4.8 * s,
+                        cy - 3.4 * s,
+                        t.bg,
+                        1.0,
+                        1.8 * s,
+                    )?;
+                } else {
+                    self.stroke_round(
+                        cr,
+                        4.0 * s,
+                        if hover { t.text } else { t.line },
+                        1.5,
+                        s,
+                    )?;
+                }
+                // Monochrome source icon
+                let ix = r.x + px(50.0);
+                let iy = r.y + r.h * 0.5;
+                match icon {
+                    super::layout::AudioIcon::Game => {
+                        self.fill_round(Rect::new(ix - px(9.0), iy - px(5.0), px(18.0), px(10.0)), 5.0 * s, t.secondary, 0.95)?;
+                        self.fill_circle(ix - px(4.0), iy, px(1.6), t.bg, 1.0)?;
+                        self.fill_circle(ix + px(4.0), iy, px(1.6), t.bg, 1.0)?;
+                    }
+                    super::layout::AudioIcon::Microphone => {
+                        self.fill_round(Rect::new(ix - px(4.0), iy - px(8.0), px(8.0), px(11.0)), 4.0 * s, t.secondary, 0.95)?;
+                        self.line(ix - px(6.0), iy + px(4.0), ix + px(6.0), iy + px(4.0), t.secondary, 0.95, 1.4 * s)?;
+                        self.line(ix, iy + px(4.0), ix, iy + px(8.0), t.secondary, 0.95, 1.4 * s)?;
+                    }
+                    super::layout::AudioIcon::ClipSound => {
+                        self.fill_round(Rect::new(ix - px(7.0), iy - px(4.0), px(6.0), px(8.0)), 2.0 * s, t.secondary, 0.95)?;
+                        self.line(ix - px(1.0), iy - px(4.0), ix + px(5.0), iy - px(8.0), t.secondary, 0.95, 1.4 * s)?;
+                        self.line(ix + px(5.0), iy - px(8.0), ix + px(5.0), iy + px(8.0), t.secondary, 0.95, 1.4 * s)?;
+                        self.line(ix - px(1.0), iy + px(4.0), ix + px(5.0), iy + px(8.0), t.secondary, 0.95, 1.4 * s)?;
+                    }
+                    super::layout::AudioIcon::App(name) => {
+                        self.fill_circle(ix, iy, px(9.0), t.line, 1.0)?;
+                        let letter: String = name.chars().next().unwrap_or('?').to_uppercase().collect();
+                        self.text(
+                            &letter,
+                            Rect::new(ix - px(9.0), iy - px(8.0), px(18.0), px(16.0)),
+                            10.0,
+                            DWRITE_FONT_WEIGHT_BOLD,
+                            t.secondary,
+                            1.0,
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                            false,
+                            false,
+                            s,
+                        )?;
+                    }
+                }
+                let sr = super::layout::audio_slider_rect(r, s);
+                self.text(
+                    &wd.label,
+                    Rect::new(r.x + px(68.0), r.y, (sr.x - r.x - px(76.0)).max(px(40.0)), r.h),
+                    13.0,
+                    DWRITE_FONT_WEIGHT_MEDIUM,
+                    if *checked { t.text } else { t.secondary },
+                    1.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                    true,
+                    s,
+                )?;
+                self.draw_slider(sr, *frac, *enabled && *checked, t, s)?;
+                self.text(
+                    &wd.value,
+                    Rect::new(r.right() - px(60.0), r.y, px(52.0), r.h),
+                    12.0,
+                    DWRITE_FONT_WEIGHT_MEDIUM,
+                    if *checked { t.text } else { t.dimmed },
+                    1.0,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    false,
+                    true,
+                    s,
+                )?;
             }
         }
         Ok(())

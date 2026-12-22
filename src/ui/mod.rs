@@ -105,10 +105,47 @@ pub enum Tab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
-    Recording,
-    Storage,
+    CaptureHotkeys,
+    RecorderSettings,
+    Quality,
+    Audio,
+    VideoOverlays,
+    ScreenRecording,
+    CustomGames,
+    PcStorage,
     Library,
-    App,
+    VideoEditor,
+    SoundAlerts,
+    Overlay,
+    General,
+    Advanced,
+    Updates,
+    HelpFeedback,
+}
+
+pub const SETTINGS_SECTION_COUNT: usize = 16;
+
+impl Section {
+    pub fn index(self) -> usize {
+        match self {
+            Section::CaptureHotkeys => 0,
+            Section::RecorderSettings => 1,
+            Section::Quality => 2,
+            Section::Audio => 3,
+            Section::VideoOverlays => 4,
+            Section::ScreenRecording => 5,
+            Section::CustomGames => 6,
+            Section::PcStorage => 7,
+            Section::Library => 8,
+            Section::VideoEditor => 9,
+            Section::SoundAlerts => 10,
+            Section::Overlay => 11,
+            Section::General => 12,
+            Section::Advanced => 13,
+            Section::Updates => 14,
+            Section::HelpFeedback => 15,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,8 +159,6 @@ pub enum Filter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SliderId {
-    SystemVolume,
-    MicVolume,
     MainClip,
     ExtraClip(usize),
     Bitrate,
@@ -166,6 +201,7 @@ pub enum PopupKind {
     WebcamDevice,
     AlbumPick,
     SaveDir,
+    AudioMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +254,7 @@ pub enum Act {
     RemoveExtraHotkey(usize),
     RemoveGame(usize),
     RemoveWatchDir(usize),
+    AudioToggle(String),
 }
 
 pub struct Popup {
@@ -336,8 +373,11 @@ pub struct App {
     mic_devices: Vec<String>,
     cameras: Vec<String>,
     audio_apps: Vec<String>,
+    audio_drag: Option<String>,
     gallery_scroll: f32,
-    settings_scroll: [f32; 4],
+    settings_scroll: [f32; SETTINGS_SECTION_COUNT],
+    settings_search: String,
+    settings_search_focus: bool,
     last_clip_count: u32,
     last_event: u32,
     last_status: Status,
@@ -874,6 +914,19 @@ impl App {
         }
     }
 
+    fn refresh_settings_devices(&mut self, sec: Section) {
+        match sec {
+            Section::Audio => {
+                self.mic_devices = list_microphones();
+                self.audio_apps = list_audio_apps();
+            }
+            Section::VideoOverlays => {
+                self.cameras = webcam::list_cameras();
+            }
+            _ => {}
+        }
+    }
+
     fn update_tray_tip(&mut self) {
         let tip = if self.last_status.long_recording {
             "saintclip – Long recording running".to_string()
@@ -994,7 +1047,9 @@ impl App {
     }
 
     fn finish_drag(&mut self) {
-        if self.drag.take().is_none() {
+        let had_drag = self.drag.take().is_some();
+        let had_audio = self.audio_drag.take().is_some();
+        if !had_drag && !had_audio {
             return;
         }
         unsafe {
@@ -1012,6 +1067,87 @@ impl App {
             SetCapture(self.hwnd);
         }
         self.drag_slider_to(kind, x);
+    }
+
+    fn begin_audio_drag(&mut self, key: String, x: f32) {
+        self.audio_drag = Some(key.clone());
+        unsafe {
+            SetCapture(self.hwnd);
+        }
+        self.drag_audio_to(&key, x);
+    }
+
+    fn drag_audio_to(&mut self, key: &str, mx: f32) {
+        let l = compute(self);
+        let rect = l
+            .settings
+            .widgets
+            .iter()
+            .find(|wd| matches!(wd.kind, layout::WKind::AudioRow { .. }) && wd.active == key)
+            .map(|wd| layout::audio_slider_rect(wd.rect, self.scale))
+            .unwrap_or_default();
+        if rect.w <= 1.0 {
+            return;
+        }
+        let frac = slider_fraction(rect, self.scale, mx);
+        let gain = ((frac * 20.0).round() / 20.0).clamp(0.0, 1.0);
+        match key {
+            "__system" => self.apply_local(true, |c| c.system_volume = gain),
+            "__mic" => self.apply_local(true, |c| c.microphone_volume = gain),
+            "__clip_sound" => self.apply_local(false, |c| c.clip_sound_volume = gain),
+            other => {
+                let Some(name) = other.strip_prefix("app:") else {
+                    return;
+                };
+                let name = name.to_string();
+                self.apply_local(true, |c| {
+                    if let Some(a) = c
+                        .app_volumes
+                        .iter_mut()
+                        .find(|a| app_key(&a.name) == app_key(&name))
+                    {
+                        a.volume = gain;
+                    } else if (gain - 1.0).abs() > 0.001 && c.app_volumes.len() < 16 {
+                        c.app_volumes.push(crate::config::AppVolume {
+                            name: name.clone(),
+                            volume: gain,
+                        });
+                    }
+                });
+            }
+        }
+    }
+
+    fn toggle_audio_source(&mut self, key: &str) {
+        match key {
+            "__system" => self.apply_full(|c| c.system_audio_enabled = !c.system_audio_enabled),
+            "__mic" => self.apply_full(|c| {
+                if !c.microphone_audio_enabled && !c.microphone_requested() {
+                    c.microphone = "default".to_string();
+                }
+                c.microphone_audio_enabled = !c.microphone_audio_enabled;
+            }),
+            "__clip_sound" => {
+                self.apply_full(|c| c.clip_sound_enabled = !c.clip_sound_enabled)
+            }
+            other => {
+                let Some(name) = other.strip_prefix("app:") else {
+                    return;
+                };
+                let name = name.to_string();
+                self.apply_full(|c| {
+                    let key = app_key(&name);
+                    if let Some(a) = c.app_volumes.iter_mut().find(|a| app_key(&a.name) == key) {
+                        a.volume = if a.volume > 0.001 { 0.0 } else { 1.0 };
+                    } else if c.app_volumes.len() < 16 {
+                        c.app_volumes.push(crate::config::AppVolume {
+                            name: name.clone(),
+                            volume: 0.0,
+                        });
+                    }
+                });
+            }
+        }
     }
 
     fn refresh_shown(&mut self) {
@@ -1684,10 +1820,7 @@ impl App {
                 t.hide();
             }
         }
-        if self.settings_section == Section::Recording {
-            self.mic_devices = list_microphones();
-            self.audio_apps = list_audio_apps();
-        }
+        self.refresh_settings_devices(self.settings_section);
         self.mic_test = false;
         self.update_tray_tip();
         log::info(&format!("Settings loaded from {}", path.display()));
@@ -1845,6 +1978,18 @@ impl App {
                     .collect();
                 self.build_popup(PopupKind::WebcamDevice, anchor, options);
             }
+            PopupKind::AudioMode => {
+                let cur = self.config.audio_mode.as_str();
+                let options = vec![
+                    (
+                        "Specific apps".to_string(),
+                        "apps".to_string(),
+                        cur == "apps",
+                    ),
+                    ("All apps".to_string(), "all".to_string(), cur == "all"),
+                ];
+                self.build_popup(PopupKind::AudioMode, anchor, options);
+            }
             PopupKind::SaveDir => {
                 let cur = self.config.resolved_save_dir();
                 let options: Vec<(String, String, bool)> = self
@@ -1897,6 +2042,7 @@ impl App {
                 }),
                 PopupKind::WebcamDevice => self.apply_full(|c| c.webcam_device = value),
                 PopupKind::SaveDir => self.apply_full(|c| c.save_dir = value),
+                PopupKind::AudioMode => self.apply_full(|c| c.audio_mode = value),
                 PopupKind::AlbumPick => {
                     if let Some(state) = self.album_pick.take() {
                         if value == "__new__" {
@@ -2253,6 +2399,11 @@ impl App {
                 self.toggle_fullscreen();
                 return;
             }
+            if self.settings_search_focus {
+                self.settings_search_focus = false;
+                self.invalidate();
+                return;
+            }
             if self.search_focus {
                 self.search_focus = false;
                 self.invalidate();
@@ -2334,6 +2485,7 @@ impl App {
             || self.tag_edit.is_some()
             || self.album_modal.is_some()
             || self.search_focus
+            || self.settings_search_focus
         {
             match vk {
                 0x08 => {
@@ -2344,6 +2496,8 @@ impl App {
                         t.buffer.pop();
                     } else if let Some(a) = self.album_modal.as_mut() {
                         a.buffer.pop();
+                    } else if self.settings_search_focus {
+                        self.settings_search.pop();
                     } else if self.search_focus {
                         self.search.pop();
                         self.selected_clips.clear();
@@ -2535,6 +2689,13 @@ impl App {
         if let Some(r) = self.rename.as_mut() {
             if r.buffer.chars().count() < 120 {
                 r.buffer.push(ch);
+            }
+            self.invalidate();
+            return;
+        }
+        if self.settings_search_focus {
+            if self.settings_search.chars().count() < 60 {
+                self.settings_search.push(ch);
             }
             self.invalidate();
             return;
@@ -2748,33 +2909,18 @@ impl App {
 
     fn drag_slider_to(&mut self, kind: SliderId, mx: f32) {
         let l = compute(self);
-        let rect = match kind {
-            SliderId::SystemVolume | SliderId::MicVolume => {
-                let mut found = Rect::default();
-                for wd in &l.settings.widgets {
-                    if wd.act == Some(Act::Slider(kind)) {
-                        let r = wd.rect;
-                        found = Rect::new(r.x, r.y + 22.0 * self.scale, r.w, 24.0 * self.scale);
-                    }
-                }
-                found
+        let mut rect = Rect::default();
+        for wd in &l.settings.widgets {
+            if wd.act == Some(Act::Slider(kind)) {
+                let r = wd.rect;
+                rect = Rect::new(r.x, r.y + 22.0 * self.scale, r.w, 24.0 * self.scale);
             }
-            _ => {
-                let mut found = Rect::default();
-                for wd in &l.settings.widgets {
-                    if wd.act == Some(Act::Slider(kind)) {
-                        let r = wd.rect;
-                        found = Rect::new(r.x, r.y + 22.0 * self.scale, r.w, 24.0 * self.scale);
-                    }
-                }
-                found
-            }
-        };
+        }
         if rect.w <= 1.0 {
             return;
         }
         let frac = slider_fraction(rect, self.scale, mx);
-        let live = matches!(kind, SliderId::SystemVolume | SliderId::MicVolume);
+        let live = false;
         match kind {
             SliderId::MainClip => {
                 let v = (crate::config::MIN_CLIP_SECONDS as f32
@@ -2793,14 +2939,6 @@ impl App {
                         e.seconds = v;
                     }
                 });
-            }
-            SliderId::SystemVolume => {
-                let v = ((frac * 2.0 * 20.0).round() / 20.0).clamp(0.0, 2.0);
-                self.apply_local(live, |c| c.system_volume = v);
-            }
-            SliderId::MicVolume => {
-                let v = ((frac * 2.0 * 20.0).round() / 20.0).clamp(0.0, 2.0);
-                self.apply_local(live, |c| c.microphone_volume = v);
             }
             SliderId::Bitrate => {
                 let raw = MIN_BITRATE_KBPS as f32
@@ -3321,7 +3459,7 @@ impl App {
         // Sidebar
         if m.logo.contains(x, y) {
             if shift {
-                self.open_settings(Section::App);
+                self.open_settings(Section::Updates);
             }
             return;
         }
@@ -3364,11 +3502,11 @@ impl App {
             return;
         }
         if m.version.contains(x, y) {
-            self.open_settings(Section::App);
+            self.open_settings(Section::Updates);
             return;
         }
         if m.gear.contains(x, y) {
-            self.open_settings(Section::Recording);
+            self.open_settings(Section::RecorderSettings);
             return;
         }
         if !m.content.contains(x, y) {
@@ -3569,10 +3707,8 @@ impl App {
         self.album_modal = None;
         self.album_pick = None;
         self.search_focus = false;
-        if section == Section::Recording {
-            self.mic_devices = list_microphones();
-            self.audio_apps = list_audio_apps();
-        }
+        self.settings_search_focus = false;
+        self.refresh_settings_devices(section);
         self.invalidate();
     }
 
@@ -3583,29 +3719,53 @@ impl App {
             self.invalidate();
             return;
         }
-        if sl.version.contains(x, y) {
-            self.settings_section = Section::App;
+        if sl.search.contains(x, y) {
+            self.settings_search_focus = true;
+            self.search_focus = false;
             self.invalidate();
             return;
         }
-        for (sec, rect) in &sl.nav {
-            if rect.contains(x, y) {
-                self.settings_section = *sec;
-                if *sec == Section::Recording {
-                    self.mic_devices = list_microphones();
-                    self.cameras = webcam::list_cameras();
-                    self.audio_apps = list_audio_apps();
-                }
-                self.invalidate();
-                return;
-            }
-        }
-        if !sl.content.contains(x, y) {
+        if sl.version.contains(x, y) {
+            self.settings_section = Section::Updates;
+            self.settings_search_focus = false;
+            self.invalidate();
             return;
         }
+        let clicked_nav = sl
+            .nav_groups
+            .iter()
+            .flat_map(|(_, _, rows)| rows.iter())
+            .find(|(_, rect)| rect.contains(x, y))
+            .map(|(sec, _)| *sec);
+        if let Some(sec) = clicked_nav {
+            self.settings_section = sec;
+            self.settings_search_focus = false;
+            self.refresh_settings_devices(sec);
+            self.invalidate();
+            return;
+        }
+        if !sl.content.contains(x, y) {
+            if !sl.sidebar.contains(x, y) {
+                self.settings_search_focus = false;
+            }
+            return;
+        }
+        self.settings_search_focus = false;
         let Some(wd) = sl.widgets.iter().find(|wd| wd.rect.contains(x, y)) else {
             return;
         };
+        if let layout::WKind::AudioRow { .. } = &wd.kind {
+            let slider = layout::audio_slider_rect(wd.rect, self.scale);
+            let check = layout::audio_check_rect(wd.rect, self.scale);
+            let key = wd.active.clone();
+            if slider.contains(x, y) || (x >= slider.x && x <= slider.right()) {
+                self.begin_audio_drag(key, x);
+            } else if check.contains(x, y) {
+                self.toggle_audio_source(&key);
+            }
+            self.invalidate();
+            return;
+        }
         let Some(act) = wd.act.clone() else {
             return;
         };
@@ -3674,6 +3834,7 @@ impl App {
                 }
             }
             Act::Button(name) => self.run_button(name),
+            Act::AudioToggle(key) => self.toggle_audio_source(&key),
             Act::SetKey(key, value) => match &wd.kind {
                 layout::WKind::Dropdown if key == "app_volume" => {
                     if let Some(name) = value {
@@ -4026,6 +4187,9 @@ impl App {
         if let Some(kind) = self.drag {
             self.drag_slider_to(kind, x);
         }
+        if let Some(key) = self.audio_drag.clone() {
+            self.drag_audio_to(&key, x);
+        }
         self.invalidate();
     }
 
@@ -4033,7 +4197,7 @@ impl App {
         if let Some(ed) = self.editor.as_mut() {
             ed.dragging = None;
         }
-        if self.drag.is_some() {
+        if self.drag.is_some() || self.audio_drag.is_some() {
             self.finish_drag();
         }
     }
@@ -4068,12 +4232,7 @@ impl App {
                 if !l.settings.content.contains(self.mouse.0, self.mouse.1) {
                     return;
                 }
-                let idx = match self.settings_section {
-                    Section::Recording => 0,
-                    Section::Storage => 1,
-                    Section::Library => 2,
-                    Section::App => 3,
-                };
+                let idx = self.settings_section.index();
                 let step = 64.0 * self.scale;
                 self.settings_scroll[idx] = (self.settings_scroll[idx]
                     - (delta as f32 / 120.0) * step)
@@ -5719,7 +5878,7 @@ impl App {
                 }
                 self.reload_gallery();
                 if self.config.sound_alerts && st.last_kind != "error" {
-                    play_alert();
+                    play_alert(&self.config);
                 }
                 if self.config.toast {
                     let label = match st.last_kind.as_str() {
@@ -5737,7 +5896,7 @@ impl App {
             self.last_event = st.last_event;
             changed = true;
             if self.config.sound_alerts {
-                play_alert();
+                play_alert(&self.config);
             }
             if self.config.toast {
                 if let Some(t) = self.toast.as_mut() {
@@ -5753,6 +5912,13 @@ impl App {
         // level, max 2000 entries each) and visible cards/player file. A new
         // or removed file reloads the gallery; a missing file is cleaned up.
         if self.tick % 5 == 0 {
+            if self.view == View::Settings && self.settings_section == Section::Audio {
+                let apps = list_audio_apps();
+                if apps != self.audio_apps {
+                    self.audio_apps = apps;
+                    changed = true;
+                }
+            }
             let dirs = self.config.resolved_watch_dirs();
             let snap = gallery::watch_fingerprint(&dirs, gallery::MAX_FOLDER_ENTRIES);
             if snap != self.watch_snapshot {
@@ -5848,7 +6014,7 @@ impl App {
         }
         let l = compute(self);
         self.gallery_scroll = self.gallery_scroll.clamp(0.0, l.main.max_scroll);
-        for i in 0..4 {
+        for i in 0..SETTINGS_SECTION_COUNT {
             self.settings_scroll[i] = self.settings_scroll[i].clamp(0.0, l.settings.max_scroll);
         }
         self.popup = None;
@@ -5896,15 +6062,75 @@ impl App {
     }
 }
 
-fn play_alert() {
-    unsafe {
-        use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
-        let _ = PlaySoundW(
-            w!("SystemAsterisk"),
-            windows::Win32::Foundation::HMODULE::default(),
-            SND_ALIAS | SND_ASYNC | SND_NODEFAULT,
-        );
+fn app_key(name: &str) -> String {
+    let trimmed = name.trim();
+    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base);
+    stem.trim().to_lowercase()
+}
+
+fn play_alert(config: &Config) {
+    if !config.clip_sound_enabled {
+        return;
     }
+    let vol = config.clip_sound_volume.clamp(0.0, 1.0);
+    if vol <= 0.001 {
+        return;
+    }
+    // Short soft tone at the configured volume, played on its own thread so
+    // the UI stays responsive.
+    std::thread::spawn(move || unsafe {
+        use windows::Win32::Media::Audio::{
+            waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutUnprepareHeader,
+            waveOutWrite, CALLBACK_NULL, HWAVEOUT, WAVEFORMATEX, WAVEHDR, WAVE_FORMAT_PCM,
+            WAVE_MAPPER,
+        };
+        let rate = 48_000u32;
+        let dur = 0.09f32;
+        let n = (rate as f32 * dur) as usize;
+        let mut pcm: Vec<i16> = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f32 / rate as f32;
+            let env = 1.0 - i as f32 / n as f32;
+            let s = (t * 880.0 * 2.0 * std::f32::consts::PI).sin() * 0.22 * vol * env;
+            pcm.push((s.clamp(-1.0, 1.0) * 32767.0) as i16);
+        }
+        let fmt = WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_PCM as u16,
+            nChannels: 1,
+            nSamplesPerSec: rate,
+            nAvgBytesPerSec: rate * 2,
+            nBlockAlign: 2,
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        let mut handle = HWAVEOUT::default();
+        if waveOutOpen(Some(&mut handle), WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) != 0 {
+            return;
+        }
+        let mut hdr = Box::new(WAVEHDR {
+            lpData: windows::core::PSTR(pcm.as_mut_ptr() as *mut u8),
+            dwBufferLength: (pcm.len() * 2) as u32,
+            dwBytesRecorded: 0,
+            dwUser: 0,
+            dwFlags: 0,
+            dwLoops: 0,
+            lpNext: std::ptr::null_mut(),
+            reserved: 0,
+        });
+        if waveOutPrepareHeader(handle, &mut *hdr, size_of::<WAVEHDR>() as u32) != 0 {
+            let _ = waveOutClose(handle);
+            return;
+        }
+        if waveOutWrite(handle, &mut *hdr, size_of::<WAVEHDR>() as u32) == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(160));
+        }
+        let _ = waveOutUnprepareHeader(handle, &mut *hdr, size_of::<WAVEHDR>() as u32);
+        let _ = waveOutClose(handle);
+    });
 }
 
 fn copy_to_clipboard(hwnd: HWND, text: &str) -> Result<()> {
@@ -6334,7 +6560,7 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         cameras,
         audio_apps,
         gallery_scroll: 0.0,
-        settings_scroll: [0.0; 4],
+        settings_scroll: [0.0; SETTINGS_SECTION_COUNT],
         last_clip_count: 0,
         last_event: 0,
         last_status: Status::default(),
@@ -6369,7 +6595,10 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         tab: Tab::Library,
         search: String::new(),
         search_focus: false,
-        settings_section: Section::Recording,
+        settings_section: Section::RecorderSettings,
+        settings_search: String::new(),
+        settings_search_focus: false,
+        audio_drag: None,
         autostart: autostart::is_enabled(),
         mic_test: false,
         player: None,

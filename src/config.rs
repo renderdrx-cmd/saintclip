@@ -244,6 +244,14 @@ pub struct Config {
     pub system_volume: f32,
     /// Lautstaerke Mikrofon (0.0..2.0).
     pub microphone_volume: f32,
+    /// Include PC/game audio in the clip (checkbox in Recording Audio).
+    pub system_audio_enabled: bool,
+    /// Include the microphone in the clip.
+    pub microphone_audio_enabled: bool,
+    /// Include saintclip's own sound alerts in the clip.
+    pub clip_sound_enabled: bool,
+    /// Volume of saintclip's own sound alerts (0.0..1.0).
+    pub clip_sound_volume: f32,
     /// AAC-Bitrate in kbit/s (64..320).
     pub audio_bitrate_kbps: u32,
     /// Write the clip audio as one mono channel (default off).
@@ -344,6 +352,10 @@ impl Default for Config {
             capture_cursor: true,
             system_volume: 1.0,
             microphone_volume: 1.0,
+            system_audio_enabled: true,
+            microphone_audio_enabled: true,
+            clip_sound_enabled: true,
+            clip_sound_volume: 1.0,
             audio_bitrate_kbps: DEFAULT_AUDIO_BITRATE_KBPS,
             audio_mono: false,
             ptt_enabled: false,
@@ -398,6 +410,32 @@ pub struct TargetDimensions {
 }
 
 impl Config {
+    /// PC sound volume for the mixer: 0 when the source is unchecked.
+    pub fn effective_system_volume(&self) -> f32 {
+        if self.system_audio_enabled {
+            self.system_volume.clamp(0.0, 2.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Microphone volume for the mixer: 0 when the source is unchecked.
+    pub fn effective_microphone_volume(&self) -> f32 {
+        if self.microphone_audio_enabled {
+            self.microphone_volume.clamp(0.0, 2.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// True when the microphone device is switched on (not "off").
+    pub fn microphone_requested(&self) -> bool {
+        let req = self.microphone.trim();
+        !(req.is_empty()
+            || req.eq_ignore_ascii_case("off")
+            || req.eq_ignore_ascii_case("aus")
+            || req == "-")
+    }
     /// Ordner mit Konfiguration und Log: `%APPDATA%\saintclip`.
     pub fn app_data_dir() -> PathBuf {
         let base = std::env::var_os("APPDATA")
@@ -507,6 +545,7 @@ impl Config {
         normalize_hotkey(&mut self.hotkey, "F9");
         self.system_volume = self.system_volume.clamp(0.0, 2.0);
         self.microphone_volume = self.microphone_volume.clamp(0.0, 2.0);
+        self.clip_sound_volume = self.clip_sound_volume.clamp(0.0, 1.0);
         self.webcam_device = self.webcam_device.trim().to_string();
         self.webcam_size = self.webcam_size.trim().to_ascii_lowercase();
         if !matches!(self.webcam_size.as_str(), "small" | "medium" | "large") {
