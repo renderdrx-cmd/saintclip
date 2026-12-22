@@ -1329,6 +1329,39 @@ fn build_recording(b: &mut Builder, app: &super::App) {
         b.dim_text("Connect a camera to use the webcam overlay.");
     }
 
+    // ---------------- Input overlay ----------------
+    b.divider();
+    b.sub(
+        "Input overlay",
+        "Shows recent keys and mouse clicks in a corner of the recorded video; local, only while recording",
+    );
+    b.toggle(
+        "Input overlay",
+        c.input_overlay,
+        Act::SetKey("input_overlay", None),
+    );
+    b.text(&app.input_overlay_status());
+    b.segs(
+        "Position",
+        vec![
+            ("top_left", "Top left"),
+            ("top_right", "Top right"),
+            ("bottom_left", "Bottom left"),
+            ("bottom_right", "Bottom right"),
+        ],
+        &c.input_position,
+        "input_position",
+    );
+    b.segs(
+        "Size",
+        vec![("small", "Small"), ("medium", "Medium"), ("large", "Large")],
+        &c.input_size,
+        "input_size",
+    );
+    b.toggle("Keys", c.input_keys, Act::SetKey("input_keys", None));
+    b.toggle("Mouse clicks", c.input_mouse, Act::SetKey("input_mouse", None));
+    b.dim_text("Shows up to 3 recent keys or clicks for about 1 s, then fades out. Nothing is stored or sent.");
+
     // ---------------- Monitor ----------------
     b.sub("Monitor", "Primary monitor, all monitors side by side or a single monitor");
     b.dropdown(

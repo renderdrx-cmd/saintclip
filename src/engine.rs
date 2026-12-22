@@ -315,7 +315,24 @@ impl VideoPipeline {
         };
         let webcam = crate::webcam::start_overlay(config, target.width, target.height, status);
         let composite = webcam.as_ref().map(|w| w.composite());
-        let worker = spawn_video_worker(params, raw_rx, events.clone(), generation, composite);
+        let input_overlay = if config.input_overlay {
+            Some(crate::input::compositor(
+                &config.input_position,
+                &config.input_size,
+                config.input_keys,
+                config.input_mouse,
+            ))
+        } else {
+            None
+        };
+        let worker = spawn_video_worker(
+            params,
+            raw_rx,
+            events.clone(),
+            generation,
+            composite,
+            input_overlay,
+        );
         let capture_stop = Arc::new(AtomicBool::new(false));
         let capture_worker = spawn_capture_worker(
             config.clone(),
@@ -1501,7 +1518,12 @@ fn run_engine(
                     || new.webcam_device != config.webcam_device
                     || new.webcam_size != config.webcam_size
                     || new.webcam_corner != config.webcam_corner
-                    || new.webcam_mirror != config.webcam_mirror;
+                    || new.webcam_mirror != config.webcam_mirror
+                    || new.input_overlay != config.input_overlay
+                    || new.input_position != config.input_position
+                    || new.input_size != config.input_size
+                    || new.input_keys != config.input_keys
+                    || new.input_mouse != config.input_mouse;
                 let audio_changed = new.microphone != config.microphone
                     || new.audio_bitrate_kbps != config.audio_bitrate_kbps;
                 let mode_changed = new.game_mode != config.game_mode

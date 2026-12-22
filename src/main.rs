@@ -38,6 +38,7 @@ mod tray;
 mod ui;
 mod update;
 mod util;
+mod input;
 mod voice;
 mod webcam;
 

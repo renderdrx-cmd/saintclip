@@ -13,6 +13,7 @@ use crate::discord;
 use crate::editor;
 use crate::voice;
 use crate::webcam;
+use crate::input;
 use crate::config::{
     hotkey_from_parts, parse_hotkey_combo, Config, ExtraHotkey, GameSetting, Hotkey,
     HK_MOD_ALT, HK_MOD_CONTROL, HK_MOD_SHIFT, HK_MOD_WIN, MAX_AUDIO_BITRATE_KBPS,
@@ -392,6 +393,8 @@ pub struct App {
     voice_last_active: Option<bool>,
     voice_status_last: String,
     voice_start_error: Option<String>,
+    input_overlay: Option<input::InputOverlayWorker>,
+    input_overlay_failed: bool,
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -3382,6 +3385,9 @@ impl App {
                 self.apply_full(|c| c.webcam_overlay = on);
             }
             "webcam_mirror" => self.apply_full(|c| c.webcam_mirror = on),
+            "input_overlay" => self.apply_full(|c| c.input_overlay = on),
+            "input_keys" => self.apply_full(|c| c.input_keys = on),
+            "input_mouse" => self.apply_full(|c| c.input_mouse = on),
             "capture_cursor" => self.apply_full(|c| c.capture_cursor = on),
             "mic_test" => self.mic_test = on,
             "autostart" => {
@@ -3436,6 +3442,8 @@ impl App {
             "aspect_ratio" => self.apply_full(|c| c.aspect_ratio = value.to_string()),
             "webcam_size" => self.apply_full(|c| c.webcam_size = value.to_string()),
             "webcam_corner" => self.apply_full(|c| c.webcam_corner = value.to_string()),
+            "input_position" => self.apply_full(|c| c.input_position = value.to_string()),
+            "input_size" => self.apply_full(|c| c.input_size = value.to_string()),
             "storage_limit" => {
                 if let Ok(gb) = value.parse::<u32>() {
                     self.apply_full(|c| c.storage_limit_gb = gb);
@@ -4752,6 +4760,39 @@ impl App {
         )
     }
 
+    pub(crate) fn input_overlay_status(&self) -> String {
+        input::status_text(self.config.input_overlay).to_string()
+    }
+
+    /// Installs the low-level hooks only while capture is recording and the
+    /// player/editor is closed. Otherwise no hook and no thread exist.
+    fn sync_input_overlay(&mut self) {
+        let recording = self.last_status.long_recording
+            || self.last_status.state == "Recording";
+        let active = self.config.input_overlay
+            && recording
+            && self.view != View::Player
+            && self.editor.is_none();
+        if active && self.input_overlay.is_none() && !self.input_overlay_failed {
+            match input::InputOverlayWorker::start() {
+                Ok(w) => {
+                    self.input_overlay = Some(w);
+                    log::info("Input overlay: hooks started.");
+                }
+                Err(e) => {
+                    self.input_overlay_failed = true;
+                    log::warn(&format!("Input overlay: hooks could not be installed: {e:#}"));
+                }
+            }
+        } else if !active {
+            self.input_overlay_failed = false;
+            if let Some(w) = self.input_overlay.take() {
+                w.stop();
+                log::info("Input overlay: hooks stopped.");
+            }
+        }
+    }
+
     pub(crate) fn voice_status(&self) -> String {
         let available = self.voice_lang.is_some();
         if available && self.config.voice_clip {
@@ -5244,6 +5285,7 @@ impl App {
         }
         self.sync_discord();
         self.sync_voice();
+        self.sync_input_overlay();
         // Live mic level: repaint only while the mic meter is visible or the
         // mic test is on.
         if self.mic_test || self.view == View::Main {
@@ -5302,6 +5344,10 @@ impl App {
         if let Some(v) = self.voice.take() {
             log::info("Voice clipping: stopped.");
             v.shutdown();
+        }
+        if let Some(w) = self.input_overlay.take() {
+            w.stop();
+            log::info("Input overlay: hooks stopped.");
         }
         if let Some(engine) = self.engine.take() {
             log::info("Exit requested; waiting for capture threads ...");
@@ -5797,6 +5843,8 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         voice_last_active: None,
         voice_status_last: String::new(),
         voice_start_error: None,
+        input_overlay: None,
+        input_overlay_failed: false,
     });
     app.refresh_shown();
     app.refresh_profiles();

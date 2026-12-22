@@ -281,6 +281,16 @@ pub struct Config {
     /// "top_left" | "top_right" | "bottom_left" | "bottom_right"
     pub webcam_corner: String,
     pub webcam_mirror: bool,
+    /// Keyboard and mouse click overlay in the recorded video (default off).
+    pub input_overlay: bool,
+    /// "top_left" | "top_right" | "bottom_left" | "bottom_right"
+    pub input_position: String,
+    /// "small" | "medium" | "large"
+    pub input_size: String,
+    /// Show key presses in the overlay (default on when overlay is on).
+    pub input_keys: bool,
+    /// Show mouse clicks in the overlay (default on when overlay is on).
+    pub input_mouse: bool,
     /// "monitor" (full monitor), "16:9", "16:10" or "4:3".
     pub aspect_ratio: String,
     /// Per-game recorder overrides (empty by default).
@@ -336,6 +346,11 @@ impl Default for Config {
             webcam_size: "medium".to_string(),
             webcam_corner: "bottom_left".to_string(),
             webcam_mirror: true,
+            input_overlay: false,
+            input_position: "bottom_right".to_string(),
+            input_size: "medium".to_string(),
+            input_keys: true,
+            input_mouse: true,
             aspect_ratio: "monitor".to_string(),
             custom_games: Vec::new(),
         }
@@ -459,6 +474,17 @@ impl Config {
             "top_left" | "top_right" | "bottom_left" | "bottom_right"
         ) {
             self.webcam_corner = "bottom_left".to_string();
+        }
+        self.input_position = self.input_position.trim().to_ascii_lowercase();
+        if !matches!(
+            self.input_position.as_str(),
+            "top_left" | "top_right" | "bottom_left" | "bottom_right"
+        ) {
+            self.input_position = "bottom_right".to_string();
+        }
+        self.input_size = self.input_size.trim().to_ascii_lowercase();
+        if !matches!(self.input_size.as_str(), "small" | "medium" | "large") {
+            self.input_size = "medium".to_string();
         }
         self.microphone = self.microphone.trim().to_string();
         if self.microphone.is_empty() {
@@ -1025,6 +1051,11 @@ mod tests {
         assert_eq!(c.webcam_size, "medium");
         assert_eq!(c.webcam_corner, "bottom_left");
         assert!(c.webcam_mirror);
+        assert!(!c.input_overlay);
+        assert_eq!(c.input_position, "bottom_right");
+        assert_eq!(c.input_size, "medium");
+        assert!(c.input_keys);
+        assert!(c.input_mouse);
         assert_eq!(c.aspect_ratio, "monitor");
         assert!(c.custom_games.is_empty());
         assert_eq!(parse_hotkey("F9"), Some(0x78));
