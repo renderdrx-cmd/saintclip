@@ -1256,6 +1256,33 @@ fn build_recording(b: &mut Builder, app: &super::App) {
         b.text("Speak into the microphone: the bar should move.");
     }
 
+    // ---------------- Voice clipping ----------------
+    b.divider();
+    b.sub(
+        "Voice clipping",
+        "Start a clip with your voice; offline Windows speech recognition, no network",
+    );
+    if app.voice_lang.is_some() {
+        b.toggle(
+            "Voice clipping",
+            c.voice_clip,
+            Act::SetKey("voice_clip", None),
+        );
+    } else {
+        b.toggle_disabled("Voice clipping");
+    }
+    b.text(&app.voice_status());
+    if let Some(lang) = &app.voice_lang {
+        b.text(&format!("Recognizer language: {lang}"));
+        b.text(&format!(
+            "Phrases: {}",
+            crate::voice::phrases_hint(lang)
+        ));
+        b.dim_text("Pauses while the player/editor is open and during a long recording.");
+    } else {
+        b.dim_text("Install a speech pack in Windows Settings → Language → Speech.");
+    }
+
     // ---------------- Monitor ----------------
     b.sub("Monitor", "Primary monitor, all monitors side by side or a single monitor");
     b.dropdown(

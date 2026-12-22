@@ -11,6 +11,7 @@ use crate::autotune;
 use crate::capture::{self, MonitorInfo};
 use crate::discord;
 use crate::editor;
+use crate::voice;
 use crate::config::{
     hotkey_from_parts, parse_hotkey_combo, Config, ExtraHotkey, GameSetting, Hotkey,
     HK_MOD_ALT, HK_MOD_CONTROL, HK_MOD_SHIFT, HK_MOD_WIN, MAX_AUDIO_BITRATE_KBPS,
@@ -383,6 +384,11 @@ pub struct App {
     discord_last: Option<(bool, Option<String>, bool)>,
     discord_game: Option<String>,
     discord_status_last: String,
+    pub(crate) voice_lang: Option<String>,
+    voice: Option<voice::VoiceClipping>,
+    voice_last_active: Option<bool>,
+    voice_status_last: String,
+    voice_start_error: Option<String>,
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -3343,6 +3349,10 @@ impl App {
                 self.apply_full(|c| c.discord_presence = on);
                 self.sync_discord();
             }
+            "voice_clip" => {
+                self.apply_full(|c| c.voice_clip = on);
+                self.sync_voice();
+            }
             "capture_cursor" => self.apply_full(|c| c.capture_cursor = on),
             "mic_test" => self.mic_test = on,
             "autostart" => {
@@ -4688,6 +4698,80 @@ impl App {
         )
     }
 
+    pub(crate) fn voice_status(&self) -> String {
+        let available = self.voice_lang.is_some();
+        if available && self.config.voice_clip {
+            if let Some(err) = &self.voice_start_error {
+                return format!("Voice clipping: {err}");
+            }
+        }
+        let st = self
+            .voice
+            .as_ref()
+            .map(|v| v.status())
+            .unwrap_or(voice::VoiceStatus::Off);
+        voice::status_text(available, self.config.voice_clip, &st)
+    }
+
+    /// Starts/stops the voice recognizer with the setting and pauses it in
+    /// the player/editor and during a long recording. Runs only while on.
+    fn sync_voice(&mut self) {
+        let available = self.voice_lang.is_some();
+        let enabled = available && self.config.voice_clip;
+        if enabled && self.voice.is_none() && self.voice_start_error.is_none() {
+            if let Some(lang) = self.voice_lang.clone() {
+                match voice::VoiceClipping::start(lang) {
+                    Ok(v) => {
+                        log::info("Voice clipping: worker started.");
+                        if !self.microphone_is_off() {
+                            log::info(
+                                "Voice clipping: microphone capture is also enabled; Windows shares the microphone between both.",
+                            );
+                        }
+                        self.voice = Some(v);
+                        self.voice_last_active = None;
+                    }
+                    Err(e) => {
+                        log::warn(&format!("Voice clipping could not start: {e:#}"));
+                        self.voice_start_error = Some("not available".into());
+                    }
+                }
+            }
+        }
+        if !enabled {
+            if let Some(v) = self.voice.take() {
+                log::info("Voice clipping: off.");
+                v.shutdown();
+                self.voice_last_active = None;
+                self.voice_status_last.clear();
+            }
+            self.voice_start_error = None;
+        }
+        let active = enabled
+            && self.view != View::Player
+            && self.editor.is_none()
+            && !self.last_status.long_recording;
+        if self.voice.is_some() && self.voice_last_active != Some(active) {
+            if let Some(v) = &self.voice {
+                v.set_active(active);
+            }
+            self.voice_last_active = Some(active);
+        }
+        let mut triggered = false;
+        if let Some(v) = &self.voice {
+            triggered = v.poll_trigger();
+        }
+        if triggered {
+            log::info("Voice clipping: command recognized; saving clip.");
+            self.request_save();
+        }
+        let text = self.voice_status();
+        if text != self.voice_status_last {
+            self.voice_status_last = text;
+            self.invalidate();
+        }
+    }
+
     /// Sends the current Discord presence state to the worker when it changed.
     /// Game detection runs only when Discord presence is configured (once per
     /// 5 s) and reuses the engine status game when available.
@@ -5104,6 +5188,7 @@ impl App {
             changed = true;
         }
         self.sync_discord();
+        self.sync_voice();
         // Live mic level: repaint only while the mic meter is visible or the
         // mic test is on.
         if self.mic_test || self.view == View::Main {
@@ -5158,6 +5243,10 @@ impl App {
         if let Some(d) = self.discord.take() {
             log::info("Discord presence stopped.");
             d.shutdown();
+        }
+        if let Some(v) = self.voice.take() {
+            log::info("Voice clipping: stopped.");
+            v.shutdown();
         }
         if let Some(engine) = self.engine.take() {
             log::info("Exit requested; waiting for capture threads ...");
@@ -5547,6 +5636,13 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
     gallery::sort_clips(&mut clips, SortOrder::Newest);
     let library = Library::load();
 
+    let voice_lang = voice::detect_language();
+    match &voice_lang {
+        Some(lang) => log::info(&format!(
+            "Voice clipping: speech language available: {lang}"
+        )),
+        None => log::info("Voice clipping: no speech language installed."),
+    }
     let discord_presence = if discord::app_id_configured() {
         Some(discord::DiscordPresence::start())
     } else {
@@ -5636,6 +5732,11 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         discord_last: None,
         discord_game: None,
         discord_status_last: "Discord: off".to_string(),
+        voice_lang,
+        voice: None,
+        voice_last_active: None,
+        voice_status_last: String::new(),
+        voice_start_error: None,
     });
     app.refresh_shown();
     app.refresh_profiles();

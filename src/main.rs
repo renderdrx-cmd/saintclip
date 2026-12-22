@@ -38,6 +38,7 @@ mod tray;
 mod ui;
 mod update;
 mod util;
+mod voice;
 
 use config::Config;
 use std::fs;
