@@ -107,7 +107,7 @@ pub fn phrases_hint(lang_tag: &str) -> String {
         .iter()
         .map(|p| format!("\"{p}\""))
         .collect::<Vec<_>>()
-        .join(" · ")
+        .join(", ")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

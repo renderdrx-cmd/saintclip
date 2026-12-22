@@ -35,7 +35,7 @@ impl Theme {
             bg: 0x0e0e0e,
             text: 0xe9e9e9,
             secondary: 0x8a8a8a,
-            dimmed: 0x6f6f6f,
+            dimmed: 0x808080,
             line: 0x2c2c2c,
             accent_hover: 0xcfcfcf,
         }
@@ -47,7 +47,7 @@ impl Theme {
             bg: 0xf4f4f2,
             text: 0x141414,
             secondary: 0x5f5f5f,
-            dimmed: 0x8c8c88,
+            dimmed: 0x70706c,
             line: 0xdcdcda,
             accent_hover: 0x2e2e2e,
         }

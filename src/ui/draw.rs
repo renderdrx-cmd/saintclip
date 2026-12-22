@@ -756,7 +756,7 @@ impl Renderer {
             self.fill_round(m.gear, 7.0 * s, t.text, 0.06)?;
         }
         self.text(
-            "⚙  Settings",
+            "Settings",
             Rect::new(m.gear.x + px(12.0), m.gear.y, m.gear.w - px(24.0), m.gear.h),
             12.5,
             DWRITE_FONT_WEIGHT_MEDIUM,
@@ -913,7 +913,7 @@ impl Renderer {
         )?;
         self.text(
             &format!(
-                "{} s  ·  {}",
+                "{} s, {}",
                 app.config.clip_seconds,
                 crate::config::hotkey_label(&app.config.hotkey)
             ),
@@ -1090,7 +1090,7 @@ impl Renderer {
                 format!("Importing {}/{} …", current.min(job.total), job.total)
             } else {
                 format!(
-                    "Importing {}/{} · {} …",
+                    "Importing {}/{}: {} …",
                     current.min(job.total),
                     job.total,
                     job.current_name
@@ -1182,7 +1182,7 @@ impl Renderer {
                     "Right-click a clip and choose Add to album.".to_string(),
                 )
             } else if app.tab == Tab::Favorites || app.active_filter() == Filter::Favorites {
-                ("No favorites yet.".to_string(), "Click the star on a clip to add it here.".to_string())
+                ("No favorites yet.".to_string(), "Star a clip to add it here.".to_string())
             } else if app.active_filter() != Filter::All {
                 ("No clips in this filter.".to_string(), "Switch the filter to All.".to_string())
             } else {
@@ -1395,7 +1395,7 @@ impl Renderer {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "Clip".to_string());
             self.text(
-                &format!("Edit tags · {name}"),
+                &format!("Edit tags: {name}"),
                 Rect::new(te.panel.x + px(18.0), te.panel.y + px(10.0), te.panel.w - px(36.0), px(28.0)),
                 14.5,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -1454,7 +1454,7 @@ impl Renderer {
                 s,
             )?;
             self.text(
-                "Existing tags (click to add):",
+                "Existing tags:",
                 Rect::new(te.panel.x + px(18.0), te.panel.y + px(140.0), te.panel.w - px(36.0), px(18.0)),
                 10.5,
                 DWRITE_FONT_WEIGHT_NORMAL,
@@ -1535,7 +1535,7 @@ impl Renderer {
         } else {
             self.fill_round(card.thumb, 8.0 * s, t.line, 1.0)?;
             self.text(
-                if is_photo { "PNG" } else { "VIDEO" },
+                "No preview",
                 card.thumb,
                 12.0,
                 DWRITE_FONT_WEIGHT_MEDIUM,
@@ -1598,27 +1598,37 @@ impl Renderer {
             )?;
         }
 
-        // Duration / type chip at bottom right of the thumbnail.
-        let chip_label = if is_photo {
-            "PNG".to_string()
+        // Duration chip at bottom right of video thumbnails. Photos carry no
+        // redundant file type chip.
+        let chip_w = if is_photo {
+            0.0
         } else {
-            clip.duration_secs.map(format_duration).unwrap_or_else(|| "–".to_string())
+            let chip_label = clip
+                .duration_secs
+                .map(format_duration)
+                .unwrap_or_else(|| "–".to_string());
+            let w = px(14.0) + chip_label.chars().count() as f32 * px(6.6);
+            let chip = Rect::new(
+                card.thumb.right() - w - px(7.0),
+                card.thumb.bottom() - px(25.0),
+                w,
+                px(19.0),
+            );
+            self.fill_round(chip, 5.0 * s, 0x000000, 0.62)?;
+            self.text(
+                &chip_label,
+                chip,
+                10.5,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                0xe9e9e9,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+                false,
+                s,
+            )?;
+            w
         };
-        let chip_w = px(14.0) + chip_label.chars().count() as f32 * px(6.6);
-        let chip = Rect::new(card.thumb.right() - chip_w - px(7.0), card.thumb.bottom() - px(25.0), chip_w, px(19.0));
-        self.fill_round(chip, 5.0 * s, 0x000000, 0.62)?;
-        self.text(
-            &chip_label,
-            chip,
-            10.5,
-            DWRITE_FONT_WEIGHT_MEDIUM,
-            0xe9e9e9,
-            1.0,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            false,
-            false,
-            s,
-        )?;
 
         // Star chip on the thumbnail.
         let fav = app.clip_favorite(clip);
@@ -1725,7 +1735,7 @@ impl Renderer {
             s,
         )?;
         let meta = format!(
-            "{}  ·  {}",
+            "{}, {}",
             format_date_time(clip.modified),
             crate::storage::format_bytes(clip.size_bytes)
         );
@@ -2329,6 +2339,209 @@ impl Renderer {
         Ok(())
     }
 
+    fn polyline(&self, pts: &[(f32, f32)], hex: u32, alpha: f32, width: f32) -> Result<()> {
+        for pair in pts.windows(2) {
+            self.line(pair[0].0, pair[0].1, pair[1].0, pair[1].1, hex, alpha, width)?;
+        }
+        Ok(())
+    }
+
+    /// Simple monochrome vector glyphs for icon-only controls. Same stroke
+    /// width and size for every icon, no external icon set.
+    fn draw_icon(&self, icon: Icon, r: Rect, hex: u32, alpha: f32, s: f32) -> Result<()> {
+        let cx = r.x + r.w * 0.5;
+        let cy = r.y + r.h * 0.5;
+        let z = (r.h * 0.46).clamp(12.0 * s, 19.0 * s);
+        let h = z * 0.5;
+        let sw = 1.7 * s;
+        match icon {
+            Icon::Play => self.polyline(
+                &[
+                    (cx - h * 0.55, cy - h * 0.78),
+                    (cx + h * 0.78, cy),
+                    (cx - h * 0.55, cy + h * 0.78),
+                    (cx - h * 0.55, cy - h * 0.78),
+                ],
+                hex,
+                alpha,
+                sw,
+            ),
+            Icon::Pause => {
+                for x in [cx - h * 0.34, cx + h * 0.34] {
+                    self.line(x, cy - h * 0.75, x, cy + h * 0.75, hex, alpha, sw * 1.5)?;
+                }
+                Ok(())
+            }
+            Icon::Replay => {
+                let pts = arc_points(cx, cy, h * 0.92, 35.0, 325.0, 24);
+                self.polyline(&pts, hex, alpha, sw)?;
+                self.polyline(
+                    &[
+                        (cx - h * 0.18, cy - h * 0.42),
+                        (cx + h * 0.34, cy),
+                        (cx - h * 0.18, cy + h * 0.42),
+                        (cx - h * 0.18, cy - h * 0.42),
+                    ],
+                    hex,
+                    alpha,
+                    sw,
+                )
+            }
+            Icon::Back5 | Icon::Plus5 => {
+                let dir = if matches!(icon, Icon::Back5) { -1.0 } else { 1.0 };
+                let raw = arc_points(cx, cy, h * 0.80, -40.0, 230.0, 20);
+                let pts: Vec<(f32, f32)> = raw
+                    .into_iter()
+                    .map(|(x, y)| (cx + (x - cx) * dir, y))
+                    .collect();
+                self.polyline(&pts, hex, alpha, sw)?;
+                let last = pts[pts.len() - 1];
+                let prev = pts[pts.len() - 2];
+                let (dx, dy) = (last.0 - prev.0, last.1 - prev.1);
+                let len = (dx * dx + dy * dy).sqrt().max(0.001);
+                let (ux, uy) = (dx / len, dy / len);
+                let wing = h * 0.42;
+                for sign in [-1.0f32, 1.0] {
+                    let ang = sign * 0.75;
+                    let (sx, sy) = (ang.cos(), ang.sin());
+                    let nx = last.0 - (ux * sx - uy * sy) * wing;
+                    let ny = last.1 - (ux * sy + uy * sx) * wing;
+                    self.line(last.0, last.1, nx, ny, hex, alpha, sw)?;
+                }
+                self.text(
+                    "5",
+                    Rect::new(cx - h * 0.5, cy - h * 0.5, h, h),
+                    8.5,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    hex,
+                    alpha,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    false,
+                    false,
+                    s,
+                )
+            }
+            Icon::VolumeOn | Icon::VolumeOff => {
+                let sx = cx - h * 0.22;
+                let speaker = [
+                    (sx - h * 0.62, cy - h * 0.20),
+                    (sx - h * 0.25, cy - h * 0.20),
+                    (sx + h * 0.20, cy - h * 0.55),
+                    (sx + h * 0.20, cy + h * 0.55),
+                    (sx - h * 0.25, cy + h * 0.20),
+                    (sx - h * 0.62, cy + h * 0.20),
+                    (sx - h * 0.62, cy - h * 0.20),
+                ];
+                self.polyline(&speaker, hex, alpha, sw)?;
+                if matches!(icon, Icon::VolumeOn) {
+                    let w1 = arc_points(cx + h * 0.05, cy, h * 0.42, -48.0, 48.0, 8);
+                    self.polyline(&w1, hex, alpha, sw)?;
+                    let w2 = arc_points(cx + h * 0.05, cy, h * 0.75, -42.0, 42.0, 10);
+                    self.polyline(&w2, hex, alpha, sw)?;
+                } else {
+                    let x0 = cx + h * 0.18;
+                    self.line(x0, cy - h * 0.32, x0 + h * 0.56, cy + h * 0.32, hex, alpha, sw)?;
+                    self.line(x0, cy + h * 0.32, x0 + h * 0.56, cy - h * 0.32, hex, alpha, sw)?;
+                }
+                Ok(())
+            }
+            Icon::Prev | Icon::Next => {
+                let dir = if matches!(icon, Icon::Prev) { -1.0 } else { 1.0 };
+                self.polyline(
+                    &[
+                        (cx + h * 0.35 * dir, cy - h * 0.72),
+                        (cx - h * 0.35 * dir, cy),
+                        (cx + h * 0.35 * dir, cy + h * 0.72),
+                    ],
+                    hex,
+                    alpha,
+                    sw,
+                )
+            }
+            Icon::Fullscreen => {
+                let o = h * 0.72;
+                let arm = h * 0.42;
+                for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                    let (px, py) = (cx + sx * o, cy + sy * o);
+                    self.line(px, py, px - sx * arm, py, hex, alpha, sw)?;
+                    self.line(px, py, px, py - sy * arm, hex, alpha, sw)?;
+                }
+                Ok(())
+            }
+            Icon::Back => {
+                self.line(cx + h * 0.6, cy, cx - h * 0.55, cy, hex, alpha, sw)?;
+                self.line(cx - h * 0.55, cy, cx - h * 0.02, cy - h * 0.55, hex, alpha, sw)?;
+                self.line(cx - h * 0.55, cy, cx - h * 0.02, cy + h * 0.55, hex, alpha, sw)
+            }
+            Icon::Folder => self.polyline(
+                &[
+                    (cx - h * 0.8, cy - h * 0.42),
+                    (cx - h * 0.24, cy - h * 0.42),
+                    (cx - h * 0.04, cy - h * 0.22),
+                    (cx + h * 0.8, cy - h * 0.22),
+                    (cx + h * 0.8, cy + h * 0.58),
+                    (cx - h * 0.8, cy + h * 0.58),
+                    (cx - h * 0.8, cy - h * 0.42),
+                ],
+                hex,
+                alpha,
+                sw,
+            ),
+            Icon::Edit => self.polyline(
+                &[
+                    (cx - h * 0.7, cy + h * 0.7),
+                    (cx - h * 0.52, cy + h * 0.16),
+                    (cx + h * 0.34, cy - h * 0.7),
+                    (cx + h * 0.7, cy - h * 0.34),
+                    (cx - h * 0.16, cy + h * 0.52),
+                    (cx - h * 0.7, cy + h * 0.7),
+                ],
+                hex,
+                alpha,
+                sw,
+            ),
+            Icon::Delete => {
+                self.line(cx - h * 0.25, cy - h * 0.72, cx + h * 0.25, cy - h * 0.72, hex, alpha, sw)?;
+                self.line(cx - h * 0.70, cy - h * 0.48, cx + h * 0.70, cy - h * 0.48, hex, alpha, sw)?;
+                self.polyline(
+                    &[
+                        (cx - h * 0.52, cy - h * 0.48),
+                        (cx - h * 0.44, cy + h * 0.72),
+                        (cx + h * 0.44, cy + h * 0.72),
+                        (cx + h * 0.52, cy - h * 0.48),
+                    ],
+                    hex,
+                    alpha,
+                    sw,
+                )?;
+                self.line(cx - h * 0.18, cy - h * 0.22, cx - h * 0.16, cy + h * 0.45, hex, alpha, sw)?;
+                self.line(cx + h * 0.18, cy - h * 0.22, cx + h * 0.16, cy + h * 0.45, hex, alpha, sw)
+            }
+        }
+    }
+
+    fn draw_icon_button(
+        &self,
+        r: Rect,
+        icon: Icon,
+        active: bool,
+        t: &Theme,
+        s: f32,
+        mouse: (f32, f32),
+    ) -> Result<()> {
+        let hov = r.contains(mouse.0, mouse.1);
+        if hov {
+            self.fill_round(r, 6.0 * s, t.text, 0.07)?;
+        }
+        self.draw_icon(
+            icon,
+            r,
+            if active || hov { t.text } else { t.secondary },
+            1.0,
+            s,
+        )
+    }
+
     fn draw_button(&self, r: Rect, label: &str, primary: bool, hover: bool, t: &Theme, s: f32) -> Result<()> {
         self.draw_button_rect(r, label, primary, hover, t, s)
     }
@@ -2430,16 +2643,11 @@ impl Renderer {
         if back_hover {
             self.fill_round(e.back, 6.0 * s, t.text, 0.07)?;
         }
-        self.text(
-            "‹  Back",
+        self.draw_icon(
+            Icon::Back,
             e.back,
-            12.5,
-            DWRITE_FONT_WEIGHT_MEDIUM,
             if back_hover { t.text } else { t.secondary },
             1.0,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            false,
-            false,
             s,
         )?;
         let fname = ed
@@ -2448,7 +2656,7 @@ impl Renderer {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Clip".into());
         self.text(
-            &format!("Edit clip  ·  {fname}"),
+            &format!("Edit clip: {fname}"),
             e.title,
             12.5,
             DWRITE_FONT_WEIGHT_MEDIUM,
@@ -2481,7 +2689,7 @@ impl Renderer {
             s,
         )?;
         self.text(
-            "Space play/pause  ·  Arrows move In/Out handle (Shift = 1 s)  ·  Click preview, then arrows move text/sticker",
+            "Space: play or pause. Arrows: move In/Out handle (Shift = 1 s). Click the preview, then arrows move text or sticker.",
             e.hint,
             10.5,
             DWRITE_FONT_WEIGHT_NORMAL,
@@ -2766,13 +2974,21 @@ impl Renderer {
         }
 
         // --- Play / speed row ---
-        self.draw_editor_btn(
-            if snap.playing { "Pause" } else { "Play" },
+        let play_hover = e.play.contains(mouse.0, mouse.1);
+        if snap.playing {
+            self.fill_round(e.play, 6.0 * s, t.text, 0.16)?;
+            self.stroke_round(e.play, 6.0 * s, t.text, 0.35, 1.0 * s)?;
+        } else if play_hover {
+            self.fill_round(e.play, 6.0 * s, t.text, 0.08)?;
+        } else {
+            self.stroke_round(e.play, 6.0 * s, t.line, 0.8, 1.0 * s)?;
+        }
+        self.draw_icon(
+            if snap.playing { Icon::Pause } else { Icon::Play },
             e.play,
-            false,
-            t,
+            if snap.playing || play_hover { t.text } else { t.secondary },
+            1.0,
             s,
-            mouse,
         )?;
         for (sp, r) in &e.speed_btns {
             self.draw_editor_btn(sp.label(), *r, ed.options.speed == *sp, t, s, mouse)?;
@@ -2786,7 +3002,7 @@ impl Renderer {
         let speed_label = if ed.options.speed == editor::Speed::Normal {
             String::new()
         } else {
-            format!("  ·  Slow-Mo {} (re-encode + audio)", ed.options.speed.label())
+            format!("  Slow motion {}", ed.options.speed.label())
         };
         self.text(
             &format!("Trim {trim_label}{speed_label}"),
@@ -2815,14 +3031,12 @@ impl Renderer {
             ed.options.needs_reencode(),
         );
         let method = match plan {
-            editor::TrimPlan::Remux { .. } => {
-                "Stream copy (remux, no re-encode)".to_string()
-            }
-            editor::TrimPlan::Reencode { reason } => format!("Re-encode (hardware encoder): {reason}"),
+            editor::TrimPlan::Remux { .. } => "copy without re-encoding",
+            editor::TrimPlan::Reencode { .. } => "re-encode",
         };
         self.text(
             &format!(
-                "Save clip: {method}  ·  Original stays unchanged, new file gets _trim"
+                "Save clip: {method}. Original stays unchanged, new file gets _trim."
             ),
             e.info,
             11.0,
@@ -2840,10 +3054,10 @@ impl Renderer {
                 e.status,
                 11.5,
                 DWRITE_FONT_WEIGHT_MEDIUM,
-                if notice.starts_with("Save failed") || notice.contains("empty") {
-                    t.text
-                } else {
+                if notice.starts_with("Saved") || notice == "Saving…" {
                     t.secondary
+                } else {
+                    t.text
                 },
                 1.0,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2916,16 +3130,11 @@ impl Renderer {
         if back_hover {
             self.fill_round(p.back, 6.0 * s, t.text, 0.07)?;
         }
-        self.text(
-            "‹  Back",
+        self.draw_icon(
+            Icon::Back,
             p.back,
-            12.5,
-            DWRITE_FONT_WEIGHT_MEDIUM,
             if back_hover { t.text } else { t.secondary },
             1.0,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            false,
-            false,
             s,
         )?;
         let title = clip.map(|c| c.file_name.clone()).unwrap_or_else(|| "Clip".to_string());
@@ -2947,7 +3156,7 @@ impl Renderer {
         if is_photo {
             if let Some(c) = clip {
                 let meta = format!(
-                    "{}  ·  {}",
+                    "{}, {}",
                     format_date_time(c.modified),
                     crate::storage::format_bytes(c.size_bytes)
                 );
@@ -3008,35 +3217,28 @@ impl Renderer {
                 tx += tw + px(5.0);
             }
         }
-        for (r, label, hover_on, active) in [
-            (
-                p.edit,
-                if is_photo { String::new() } else { "Edit".to_string() },
-                true,
-                false,
-            ),
-            (p.star, if fav { "★" } else { "☆" }.to_string(), true, fav),
-            (p.folder, "Open folder".to_string(), true, false),
-            (p.delete, "Delete".to_string(), true, false),
-        ] {
-            let _ = hover_on;
-            let hov = r.contains(mouse.0, mouse.1);
-            if hov {
-                self.fill_round(r, 6.0 * s, t.text, 0.07)?;
-            }
-            self.text(
-                &label,
-                r,
-                12.5,
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                if active || hov { t.text } else { t.secondary },
-                1.0,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                false,
-                true,
-                s,
-            )?;
+        if !is_photo {
+            self.draw_icon_button(p.edit, Icon::Edit, false, t, s, mouse)?;
         }
+        let star_hover = p.star.contains(mouse.0, mouse.1);
+        if star_hover {
+            self.fill_round(p.star, 6.0 * s, t.text, 0.07)?;
+        }
+        self.text(
+            if fav { "★" } else { "☆" },
+            p.star,
+            14.0,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            if fav || star_hover { t.text } else { t.secondary },
+            1.0,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+            false,
+            s,
+        )?;
+        self.draw_icon_button(p.folder, Icon::Folder, false, t, s, mouse)?;
+        self.draw_icon_button(p.fullscreen, Icon::Fullscreen, false, t, s, mouse)?;
+        self.draw_icon_button(p.delete, Icon::Delete, false, t, s, mouse)?;
 
         // Big picture area (video frame or photo, fitted to the area).
         self.fill_round(p.video, 8.0 * s, 0x000000, 1.0)?;
@@ -3065,7 +3267,8 @@ impl Renderer {
             }
         } else {
             let msg = match &snap.error {
-                Some(e) => format!("No picture: {e}"),
+                Some(e) if e == "No clip open" => "No clip open".to_string(),
+                Some(_) => "Could not show this clip. The file may be damaged or unsupported.".to_string(),
                 None => "Loading …".to_string(),
             };
             self.text(
@@ -3104,30 +3307,25 @@ impl Renderer {
                 false,
                 s,
             )?;
-            for (r, label, enabled) in [
-                (p.prev, "‹  Previous", pos > 1),
-                (p.next, "Next  ›", pos < list.len()),
+            for (r, icon, enabled) in [
+                (p.prev, Icon::Prev, pos > 1),
+                (p.next, Icon::Next, pos < list.len()),
             ] {
                 let hov = enabled && r.contains(mouse.0, mouse.1);
                 if hov {
                     self.fill_round(r, 8.0 * s, t.text, 0.10)?;
                 }
                 self.stroke_round(r, 8.0 * s, if hov { t.text } else { t.line }, 1.0, s)?;
-                self.text(
-                    label,
+                self.draw_icon(
+                    icon,
                     r,
-                    12.0,
-                    DWRITE_FONT_WEIGHT_MEDIUM,
                     if !enabled { t.dimmed } else if hov { t.text } else { t.secondary },
                     1.0,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    false,
-                    false,
                     s,
                 )?;
             }
             self.text(
-                "Esc closes  ·  ← / → previous / next  ·  F11 fullscreen",
+                "Esc closes. ← / → previous / next. F11 fullscreen.",
                 Rect::new(
                     px(20.0),
                     p.prev.y - px(26.0),
@@ -3148,42 +3346,31 @@ impl Renderer {
 
         // Controls: play/pause, -5 s, +5 s, timeline, time, mute
         let play_hover = p.play.contains(mouse.0, mouse.1);
-        self.fill_round(p.play, 8.0 * s, if play_hover { t.text } else { t.line }, if play_hover { 1.0 } else { 1.0 })?;
-        let play_label = if snap.playing {
-            "Pause"
-        } else if snap.finished {
-            "Replay"
-        } else {
-            "Play"
-        };
-        self.text(
-            play_label,
+        self.fill_round(p.play, 8.0 * s, if play_hover { t.text } else { t.line }, 1.0)?;
+        self.draw_icon(
+            if snap.playing {
+                Icon::Pause
+            } else if snap.finished {
+                Icon::Replay
+            } else {
+                Icon::Play
+            },
             p.play,
-            12.0,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
             if play_hover { t.bg } else { t.text },
             1.0,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            false,
-            false,
             s,
         )?;
-        for (r, label) in [(p.minus5, "−5 s"), (p.plus5, "+5 s")] {
+        for (r, icon) in [(p.minus5, Icon::Back5), (p.plus5, Icon::Plus5)] {
             let hov = r.contains(mouse.0, mouse.1);
             if hov {
                 self.fill_round(r, 8.0 * s, t.text, 0.10)?;
             }
             self.stroke_round(r, 8.0 * s, if hov { t.text } else { t.line }, 1.0, s)?;
-            self.text(
-                label,
+            self.draw_icon(
+                icon,
                 r,
-                11.5,
-                DWRITE_FONT_WEIGHT_MEDIUM,
                 if hov { t.text } else { t.secondary },
                 1.0,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                false,
-                false,
                 s,
             )?;
         }
@@ -3226,25 +3413,19 @@ impl Renderer {
             self.fill_round(p.mute, 8.0 * s, t.text, 0.10)?;
         }
         self.stroke_round(p.mute, 8.0 * s, if mute_hover { t.text } else { t.line }, 1.0, s)?;
-        let mute_label = if !snap.has_audio {
-            "No sound"
-        } else if snap.muted {
-            "Sound off"
+        let mute_icon = if snap.has_audio && !snap.muted {
+            Icon::VolumeOn
         } else {
-            "Sound on"
+            Icon::VolumeOff
         };
-        self.text(
-            mute_label,
-            p.mute,
-            11.5,
-            DWRITE_FONT_WEIGHT_MEDIUM,
-            if snap.has_audio { t.text } else { t.dimmed },
-            1.0,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            false,
-            false,
-            s,
-        )?;
+        let mute_color = if !snap.has_audio {
+            t.dimmed
+        } else if mute_hover {
+            t.text
+        } else {
+            t.secondary
+        };
+        self.draw_icon(mute_icon, p.mute, mute_color, 1.0, s)?;
         Ok(())
     }
 
@@ -3285,6 +3466,34 @@ fn sl_in_view(_app: &App, _r: Rect) -> bool {
 // ----------------------------------------------------------------------
 // Small helpers
 // ----------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Play,
+    Pause,
+    Replay,
+    Back5,
+    Plus5,
+    VolumeOn,
+    VolumeOff,
+    Prev,
+    Next,
+    Fullscreen,
+    Back,
+    Folder,
+    Edit,
+    Delete,
+}
+
+fn arc_points(cx: f32, cy: f32, r: f32, a0_deg: f32, a1_deg: f32, n: usize) -> Vec<(f32, f32)> {
+    let mut out = Vec::with_capacity(n + 1);
+    for i in 0..=n {
+        let t = i as f32 / n as f32;
+        let a = (a0_deg + (a1_deg - a0_deg) * t).to_radians();
+        out.push((cx + r * a.cos(), cy + r * a.sin()));
+    }
+    out
+}
 
 fn d2d_rect(r: Rect) -> D2D_RECT_F {
     D2D_RECT_F {

@@ -123,7 +123,7 @@ pub fn estimate_buffer_ram(buffer_mb: u32, width: u32, height: u32, fps: u32) ->
 /// Statuszeilen-Text fuer die Einstellungen.
 pub fn buffer_status_text(est: BufferEstimate) -> String {
     format!(
-        "Ring buffer {} MB · about {} MB RAM",
+        "Buffer: {} MB (about {} MB RAM)",
         est.ring_mb, est.ram_mb
     )
 }
@@ -209,7 +209,7 @@ mod tests {
         assert!(!uhd.over_limit);
         assert_eq!(
             buffer_status_text(hd),
-            format!("Ring buffer 256 MB · about {} MB RAM", hd.ram_mb)
+            format!("Buffer: 256 MB (about {} MB RAM)", hd.ram_mb)
         );
         let big = estimate_buffer_ram(1024, 3840, 2160, 144);
         assert!(big.over_limit);

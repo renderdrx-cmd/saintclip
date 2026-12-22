@@ -49,7 +49,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
-Name: "autostart"; Description: "Start in the tray when Windows starts (hotkeys F9/F10, F11 screenshot, F12 long recording, F8 bookmark are ready)"; GroupDescription: "Startup behavior:"; Flags: checkedonce
+Name: "autostart"; Description: "Start in the tray when Windows starts"; GroupDescription: "Startup behavior:"; Flags: checkedonce
 
 [Files]
 Source: "..\target\release\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
@@ -151,8 +151,8 @@ begin
   RegDeleteValue(HKEY_CURRENT_USER, RunKey, RunValue);
   if not UninstallSilent then
     MsgBox('saintclip is being uninstalled.' + #13#10 + #13#10 +
-      'Your settings, favorites and logs (%APPDATA%\saintclip) as well as your clips ' +
-      'and screenshots (%USERPROFILE%\Videos\saintclip) are kept.',
+      'Your settings, favorites and logs are kept. Your clips and screenshots ' +
+      'are also kept.',
       mbInformation, MB_OK);
   Result := True;
 end;

@@ -150,6 +150,7 @@ pub struct PlayerLayout {
     pub tags: Rect,
     pub star: Rect,
     pub folder: Rect,
+    pub fullscreen: Rect,
     pub delete: Rect,
     pub video: Rect,
     pub play: Rect,
@@ -769,19 +770,22 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
 fn compute_player(s: f32, w: f32, h: f32) -> PlayerLayout {
     let pad = px(20.0, s);
     let top = px(14.0, s);
-    let back = Rect::new(pad, top, px(92.0, s), px(30.0, s));
-    let delete = Rect::new(w - pad - px(76.0, s), top, px(76.0, s), px(30.0, s));
-    let folder = Rect::new(delete.x - px(8.0, s) - px(104.0, s), top, px(104.0, s), px(30.0, s));
-    let star = Rect::new(folder.x - px(6.0, s) - px(34.0, s), top, px(34.0, s), px(30.0, s));
-    let edit = Rect::new(star.x - px(6.0, s) - px(64.0, s), top, px(64.0, s), px(30.0, s));
+    let back = Rect::new(pad, top, px(40.0, s), px(30.0, s));
+    let icon_btn = px(34.0, s);
+    let icon_gap = px(6.0, s);
+    let delete = Rect::new(w - pad - icon_btn, top, icon_btn, px(30.0, s));
+    let fullscreen = Rect::new(delete.x - icon_gap - icon_btn, top, icon_btn, px(30.0, s));
+    let folder = Rect::new(fullscreen.x - icon_gap - icon_btn, top, icon_btn, px(30.0, s));
+    let star = Rect::new(folder.x - icon_gap - icon_btn, top, icon_btn, px(30.0, s));
+    let edit = Rect::new(star.x - icon_gap - icon_btn, top, icon_btn, px(30.0, s));
     let title = Rect::new(back.right() + px(12.0, s), top, (edit.x - px(10.0, s) - (back.right() + px(12.0, s))).max(10.0), px(30.0, s));
 
     let ctrl_h = px(38.0, s);
     let ctrl_y = h - pad - ctrl_h;
-    let play = Rect::new(pad, ctrl_y, px(84.0, s), ctrl_h);
+    let play = Rect::new(pad, ctrl_y, px(56.0, s), ctrl_h);
     let minus5 = Rect::new(play.right() + px(8.0, s), ctrl_y, px(52.0, s), ctrl_h);
     let plus5 = Rect::new(minus5.right() + px(6.0, s), ctrl_y, px(52.0, s), ctrl_h);
-    let mute = Rect::new(w - pad - px(96.0, s), ctrl_y, px(96.0, s), ctrl_h);
+    let mute = Rect::new(w - pad - px(56.0, s), ctrl_y, px(56.0, s), ctrl_h);
     let time = Rect::new(mute.x - px(8.0, s) - px(112.0, s), ctrl_y, px(112.0, s), ctrl_h);
     let timeline = Rect::new(
         plus5.right() + px(10.0, s),
@@ -796,7 +800,7 @@ fn compute_player(s: f32, w: f32, h: f32) -> PlayerLayout {
         (w - 2.0 * pad).max(10.0),
         (ctrl_y - px(12.0, s) - (tags.bottom() + px(6.0, s))).max(10.0),
     );
-    let nav_w = px(104.0, s);
+    let nav_w = px(64.0, s);
     let nav_gap = px(10.0, s);
     let prev = Rect::new((w * 0.5 - nav_gap - nav_w).max(pad), ctrl_y, nav_w, ctrl_h);
     let next = Rect::new((w * 0.5 + nav_gap).min(w - pad - nav_w).max(prev.right() + nav_gap), ctrl_y, nav_w, ctrl_h);
@@ -808,6 +812,7 @@ fn compute_player(s: f32, w: f32, h: f32) -> PlayerLayout {
         tags,
         star,
         folder,
+        fullscreen,
         delete,
         video,
         play,
@@ -825,7 +830,7 @@ fn compute_player(s: f32, w: f32, h: f32) -> PlayerLayout {
 fn compute_editor(s: f32, w: f32, h: f32) -> EditorLayout {
     let pad = px(20.0, s);
     let top = px(14.0, s);
-    let back = Rect::new(pad, top, px(92.0, s), px(30.0, s));
+    let back = Rect::new(pad, top, px(40.0, s), px(30.0, s));
     let save = Rect::new(w - pad - px(110.0, s), top, px(110.0, s), px(30.0, s));
     let title = Rect::new(
         back.right() + px(12.0, s),
@@ -836,7 +841,7 @@ fn compute_editor(s: f32, w: f32, h: f32) -> EditorLayout {
     let status = Rect::new(pad, h - pad - px(24.0, s), w - 2.0 * pad, px(20.0, s));
     let info = Rect::new(pad, h - pad - px(48.0, s), w - 2.0 * pad, px(20.0, s));
     let row_play_y = h - pad - px(88.0, s);
-    let play = Rect::new(pad, row_play_y, px(76.0, s), px(30.0, s));
+    let play = Rect::new(pad, row_play_y, px(44.0, s), px(30.0, s));
     let mut speed_btns = Vec::new();
     let mut sx = play.right() + px(12.0, s);
     for sp in [crate::editor::Speed::Normal, crate::editor::Speed::Half, crate::editor::Speed::Quarter] {
@@ -1268,7 +1273,7 @@ fn build_capture_hotkeys(b: &mut Builder, app: &super::App) {
     let c = &app.config;
 
     // ---------------- Capture hotkeys ----------------
-    b.sub("Capture Hotkeys", "Clip hotkeys and lengths, long recording, bookmarks and screenshots");
+    b.sub("Capture Hotkeys", "");
     b.hotkey(
         "Clip 1 hotkey",
         &c.hotkey,
@@ -1383,13 +1388,13 @@ fn build_quality(b: &mut Builder, app: &super::App) {
     let (mw, mh) = app.selected_monitor_size();
     let target = c.target_dimensions(mw.max(2), mh.max(2));
     b.text(&format!(
-        "Current: {}×{} · {} fps · {} kbit/s · buffer {} MB",
+        "Current: {}×{} at {} fps, {} kbit/s, buffer {} MB",
         target.width, target.height, c.fps, c.bitrate_kbps, c.buffer_mb
     ));
     let est = crate::video_caps::estimate_buffer_ram(c.buffer_mb, target.width, target.height, c.fps);
     b.text(&crate::video_caps::buffer_status_text(est));
     if est.over_limit {
-        b.dim_text("Warning: estimated RAM use is above 1 GB. Lower buffer size, resolution or frame rate.");
+        b.dim_text("Estimated RAM use is above 1 GB. Lower buffer size, resolution or frame rate.");
     }
     if let Some(note) = &app.last_status.video_note {
         b.dim_text(note);
@@ -1433,7 +1438,7 @@ fn build_quality(b: &mut Builder, app: &super::App) {
     let active_fps = c.fps.to_string();
     b.segs_choices("Frame rate", fps_opts, &active_fps, "fps");
     if !unavailable.is_empty() {
-        b.dim_text(&format!("Unavailable: {}", unavailable.join(" · ")));
+        b.dim_text(&format!("Unavailable: {}", unavailable.join(", ")));
     }
     b.slider(
         "Bitrate",
@@ -1725,14 +1730,14 @@ fn build_custom_games(b: &mut Builder, app: &super::App) {
             b.dim_text(&short_path(&g.path, 64));
         }
         b.segs_row(
-            &format!("{} · recording mode", g.name),
+            &format!("{}: recording mode", g.name),
             vec![("clips", "Clips"), ("session", "Session"), ("off", "Off")],
             &g.mode,
             "game_mode_row",
             i,
         );
         b.segs_row(
-            &format!("{} · quality", g.name),
+            &format!("{}: quality", g.name),
             vec![
                 ("default", "Default"),
                 ("low", "Low"),
@@ -1760,7 +1765,7 @@ fn build_storage(b: &mut Builder, app: &super::App) {
     b.text(&c.resolved_save_dir().to_string_lossy());
     let used = app.used_bytes();
     let drive = app.drive_label();
-    b.text(&format!("Clips: {} · Drive: {}", crate::storage::format_bytes(used), drive));
+    b.text(&format!("Clips: {}, Drive: {}", crate::storage::format_bytes(used), drive));
     b.button("Change folder", false, Act::Button("change_folder"));
     b.button("Open folder", false, Act::Button("open_folder"));
 
@@ -1812,7 +1817,7 @@ fn build_storage(b: &mut Builder, app: &super::App) {
 }
 
 fn build_video_editor(b: &mut Builder, _app: &super::App) {
-    b.sub("Video Editor", "Trim, text, stickers and playback speed");
+    b.sub("Video Editor", "");
     b.dim_text("The video editor has no separate settings. Trim, text, stickers and playback speed are in the clip editor.");
     b.gap(20.0);
 }
@@ -1866,7 +1871,7 @@ fn build_general(b: &mut Builder, app: &super::App) {
         b.text(msg);
     }
 
-    b.sub("Windows", "Startup behavior");
+    b.sub("Windows", "");
     b.toggle(
         "Start with Windows",
         app.autostart,
@@ -1895,7 +1900,7 @@ fn build_advanced(b: &mut Builder, app: &super::App) {
     let eest = crate::video_caps::estimate_buffer_ram(c.buffer_mb, etarget.width, etarget.height, c.fps);
     b.text(&crate::video_caps::buffer_status_text(eest));
     if eest.over_limit {
-        b.dim_text("Warning: estimated RAM use is above 1 GB. Lower buffer size, resolution or frame rate.");
+        b.dim_text("Estimated RAM use is above 1 GB. Lower buffer size, resolution or frame rate.");
     }
     b.button("Open logs folder", false, Act::Button("open_logs"));
     b.button("Copy log", false, Act::Button("copy_log"));
@@ -1928,7 +1933,7 @@ fn build_updates(b: &mut Builder, app: &super::App) {
 }
 
 fn build_help_feedback(b: &mut Builder, _app: &super::App) {
-    b.sub("Help / Feedback", "Support");
+    b.sub("Help / Feedback", "");
     b.button("Report a bug", false, Act::Button("report_bug"));
     b.button("Open logs", false, Act::Button("open_logs"));
     b.text("Report a bug opens an email to renderdrx@gmail.com.");
@@ -1960,7 +1965,7 @@ pub fn slider_knob_x(rect: Rect, scale: f32, frac: f32) -> f32 {
 #[allow(dead_code)]
 pub fn config_summary(cfg: &Config) -> String {
     format!(
-        "{} · {} fps · {}",
+        "{}, {} fps, {}",
         if cfg.resolution == "source" { "Source".to_string() } else { cfg.resolution.clone() },
         cfg.fps,
         cfg.encoder

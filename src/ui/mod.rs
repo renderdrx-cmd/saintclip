@@ -595,13 +595,13 @@ impl App {
     pub(crate) fn status_line(&self) -> (String, bool) {
         let st = &self.last_status;
         if st.long_recording {
-            return ("Recording · Long".to_string(), true);
+            return ("Long recording".to_string(), true);
         }
         if let Some(name) = &st.game {
             if st.state == "Paused" {
                 return ("Paused".to_string(), false);
             }
-            return (format!("Recording · {name}"), true);
+            return (format!("Recording: {name}"), true);
         }
         match st.state.as_str() {
             "Recording" | "Starting" => ("Recording".to_string(), true),
@@ -736,7 +736,8 @@ impl App {
             }
         }
         if let Err(e) = self.favorites.save() {
-            self.set_notice(format!("Could not save favorites: {e}"));
+            log::warn(&format!("Could not save favorites: {e}"));
+            self.set_notice("Could not save favorites. Try again.");
         } else if changed {
             log::info(&format!(
                 "Favorite {}: {}",
@@ -872,19 +873,19 @@ impl App {
         }
         let (w, h) = self.selected_monitor_size();
         if self.config.monitor == capture::MONITOR_ALL {
-            return format!("All monitors ({}) · {}×{}", self.monitors.len(), w, h);
+            return format!("All monitors ({}), {}×{}", self.monitors.len(), w, h);
         }
         if self.config.monitor < 0 {
-            return format!("Primary monitor · {}×{}", w, h);
+            return format!("Primary monitor, {}×{}", w, h);
         }
         let i = self.effective_monitor_index();
         let m = &self.monitors[i];
         format!(
-            "Monitor {} · {}×{}{}",
+            "Monitor {}, {}×{}{}",
             i + 1,
             m.width,
             m.height,
-            if m.primary { " · Primary" } else { "" }
+            if m.primary { ", primary" } else { "" }
         )
     }
 
@@ -894,17 +895,15 @@ impl App {
 
     fn save_config(&mut self) {
         if let Err(e) = self.config.save_to(&Config::config_path()) {
-            let msg = format!("Could not save the configuration: {e}");
-            log::error(&msg);
-            self.notice = Some(msg);
+            log::error(&format!("Could not save the configuration: {e}"));
+            self.notice = Some("Could not save settings. Check that the settings folder is writable.".to_string());
         }
     }
 
     fn save_library(&mut self) {
         if let Err(e) = self.library.save() {
-            let msg = format!("Could not save the library: {e}");
-            log::error(&msg);
-            self.notice = Some(msg);
+            log::error(&format!("Could not save the library: {e}"));
+            self.notice = Some("Could not save the library. Check that the clips folder is writable.".to_string());
         }
     }
 
@@ -929,7 +928,7 @@ impl App {
 
     fn update_tray_tip(&mut self) {
         let tip = if self.last_status.long_recording {
-            "saintclip – Long recording running".to_string()
+            "saintclip: Long recording running".to_string()
         } else {
             let state = match self.last_status.state.as_str() {
                 "Recording" => "Recording",
@@ -937,7 +936,7 @@ impl App {
                 _ => "Capture off",
             };
             format!(
-                "saintclip – {} – {} saves the last {} s",
+                "saintclip: {}, {} saves the last {} s",
                 state,
                 crate::config::hotkey_label(&self.config.hotkey),
                 self.config.clip_seconds
@@ -1401,7 +1400,7 @@ impl App {
 
     fn request_save(&mut self) {
         if !self.config.clips_enabled {
-            self.set_notice("Clip capture is turned off. Enable it in Settings → Recording.");
+            self.set_notice("Clip capture is turned off. Turn it on in Settings → Recorder Settings.");
             return;
         }
         if let Some(engine) = &self.engine {
@@ -1411,7 +1410,7 @@ impl App {
 
     fn request_save_seconds(&mut self, seconds: u32) {
         if !self.config.clips_enabled {
-            self.set_notice("Clip capture is turned off. Enable it in Settings → Recording.");
+            self.set_notice("Clip capture is turned off. Turn it on in Settings → Recorder Settings.");
             return;
         }
         if let Some(engine) = &self.engine {
@@ -1477,7 +1476,8 @@ impl App {
     fn open_folder(&mut self) {
         let dir = self.config.resolved_save_dir();
         if let Err(e) = fs::create_dir_all(&dir) {
-            self.set_notice(format!("Could not create the folder: {e}"));
+            log::warn(&format!("Could not create the clips folder: {e}"));
+            self.set_notice("Could not create the clips folder. Check the folder path in Settings.");
             return;
         }
         self.shell_open(&dir);
@@ -1496,7 +1496,8 @@ impl App {
             )
         };
         if res.0 as isize <= 32 {
-            self.set_notice(format!("Could not open: {}", path.display()));
+            log::warn(&format!("Could not open: {}", path.display()));
+            self.set_notice("Could not open the folder in Explorer.");
         }
     }
 
@@ -1531,7 +1532,8 @@ impl App {
             )
         };
         if res.0 as isize <= 32 {
-            self.set_notice(format!("Could not open Explorer: {}", path.display()));
+            log::warn(&format!("Could not open Explorer: {}", path.display()));
+            self.set_notice("Could not open Explorer for this file.");
         }
     }
 
@@ -1554,7 +1556,8 @@ impl App {
             )
         };
         if res.0 as isize <= 32 {
-            self.set_notice(format!("Could not open the editor: {}", path.display()));
+            log::warn(&format!("Could not open the settings file: {}", path.display()));
+            self.set_notice("Could not open the settings file.");
         }
     }
 
@@ -1582,7 +1585,8 @@ impl App {
             &text[..]
         };
         if let Err(e) = copy_to_clipboard(self.hwnd, slice) {
-            self.set_notice(format!("Could not copy the log: {e}"));
+            log::warn(&format!("Could not copy the log: {e}"));
+            self.set_notice("Could not copy the log. Open the logs folder and copy the file.");
         } else {
             self.notice = Some("Log copied to the clipboard.".to_string());
             self.invalidate();
@@ -1784,7 +1788,10 @@ impl App {
                 self.notice = Some(format!("Settings saved to {}.", path.display()));
                 self.invalidate();
             }
-            Err(e) => self.set_notice(format!("Could not save settings: {e}")),
+            Err(e) => {
+                log::warn(&format!("Could not save settings file: {e}"));
+                self.set_notice("Could not save settings. Choose another folder and try again.");
+            }
         }
     }
 
@@ -1795,7 +1802,8 @@ impl App {
         let loaded = match Config::load_from(&path) {
             Ok(cfg) => cfg,
             Err(e) => {
-                self.set_notice(format!("Could not load settings: {e}"));
+                log::warn(&format!("Could not load settings file: {e}"));
+                self.set_notice("Could not load settings. Choose another settings file.");
                 return;
             }
         };
@@ -1917,11 +1925,11 @@ impl App {
                 ];
                 for (i, m) in self.monitors.iter().enumerate() {
                     let label = format!(
-                        "Monitor {} · {}×{}{}",
+                        "Monitor {}, {}×{}{}",
                         i + 1,
                         m.width,
                         m.height,
-                        if m.primary { " · Primary" } else { "" }
+                        if m.primary { ", primary" } else { "" }
                     );
                     options.push((label, i.to_string(), current == i as i32));
                 }
@@ -2155,8 +2163,12 @@ impl App {
             )
         }
         .map_err(|e| {
+            log::warn(&format!(
+                "Hotkey {} could not be registered: {e}",
+                hk.display()
+            ));
             anyhow!(
-                "Hotkey {} could not be registered (already in use?): {e}",
+                "Hotkey {} is already in use by another app.",
                 hk.display()
             )
         })?;
@@ -3031,7 +3043,10 @@ impl App {
                     .join("\r\n");
                 match copy_to_clipboard(self.hwnd, &text) {
                     Ok(()) => self.notice = Some("Path copied.".to_string()),
-                    Err(e) => self.set_notice(format!("Could not copy the path: {e}")),
+                    Err(e) => {
+                        log::warn(&format!("Could not copy the path: {e}"));
+                        self.set_notice("Could not copy the path.");
+                    }
                 }
             }
             Some(CtxAct::Rename) => {
@@ -3142,7 +3157,8 @@ impl App {
                     }
                 }
                 if let Err(e) = self.favorites.save() {
-                    self.set_notice(format!("Could not save favorites: {e}"));
+                    log::warn(&format!("Could not save favorites: {e}"));
+                    self.set_notice("Could not save favorites. Try again.");
                 } else if changed > 0 {
                     log::info(&format!(
                         "{}: {} clip(s)",
@@ -3222,7 +3238,11 @@ impl App {
             log::info(&format!("Deleted {deleted_sessions} selected card(s)"));
         }
         self.notice = if failed > 0 {
-            Some(format!("Delete failed for {failed} file(s)."))
+            if failed == 1 {
+                Some("Could not delete this file. It may be open in another app.".to_string())
+            } else {
+                Some(format!("Could not delete {failed} files. Close any app that uses them and try again."))
+            }
         } else if deleted_sessions > 0 {
             Some(format!("Deleted {deleted_sessions} item(s)."))
         } else {
@@ -3258,7 +3278,7 @@ impl App {
                 Err(e) => {
                     failed += 1;
                     log::error(&format!("Delete failed: {}: {e}", path.display()));
-                    self.set_notice(format!("Delete failed: {e}"));
+                    self.set_notice("Could not delete this file. It may be open in another app.");
                 }
             }
         }
@@ -3343,7 +3363,10 @@ impl App {
                 self.notice = None;
                 self.reload_gallery();
             }
-            Err(e) => self.set_notice(format!("Rename failed: {e}")),
+            Err(e) => {
+                log::warn(&format!("Rename failed: {e}"));
+                self.set_notice("Could not rename the file. Close any app that uses it and try again.");
+            }
         }
         self.invalidate();
     }
@@ -4028,7 +4051,8 @@ impl App {
                     }
                     Err(e) => {
                         self.autostart = autostart::is_enabled();
-                        self.set_notice(format!("Could not change the autostart entry: {e}"));
+                        log::warn(&format!("Could not change the autostart entry: {e}"));
+                        self.set_notice("Could not change the start with Windows setting.");
                     }
                 }
             }
@@ -4137,6 +4161,8 @@ impl App {
             self.player_seek_to(x);
         } else if !photo_mode && p.mute.contains(x, y) {
             self.player_toggle_mute();
+        } else if p.fullscreen.contains(x, y) {
+            self.toggle_fullscreen();
         } else if p.star.contains(x, y) {
             if let Some(index) = self
                 .current_clip()
@@ -4271,7 +4297,8 @@ impl App {
                 self.invalidate();
             }
             Err(e) => {
-                self.set_notice(format!("Cannot play: {e:#}"));
+                log::warn(&format!("Could not play {}: {e:#}", primary.display()));
+                self.set_notice("Could not play this clip. The file may be damaged or in an unsupported format.");
             }
         }
     }
@@ -4303,7 +4330,8 @@ impl App {
             }
             Err(e) => {
                 self.player_path = None;
-                self.set_notice(format!("Cannot open image: {e:#}"));
+                log::warn(&format!("Could not open image {}: {e:#}", path.display()));
+                self.set_notice("Could not open this image. The file may be damaged.");
             }
         }
     }
@@ -4567,9 +4595,10 @@ impl App {
         match spawned {
             Ok(_) => self.editor_rx = Some(rx),
             Err(e) => {
+                log::warn(&format!("Editor save thread could not start: {e}"));
                 if let Some(ed) = self.editor.as_mut() {
                     ed.saving = false;
-                    ed.notice = Some(format!("Save failed: {e}"));
+                    ed.notice = Some("Could not save the clip. Try again.".into());
                 }
             }
         }
@@ -4606,7 +4635,10 @@ impl App {
                             ));
                             format!("Saved: {name}")
                         }
-                        Err(e) => format!("Save failed: {e}"),
+                        Err(e) => {
+                            log::warn(&format!("Editor save failed: {e}"));
+                            "Could not save the clip. Close any app that uses it, check free disk space and try again.".to_string()
+                        }
                     };
                     if let Some(ed) = self.editor.as_mut() {
                         ed.saving = false;
@@ -4623,7 +4655,7 @@ impl App {
                     if let Some(ed) = self.editor.as_mut() {
                         if ed.saving {
                             ed.saving = false;
-                            ed.notice = Some("Save failed.".into());
+                            ed.notice = Some("Could not save the clip. Try again.".into());
                         }
                     }
                 }
@@ -5147,7 +5179,8 @@ impl App {
     fn start_medal_import(&mut self) {
         let dir = library::medal_dir();
         if !dir.is_dir() {
-            self.set_notice(format!("Medal folder not found: {}", dir.display()));
+            log::warn(&format!("Medal folder not found: {}", dir.display()));
+            self.set_notice("Medal folder not found. Check that Medal is installed.");
             return;
         }
         self.start_import(vec![dir]);

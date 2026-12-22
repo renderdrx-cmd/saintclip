@@ -135,7 +135,7 @@ fn recycle_file(path: &Path) -> std::io::Result<()> {
     } else {
         Err(std::io::Error::new(
             std::io::ErrorKind::Other,
-            format!("SHFileOperationW failed ({code})"),
+            format!("could not move the file to the recycle bin (code {code})"),
         ))
     }
 }

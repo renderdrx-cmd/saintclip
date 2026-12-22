@@ -189,7 +189,7 @@ impl Tray {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW as usize, w!("Show window"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_FOLDER as usize, w!("Open clips folder"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG as usize, w!("Settings (config.json)"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG as usize, w!("Settings"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT as usize, w!("Exit"));
             let mut pt = POINT::default();

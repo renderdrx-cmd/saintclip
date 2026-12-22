@@ -330,7 +330,7 @@ pub fn profile_summary(profile: &TuningProfile, monitor_w: u32, monitor_h: u32) 
     let (w, h) = resolution_dims(profile, monitor_w, monitor_h);
     let enc = if profile.encoder == "software" { "CPU" } else { "GPU" };
     format!(
-        "{}×{} · {} fps · {} kbit/s · {} encoder · {} · buffer {} MB",
+        "{}×{}, {} fps, {} kbit/s, {} encoder, {}, buffer {} MB",
         w, h, profile.fps, profile.bitrate_kbps, enc, profile.quality, profile.buffer_mb
     )
 }

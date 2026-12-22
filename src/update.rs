@@ -229,12 +229,12 @@ pub fn status_text(
         UpdatePhase::Downloading => "Downloading update…".to_string(),
         UpdatePhase::Ready { version } => {
             if auto_install || install_requested {
-                "Update ready · installs when idle".to_string()
+                "Update ready (installs when idle)".to_string()
             } else {
                 format!("Update {version} ready")
             }
         }
-        UpdatePhase::Failed => "Update failed".to_string(),
+        UpdatePhase::Failed => "Update failed. Try again later.".to_string(),
     }
 }
 
@@ -729,13 +729,16 @@ mod tests {
         assert_eq!(status_text(&UpdatePhase::Downloading, auto, false), "Downloading update…");
         assert_eq!(
             status_text(&UpdatePhase::Ready { version: "0.2.0".into() }, true, false),
-            "Update ready · installs when idle"
+            "Update ready (installs when idle)"
         );
         assert_eq!(
             status_text(&UpdatePhase::Ready { version: "0.2.0".into() }, false, false),
             "Update 0.2.0 ready"
         );
-        assert_eq!(status_text(&UpdatePhase::Failed, auto, false), "Update failed");
+        assert_eq!(
+            status_text(&UpdatePhase::Failed, auto, false),
+            "Update failed. Try again later."
+        );
     }
 
     #[test]

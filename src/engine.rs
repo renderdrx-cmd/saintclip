@@ -226,8 +226,9 @@ pub fn start_engine(config: Config) -> (EngineHandle, SharedStatus) {
             log::guard_worker(
                 "saintclip-engine",
                 |msg| {
-                    let msg = format!("Engine stopped after a panic: {msg}");
-                    log::error(&msg);
+                    let detail = format!("Engine stopped after a panic: {msg}");
+                    log::error(&detail);
+                    let msg = "Capture engine stopped. Restart saintclip.".to_string();
                     set_status(&status_panic, |s| {
                         s.state = "Error".to_string();
                         s.error = Some(msg.clone());
@@ -260,8 +261,8 @@ fn engine_thread_main(
     tx: Sender<EngineEvent>,
 ) {
     if let Err(e) = run_engine(config, &status, rx, tx) {
-        let msg = format!("{e:#}");
-        log::error(&format!("Engine error: {msg}"));
+        log::error(&format!("Engine error: {e:#}"));
+        let msg = "Capture engine stopped. Restart saintclip.".to_string();
         set_status(&status, |s| {
             s.state = "Error".to_string();
             s.error = Some(msg.clone());
@@ -505,6 +506,7 @@ fn start_audio_state(
         }
         Err(e) => {
             let msg = format!("Audio not available: {e:#}");
+            let user_msg = "Audio is not available. Check the microphone and audio settings.".to_string();
             microphone_enabled = config.microphone_requested()
                 && config.microphone_audio_enabled;
             system_state = AudioSourceState::new("System sound");
@@ -518,7 +520,7 @@ fn start_audio_state(
                 "{prefix}: PC audio unavailable + microphone unavailable ({msg})"
             ));
             set_status(status, |s| {
-                s.audio = msg;
+                s.audio = user_msg;
                 s.mic_stats = Some(stats.clone());
             });
             None
@@ -967,8 +969,8 @@ fn run_engine(
                                 }
                                 Err(e) => {
                                     long_control.reset();
-                                    let msg = format!("Session recording could not start: {e:#}");
-                                    log::error(&msg);
+                                    log::error(&format!("Session recording could not start: {e:#}"));
+                                    let msg = "Long recording could not start. Try again.".to_string();
                                     set_status(status, |s| {
                                         s.long_recording = false;
                                         s.last_kind = "error".to_string();
@@ -1031,12 +1033,12 @@ fn run_engine(
                                     ));
                                 }
                                 Err(e) => {
-                                    let msg = format!("{e:#}");
-                                    log::error(&format!("Video start failed: {msg}"));
+                                    log::error(&format!("Video start failed: {e:#}"));
+                                    let msg = "Recording could not start. Check Settings → Recorder Settings.".to_string();
                                     set_status(status, |s| {
                                         s.state = "Error".to_string();
                                         s.error = Some(msg.clone());
-                                        s.message = format!("Video: {msg}");
+                                        s.message = msg;
                                     });
                                 }
                             }
@@ -1246,11 +1248,12 @@ fn run_engine(
                     continue;
                 }
                 log::error(&format!("Video-Encoder: {message}"));
+                let msg = "Recording stopped because the encoder failed. Try again or choose CPU in Settings → Quality.".to_string();
                 set_status(status, |s| {
                     s.encoder = "Error".to_string();
                     s.state = "Error".to_string();
-                    s.error = Some(message.clone());
-                    s.message = format!("Video: {message}");
+                    s.error = Some(msg.clone());
+                    s.message = msg;
                 });
             }
             EngineEvent::AudioUnavailable { generation, message } => {
@@ -1261,7 +1264,9 @@ fn run_engine(
                     "Audio: {message} -> audio track missing in the clip (no PC audio and no microphone)."
                 ));
                 audio_ring.clear();
-                set_status(status, |s| s.audio = message);
+                set_status(status, |s| {
+                    s.audio = "Audio unavailable. Check the microphone and audio settings.".to_string();
+                });
                 if let Some(a) = audio.as_mut() {
                     if let Some(p) = a.pipeline.take() {
                         p.stop();
@@ -1304,10 +1309,11 @@ fn run_engine(
                     continue;
                 }
                 log::error(&format!("Capture: {message}"));
+                let msg = "Capture stopped. Try again or restart saintclip.".to_string();
                 set_status(status, |s| {
                     s.state = "Error".to_string();
-                    s.error = Some(message.clone());
-                    s.message = format!("Capture: {message}");
+                    s.error = Some(msg.clone());
+                    s.message = msg;
                 });
             }
             EngineEvent::Save { seconds } => {
@@ -1423,15 +1429,15 @@ fn run_engine(
                     s.last_game = game_at_save;
                     s.last_session_id = None;
                     s.message = match &screenshot_note {
-                        Some(note) => format!("Screenshot saved · {note}"),
+                        Some(note) => format!("Screenshot saved: {note}"),
                         None => "Screenshot saved".to_string(),
                     };
                     s.error = None;
                 });
             }
             EngineEvent::ScreenshotFailed { message } => {
-                let msg = format!("Screenshot failed: {message}");
-                log::error(&msg);
+                log::error(&format!("Screenshot failed: {message}"));
+                let msg = "Could not save the screenshot. Try again.".to_string();
                 set_status(status, |s| {
                     s.last_kind = "error".to_string();
                     s.message = msg.clone();
@@ -1502,8 +1508,8 @@ fn run_engine(
                         }
                         Err(e) => {
                             long_control.reset();
-                            let msg = format!("Long recording could not start: {e:#}");
-                            log::error(&msg);
+                            log::error(&format!("Long recording could not start: {e:#}"));
+                            let msg = "Long recording could not start. Try again.".to_string();
                             set_status(status, |s| {
                                 s.long_recording = false;
                                 s.message = msg.clone();
@@ -1596,8 +1602,8 @@ fn run_engine(
                             ));
                         }
                         Err(e) => {
-                            let msg = format!("Video start failed: {e:#}");
-                            log::error(&msg);
+                            log::error(&format!("Video start failed: {e:#}"));
+                            let msg = "Recording could not start. Check Settings → Recorder Settings.".to_string();
                             set_status(status, |s| {
                                 s.state = "Error".to_string();
                                 s.error = Some(msg.clone());
@@ -1777,14 +1783,15 @@ fn run_engine(
                             video = Some(v);
                         }
                         Err(e) => {
-                            let msg = format!("{e:#}");
-                            log::error(&format!("Video restart failed: {msg}"));
+                            let detail = format!("{e:#}");
+                            log::error(&format!("Video restart failed: {detail}"));
+                            let msg = "Recording could not restart after the settings change. Try again.".to_string();
                             set_status(status, |s| {
                                 s.state = "Error".to_string();
                                 s.encoder = "-".to_string();
                                 s.capture = "-".to_string();
                                 s.error = Some(msg.clone());
-                                s.message = format!("Video: {msg}");
+                                s.message = msg;
                             });
                         }
                     }
@@ -1860,12 +1867,12 @@ fn run_engine(
                                         ));
                                     }
                                     Err(e) => {
-                                        let msg = format!("{e:#}");
-                                        log::error(&format!("Video start failed: {msg}"));
+                                        log::error(&format!("Video start failed: {e:#}"));
+                                        let msg = "Recording could not start. Check Settings → Recorder Settings.".to_string();
                                         set_status(status, |s| {
                                             s.state = "Error".to_string();
                                             s.error = Some(msg.clone());
-                                            s.message = format!("Video: {msg}");
+                                            s.message = msg;
                                         });
                                     }
                                 }
@@ -2099,15 +2106,15 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
                 s.last_game = game_at_save;
                 s.last_session_id = Some(session_id.clone());
                 s.message = match &dir_note {
-                    Some(note) => format!("Long recording saved · {:.1} s · {note}", secs),
-                    None => format!("Long recording saved · {:.1} s", secs),
+                    Some(note) => format!("Long recording saved: {:.1} s, {note}", secs),
+                    None => format!("Long recording saved: {:.1} s", secs),
                 };
                 s.error = None;
             });
         }
         Err(e) => {
-            let msg = format!("Long recording failed: {e:#}");
-            log::error(&msg);
+            log::error(&format!("Long recording failed: {e:#}"));
+            let msg = "Could not save the long recording. Check free disk space and try again.".to_string();
             set_status(status, |s| {
                 s.long_recording = false;
                 s.message = msg.clone();
@@ -2316,20 +2323,20 @@ fn handle_save(
                 s.last_game = game_at_save;
                 s.last_session_id = None;
                 let base = if ring_full {
-                    format!("Saved · {:.1} s", seconds)
+                    format!("Saved: {:.1} s", seconds)
                 } else {
-                    format!("Ring not full yet · {:.1} s of {} s", seconds, requested_secs)
+                    format!("Ring not full yet: {:.1} s of {} s", seconds, requested_secs)
                 };
                 s.message = match &dir_note {
-                    Some(note) => format!("{base} · {note}"),
+                    Some(note) => format!("{base}, {note}"),
                     None => base,
                 };
                 s.error = None;
             });
         }
         Err(e) => {
-            let msg = format!("Saving failed: {e:#}");
-            log::error(&msg);
+            log::error(&format!("Saving failed: {e:#}"));
+            let msg = "Could not save the clip. Check free disk space and try again.".to_string();
             set_status(status, |s| {
                 s.last_kind = "error".to_string();
                 s.message = msg.clone();
