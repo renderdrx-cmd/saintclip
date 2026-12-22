@@ -64,6 +64,8 @@ pub struct Status {
     pub last_event: u32,
     /// True when the last saved clip has no usable audio signal.
     pub last_no_audio: bool,
+    /// Name of the game detected when the last item was saved (auto tag).
+    pub last_game: Option<String>,
     /// Live audio statistics of the running audio pipeline (mic test meter).
     pub mic_stats: Option<Arc<AudioStats>>,
 }
@@ -85,6 +87,7 @@ impl Default for Status {
             last_kind: String::new(),
             last_event: 0,
             last_no_audio: false,
+            last_game: None,
             mic_stats: None,
         }
     }
@@ -834,6 +837,7 @@ fn run_engine(
                                         marks: Vec::new(),
                                         video_gen: l_vg,
                                         audio_gen_id: l_ag,
+                                        game: game_name.clone(),
                                     });
                                     long_control.activate();
                                     if let Some(l) = long.as_mut() {
@@ -1283,10 +1287,12 @@ fn run_engine(
             EngineEvent::ScreenshotSaved { path } => {
                 log::info(&format!("Screenshot saved: {}", path.display()));
                 storage::enforce_limit(&config);
+                let game_at_save = detect_game_name();
                 set_status(status, |s| {
                     s.last_clip = Some(path.clone());
                     s.clip_count = s.clip_count.saturating_add(1);
                     s.last_kind = "screenshot".to_string();
+                    s.last_game = game_at_save;
                     s.message = "Screenshot saved".to_string();
                     s.error = None;
                 });
@@ -1344,6 +1350,7 @@ fn run_engine(
                                 marks: Vec::new(),
                                 video_gen: l_vg,
                                 audio_gen_id: l_ag,
+                                game: detect_game_name(),
                             });
                             long_control.activate();
                             if let Some(l) = long.as_mut() {
@@ -1747,6 +1754,13 @@ struct LongRec {
     marks: Vec<f64>,
     video_gen: u32,
     audio_gen_id: u32,
+    /// Game detected when the recording started (fallback for the auto tag).
+    game: Option<String>,
+}
+
+/// One cheap game detection at save time; same names as the game detection.
+fn detect_game_name() -> Option<String> {
+    crate::game::detect().map(|g| g.name)
 }
 
 impl LongRec {
@@ -1792,8 +1806,10 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
         width,
         height,
         marks,
+        game,
         ..
     } = long;
+    let game_at_save = detect_game_name().or(game);
     let shot = video.shot.clone();
     video.stop();
     audio.stop();
@@ -1865,6 +1881,7 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
                 s.long_recording = false;
                 s.last_kind = "long".to_string();
                 s.last_no_audio = no_audio;
+                s.last_game = game_at_save;
                 s.message = format!("Long recording saved · {:.1} s", secs);
                 s.error = None;
             });
@@ -1904,6 +1921,7 @@ fn handle_save(
     shot: &Arc<ShotControl>,
 ) {
     set_status(status, |s| s.message = "Saving clip ...".to_string());
+    let game_at_save = detect_game_name();
     let requested_secs = seconds;
 
     let result = (|| -> Result<(
@@ -2049,6 +2067,7 @@ fn handle_save(
                 s.clip_count = s.clip_count.saturating_add(1);
                 s.last_kind = "clip".to_string();
                 s.last_no_audio = !has_audio;
+                s.last_game = game_at_save;
                 s.message = if ring_full {
                     format!("Saved · {:.1} s", seconds)
                 } else {

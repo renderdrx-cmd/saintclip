@@ -30,8 +30,6 @@ pub struct ClipEntry {
     pub duration_secs: Option<f64>,
     pub size_bytes: u64,
     pub kind: MediaKind,
-    /// True for a library entry whose file is missing on disk.
-    pub missing: bool,
 }
 
 /// Long recordings use the file prefix `saintclip_long_`.
@@ -106,7 +104,6 @@ pub fn list_clips(dir: &Path) -> Vec<ClipEntry> {
             duration_secs,
             size_bytes,
             kind,
-            missing: false,
         });
     }
     sort_clips(&mut out, SortOrder::Newest);

@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use windows::core::{w, Interface, PCWSTR};
-use windows::Win32::Foundation::{HWND, RECT, SIZE, D2DERR_RECREATE_TARGET, GENERIC_READ};
+use windows::Win32::Foundation::{HWND, RECT, SIZE, D2DERR_RECREATE_TARGET};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
@@ -36,7 +36,7 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP};
 use windows::Win32::Graphics::Imaging::{
-    IWICImagingFactory, CLSID_WICImagingFactory, WICBitmapUseAlpha, WICDecodeMetadataCacheOnLoad,
+    IWICImagingFactory, CLSID_WICImagingFactory, WICBitmapUseAlpha,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::{
@@ -61,6 +61,8 @@ pub struct Renderer {
     thumbs: HashMap<PathBuf, ThumbCache>,
     /// Last rendered player frame (only one).
     player_bitmap: Option<(u64, ID2D1Bitmap)>,
+    /// Decoded photo of the big in-app view (copied into D2D, no file handle).
+    photo_bitmap: Option<(u64, ID2D1Bitmap)>,
 }
 
 impl Renderer {
@@ -78,6 +80,7 @@ impl Renderer {
                 target: None,
                 thumbs: HashMap::new(),
                 player_bitmap: None,
+                photo_bitmap: None,
             })
         }
     }
@@ -141,6 +144,42 @@ impl Renderer {
         self.target = None;
         self.thumbs.clear();
         self.player_bitmap = None;
+        self.photo_bitmap = None;
+    }
+
+    /// Copies the decoded photo pixels into a D2D bitmap once per photo.
+    fn prepare_photo_bitmap(&mut self, app: &App) {
+        let Some(photo) = &app.photo else {
+            self.photo_bitmap = None;
+            return;
+        };
+        if let Some((seq, _)) = &self.photo_bitmap {
+            if *seq == photo.seq {
+                return;
+            }
+        }
+        let w = photo.width;
+        let h = photo.height;
+        if w < 2 || h < 2 || photo.bgra.len() < (w as usize * h as usize * 4) {
+            return;
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let size = D2D_SIZE_U { width: w, height: h };
+        let created = unsafe {
+            self.rt()
+                .CreateBitmap(size, Some(photo.bgra.as_ptr() as *const c_void), w * 4, &props)
+        };
+        match created {
+            Ok(bmp) => self.photo_bitmap = Some((photo.seq, bmp)),
+            Err(_) => self.photo_bitmap = None,
+        }
     }
 
     /// Copies a new video frame into a D2D bitmap once per new frame.
@@ -184,10 +223,23 @@ impl Renderer {
     pub fn paint(&mut self, hwnd: HWND, app: &App) -> Result<()> {
         self.ensure_target(hwnd)?;
         let l = compute(app);
-        if app.view == View::Player {
+        if app.view == View::Player && app.photo.is_some() {
+            if self.player_bitmap.is_some() {
+                self.player_bitmap = None;
+            }
+            self.prepare_photo_bitmap(app);
+        } else if app.view == View::Player {
+            if self.photo_bitmap.is_some() {
+                self.photo_bitmap = None;
+            }
             self.prepare_player_bitmap(app);
-        } else if self.player_bitmap.is_some() {
-            self.player_bitmap = None;
+        } else {
+            if self.player_bitmap.is_some() {
+                self.player_bitmap = None;
+            }
+            if self.photo_bitmap.is_some() {
+                self.photo_bitmap = None;
+            }
         }
         if app.view == View::Main {
             self.prepare_thumbs(app, &l);
@@ -261,33 +313,30 @@ impl Renderer {
     }
 
     fn load_thumbnail(&self, path: &Path) -> Option<ID2D1Bitmap> {
-        let wic = self.wic.as_ref()?;
         let rt = self.target.as_ref()?;
+        // Read the file once and decode from memory. No file handle stays open
+        // after this call, so screenshots and thumbnails can be deleted at any
+        // time while the app runs.
+        let (w, h, bgra) = crate::screenshot::load_image_bgra(path).ok()?;
+        if w < 2 || h < 2 {
+            return None;
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
         unsafe {
-            let wide: Vec<u16> = path
-                .as_os_str()
-                .to_string_lossy()
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let decoder = wic
-                .CreateDecoderFromFilename(
-                    PCWSTR(wide.as_ptr()),
-                    None,
-                    GENERIC_READ,
-                    WICDecodeMetadataCacheOnLoad,
-                )
-                .ok()?;
-            let frame = decoder.GetFrame(0).ok()?;
-            let props = D2D1_BITMAP_PROPERTIES {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-            };
-            rt.CreateBitmapFromWicBitmap(&frame, Some(&props)).ok()
+            rt.CreateBitmap(
+                D2D_SIZE_U { width: w, height: h },
+                Some(bgra.as_ptr() as *const c_void),
+                w * 4,
+                &props,
+            )
+            .ok()
         }
     }
 
@@ -1428,13 +1477,7 @@ impl Renderer {
         } else {
             self.fill_round(card.thumb, 8.0 * s, t.line, 1.0)?;
             self.text(
-                if clip.missing {
-                    "Missing"
-                } else if is_photo {
-                    "PNG"
-                } else {
-                    "VIDEO"
-                },
+                if is_photo { "PNG" } else { "VIDEO" },
                 card.thumb,
                 12.0,
                 DWRITE_FONT_WEIGHT_MEDIUM,
@@ -1448,7 +1491,7 @@ impl Renderer {
         }
         // "no audio" chip at top left when the saved clip has no signal.
         // It sits right of the checkbox so both stay readable.
-        if !is_photo && !clip.missing && app.library.has_no_audio(&clip.path) {
+        if !is_photo && app.library.has_no_audio(&clip.path) {
             let label = "no audio";
             let w = px(12.0) + label.chars().count() as f32 * px(5.6);
             let r = Rect::new(
@@ -1473,9 +1516,7 @@ impl Renderer {
         }
 
         // Duration / type chip at bottom right of the thumbnail.
-        let chip_label = if clip.missing {
-            "missing".to_string()
-        } else if is_photo {
+        let chip_label = if is_photo {
             "PNG".to_string()
         } else {
             clip.duration_secs.map(format_duration).unwrap_or_else(|| "–".to_string())
@@ -1600,15 +1641,11 @@ impl Renderer {
             true,
             s,
         )?;
-        let meta = if clip.missing {
-            "File not found".to_string()
-        } else {
-            format!(
-                "{}  ·  {}",
-                format_date_time(clip.modified),
-                crate::storage::format_bytes(clip.size_bytes)
-            )
-        };
+        let meta = format!(
+            "{}  ·  {}",
+            format_date_time(clip.modified),
+            crate::storage::format_bytes(clip.size_bytes)
+        );
         self.text(
             &meta,
             Rect::new(tx, card.thumb.bottom() + px(25.0), tw, px(17.0)),
@@ -2113,6 +2150,7 @@ impl Renderer {
         };
         let clip = app.current_clip();
         let fav = clip.is_some_and(|c| app.favorites.contains(&c.file_name));
+        let is_photo = app.photo.is_some();
 
         // Header
         let back_hover = p.back.contains(mouse.0, mouse.1);
@@ -2144,10 +2182,31 @@ impl Renderer {
             true,
             s,
         )?;
-        // Small "no audio" hint and tags of the open clip as subtle gray chips.
+        // Small "no audio" hint, photo meta and tags as subtle gray chips.
         let px = move |v: f32| v * s;
         let mut tx = p.tags.x;
-        if !snap.has_audio {
+        if is_photo {
+            if let Some(c) = clip {
+                let meta = format!(
+                    "{}  ·  {}",
+                    format_date_time(c.modified),
+                    crate::storage::format_bytes(c.size_bytes)
+                );
+                self.text(
+                    &meta,
+                    Rect::new(p.tags.x, p.tags.y, px(260.0), p.tags.h),
+                    11.0,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    t.secondary,
+                    1.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                    true,
+                    s,
+                )?;
+            }
+            tx = p.tags.x + px(268.0);
+        } else if !snap.has_audio {
             let label = "no audio";
             let tw = px(16.0) + label.chars().count() as f32 * px(6.0);
             let r = Rect::new(tx, p.tags.y, tw, p.tags.h);
@@ -2214,10 +2273,14 @@ impl Renderer {
             )?;
         }
 
-        // Big video area
+        // Big picture area (video frame or photo, fitted to the area).
         self.fill_round(p.video, 8.0 * s, 0x000000, 1.0)?;
-        if let Some((seq, bmp)) = &self.player_bitmap {
-            let _ = seq;
+        let shown_bmp = if is_photo {
+            self.photo_bitmap.as_ref().map(|(_, bmp)| bmp)
+        } else {
+            self.player_bitmap.as_ref().map(|(_, bmp)| bmp)
+        };
+        if let Some(bmp) = shown_bmp {
             let size = unsafe { bmp.GetPixelSize() };
             let (bw, bh) = (size.width.max(1) as f32, size.height.max(1) as f32);
             let v = p.video;
@@ -2252,6 +2315,70 @@ impl Renderer {
                 true,
                 s,
             )?;
+        }
+
+        if is_photo {
+            // Photo controls: previous/next image and a short key hint.
+            let list = app.photo_list();
+            let cur = app.photo.as_ref().map(|ph| ph.path.clone());
+            let pos = cur
+                .as_ref()
+                .and_then(|c| list.iter().position(|p| p == c))
+                .map(|i| i + 1)
+                .unwrap_or(1);
+            let info = format!("{} of {}", pos, list.len().max(1));
+            self.text(
+                &info,
+                p.photo_info,
+                12.0,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                t.secondary,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+                false,
+                s,
+            )?;
+            for (r, label, enabled) in [
+                (p.prev, "‹  Previous", pos > 1),
+                (p.next, "Next  ›", pos < list.len()),
+            ] {
+                let hov = enabled && r.contains(mouse.0, mouse.1);
+                if hov {
+                    self.fill_round(r, 8.0 * s, t.text, 0.10)?;
+                }
+                self.stroke_round(r, 8.0 * s, if hov { t.text } else { t.line }, 1.0, s)?;
+                self.text(
+                    label,
+                    r,
+                    12.0,
+                    DWRITE_FONT_WEIGHT_MEDIUM,
+                    if !enabled { t.dimmed } else if hov { t.text } else { t.secondary },
+                    1.0,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    false,
+                    false,
+                    s,
+                )?;
+            }
+            self.text(
+                "Esc closes  ·  ← / → previous / next  ·  F11 fullscreen",
+                Rect::new(
+                    px(20.0),
+                    p.prev.y - px(26.0),
+                    (app.client_w - px(40.0)).max(10.0),
+                    px(18.0),
+                ),
+                11.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                t.dimmed,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+                true,
+                s,
+            )?;
+            return Ok(());
         }
 
         // Controls: play/pause, -5 s, +5 s, timeline, time, mute

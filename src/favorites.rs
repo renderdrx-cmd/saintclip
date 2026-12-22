@@ -46,6 +46,13 @@ impl Favorites {
         self.names.contains(&file_name.to_lowercase())
     }
 
+    /// Drops all favourites whose name is not kept. Returns true on change.
+    pub fn retain_names<F: Fn(&str) -> bool>(&mut self, keep: F) -> bool {
+        let before = self.names.len();
+        self.names.retain(|n| keep(n));
+        self.names.len() != before
+    }
+
     /// Sets a favourite on or off and returns true when it changed.
     pub fn set(&mut self, file_name: &str, on: bool) -> bool {
         let key = file_name.to_lowercase();
@@ -107,5 +114,16 @@ mod tests {
         assert!(!f.set("missing.mp4", false));
         assert!(f.set("clip.mp4", false));
         assert!(!f.contains("clip.mp4"));
+    }
+
+    #[test]
+    fn retain_names_drops_missing_favourites() {
+        let mut f = Favorites::default();
+        f.set("one.mp4", true);
+        f.set("two.png", true);
+        assert!(f.retain_names(|n| n == "one.mp4"));
+        assert!(f.contains("one.mp4"));
+        assert!(!f.contains("two.png"));
+        assert!(!f.retain_names(|_| true));
     }
 }

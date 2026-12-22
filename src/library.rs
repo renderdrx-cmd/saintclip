@@ -473,6 +473,20 @@ impl Library {
         self.clip(path).map(|c| c.tags.as_slice()).unwrap_or(&[])
     }
 
+    /// Adds one cleaned tag when it is not already present (no duplicates).
+    pub fn add_tag(&mut self, path: &Path, raw: &str) -> bool {
+        let Some(tag) = normalize_tag(raw) else {
+            return false;
+        };
+        let mut tags = self.tags_for(path).to_vec();
+        if tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+            return false;
+        }
+        tags.push(tag);
+        self.set_tags(path, &tags);
+        true
+    }
+
     #[allow(dead_code)]
     pub fn albums_for(&self, path: &Path) -> &[String] {
         self.clip(path).map(|c| c.albums.as_slice()).unwrap_or(&[])
@@ -984,6 +998,17 @@ mod tests {
         assert!(lib.clip(old).is_none());
         assert_eq!(lib.tags_for(new), &["tag".to_string()]);
         assert_eq!(lib.albums_for(new), &["A".to_string()]);
+    }
+
+    #[test]
+    fn add_tag_skips_duplicates_and_empty_tags() {
+        let mut lib = Library::default();
+        let p = Path::new(r"C:\Videos\clip.mp4");
+        assert!(lib.add_tag(p, "cs2"));
+        assert!(!lib.add_tag(p, "CS2"));
+        assert!(!lib.add_tag(p, "   "));
+        assert!(lib.add_tag(p, "Valorant"));
+        assert_eq!(lib.tags_for(p), &["cs2".to_string(), "valorant".to_string()]);
     }
 
     #[test]

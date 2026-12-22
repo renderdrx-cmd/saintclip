@@ -138,6 +138,10 @@ pub struct PlayerLayout {
     pub timeline: Rect,
     pub time: Rect,
     pub mute: Rect,
+    /// Previous/next image buttons in the photo view.
+    pub prev: Rect,
+    pub next: Rect,
+    pub photo_info: Rect,
 }
 
 #[derive(Debug, Clone)]
@@ -472,13 +476,9 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         let panel_w = px(170.0, s);
         let mut entries: Vec<(&'static str, CtxAct)> = Vec::new();
         if let Some(clip) = app.clips.get(m.index) {
-            if clip.missing {
-                entries.push(("Open folder", CtxAct::Folder));
-            } else {
-                entries.push(("Play", CtxAct::Play));
-                entries.push(("Open folder", CtxAct::Folder));
-                entries.push(("Rename", CtxAct::Rename));
-            }
+            entries.push(("Open", CtxAct::Play));
+            entries.push(("Open folder", CtxAct::Folder));
+            entries.push(("Rename", CtxAct::Rename));
             entries.push(("Add to album", CtxAct::AddToAlbum));
             if app
                 .active_album
@@ -488,11 +488,7 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
                 entries.push(("Remove from album", CtxAct::RemoveFromAlbum));
             }
             entries.push(("Edit tags…", CtxAct::EditTags));
-            if clip.missing {
-                entries.push(("Remove from library", CtxAct::RemoveFromLibrary));
-            } else {
-                entries.push(("Delete", CtxAct::Delete));
-            }
+            entries.push(("Delete", CtxAct::Delete));
         }
         let panel_h = entries.len() as f32 * item_h + px(8.0, s);
         let mx = m.x;
@@ -672,6 +668,11 @@ fn compute_player(s: f32, w: f32, h: f32) -> PlayerLayout {
         (w - 2.0 * pad).max(10.0),
         (ctrl_y - px(12.0, s) - (tags.bottom() + px(6.0, s))).max(10.0),
     );
+    let nav_w = px(104.0, s);
+    let nav_gap = px(10.0, s);
+    let prev = Rect::new((w * 0.5 - nav_gap - nav_w).max(pad), ctrl_y, nav_w, ctrl_h);
+    let next = Rect::new((w * 0.5 + nav_gap).min(w - pad - nav_w).max(prev.right() + nav_gap), ctrl_y, nav_w, ctrl_h);
+    let photo_info = Rect::new(pad, ctrl_y, px(180.0, s), ctrl_h);
     PlayerLayout {
         back,
         title,
@@ -686,6 +687,9 @@ fn compute_player(s: f32, w: f32, h: f32) -> PlayerLayout {
         timeline,
         time,
         mute,
+        prev,
+        next,
+        photo_info,
     }
 }
 

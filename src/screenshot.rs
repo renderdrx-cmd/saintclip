@@ -9,8 +9,9 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
-    GUID_WICPixelFormat32bppBGRA,
-    IWICBitmapEncoder, IWICBitmapFrameEncode, IWICImagingFactory, WICBitmapEncoderNoCache,
+    GUID_WICPixelFormat32bppBGRA, IWICBitmapEncoder, IWICBitmapFrameEncode, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
@@ -61,6 +62,59 @@ pub fn nv12_to_bgra(width: u32, height: u32, nv12: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Loads an image file (PNG/JPEG/...) as BGRA pixels in memory. The file
+/// handle is closed before this function returns: the bytes are read once
+/// with `fs::read` and decoded from a memory stream, so the file can be
+/// deleted at any time while the app runs.
+pub fn load_image_bgra(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    decode_image_bgra(&bytes)
+}
+
+/// Decodes encoded image bytes (PNG/JPEG/...) into BGRA pixels.
+pub fn decode_image_bgra(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    if bytes.is_empty() {
+        anyhow::bail!("image file is empty");
+    }
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .context("WIC factory could not be created")?;
+        let stream = factory.CreateStream().context("WIC stream could not be created")?;
+        stream
+            .InitializeFromMemory(bytes)
+            .context("WIC stream could not use the image memory")?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+            .context("image decoder could not be created")?;
+        let frame = decoder.GetFrame(0).context("image frame missing")?;
+        let converter = factory
+            .CreateFormatConverter()
+            .context("WIC format converter could not be created")?;
+        converter
+            .Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .context("image format could not be converted")?;
+        let (mut w, mut h) = (0u32, 0u32);
+        converter.GetSize(&mut w, &mut h)?;
+        if w == 0 || h == 0 || w > 32768 || h > 32768 {
+            anyhow::bail!("image has an unsupported size ({w}x{h})");
+        }
+        let stride = w * 4;
+        let mut bgra = vec![0u8; stride as usize * h as usize];
+        converter
+            .CopyPixels(std::ptr::null(), stride, &mut bgra)
+            .context("image pixels could not be read")?;
+        Ok((w, h, bgra))
+    }
 }
 
 /// Writes BGRA pixels as PNG. `bgra` must hold `width * height * 4` bytes.

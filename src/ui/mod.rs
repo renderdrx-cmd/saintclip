@@ -162,7 +162,15 @@ pub enum CtxAct {
     AddToAlbum,
     RemoveFromAlbum,
     EditTags,
-    RemoveFromLibrary,
+}
+
+/// Decoded photo shown in the big in-app view (pixels in memory, no open file).
+pub struct PhotoView {
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+    pub seq: u64,
 }
 
 /// Click action of a drawn settings control (filled in by the layout).
@@ -304,6 +312,8 @@ pub struct App {
     autostart: bool,
     mic_test: bool,
     player: Option<Player>,
+    photo: Option<PhotoView>,
+    photo_seq: u64,
     player_path: Option<PathBuf>,
     player_frame: Option<PlayerFrame>,
     player_muted: bool,
@@ -769,9 +779,12 @@ impl App {
 
     fn reload_gallery(&mut self) {
         let dir = self.config.resolved_save_dir();
+        let old_clips = std::mem::take(&mut self.clips);
         self.clips = gallery::list_clips(&dir);
         // Merge library metadata entries: existing files outside the current
-        // folder stay visible; missing files are shown as "missing".
+        // folder stay visible. Entries whose file is gone disappear completely:
+        // from the library file, albums, tags, favorites and the thumbnail cache.
+        let mut lib_changed = false;
         let meta_entries: Vec<(PathBuf, u64)> = self
             .library
             .clips
@@ -787,6 +800,17 @@ impl App {
             {
                 continue;
             }
+            let meta = fs::metadata(&path).ok().filter(|m| m.is_file());
+            let Some(meta) = meta else {
+                self.library.remove_clip(&path);
+                thumbs::remove_thumb(&path);
+                if let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                    self.favorites.set(&name, false);
+                }
+                log::info(&format!("Removed missing file from library: {}", path.display()));
+                lib_changed = true;
+                continue;
+            };
             let file_name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -800,15 +824,9 @@ impl App {
             } else {
                 MediaKind::Video
             };
-            let meta = fs::metadata(&path).ok();
-            let missing = meta.as_ref().map(|m| !m.is_file()).unwrap_or(true);
-            let modified = meta
-                .as_ref()
-                .and_then(|m| m.modified().ok())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(meta_size);
-            let duration_secs = if !missing
-                && kind == MediaKind::Video
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            let size_bytes = meta.len().max(meta_size);
+            let duration_secs = if kind == MediaKind::Video
                 && matches!(ext.as_deref(), Some("mp4" | "mov" | "m4v"))
             {
                 gallery::mp4_duration_secs(&path)
@@ -822,7 +840,6 @@ impl App {
                 duration_secs,
                 size_bytes,
                 kind,
-                missing,
             });
         }
         gallery::sort_clips(&mut self.clips, self.sort_order);
@@ -831,8 +848,37 @@ impl App {
             .iter()
             .map(|c| library::path_key(&c.path))
             .collect();
+        // Remove thumbnails of files that disappeared since the last reload.
+        for old in &old_clips {
+            if !keys.contains(&library::path_key(&old.path)) {
+                thumbs::remove_thumb(&old.path);
+            }
+        }
+        let names: HashSet<String> = self
+            .clips
+            .iter()
+            .map(|c| c.file_name.to_lowercase())
+            .collect();
+        let fav_changed = self.favorites.retain_names(|n| names.contains(n));
+        if fav_changed {
+            if let Err(e) = self.favorites.save() {
+                log::warn(&format!("Could not save favorites: {e}"));
+            }
+        }
+        if lib_changed {
+            if let Err(e) = self.library.save() {
+                log::warn(&format!("Could not save library: {e}"));
+            }
+        }
         self.selected_clips
             .retain(|p| keys.contains(&library::path_key(p)));
+        if self
+            .player_path
+            .as_ref()
+            .is_some_and(|p| !keys.contains(&library::path_key(p)))
+        {
+            self.close_player();
+        }
         let all_tags = self.library.all_tags();
         self.tag_filter
             .retain(|t| all_tags.iter().any(|x| x.eq_ignore_ascii_case(t)));
@@ -1938,17 +1984,25 @@ impl App {
             }
         }
         if self.view == View::Player {
-            match vk {
-                0x20 => {
-                    // Space: play/pause
-                    if let Some(p) = &self.player {
-                        p.toggle();
-                    }
-                    self.invalidate();
+            if self.photo.is_some() {
+                match vk {
+                    0x25 => self.photo_step(-1),
+                    0x27 => self.photo_step(1),
+                    _ => {}
                 }
-                0x25 => self.player_step(-5.0),
-                0x27 => self.player_step(5.0),
-                _ => {}
+            } else {
+                match vk {
+                    0x20 => {
+                        // Space: play/pause
+                        if let Some(p) = &self.player {
+                            p.toggle();
+                        }
+                        self.invalidate();
+                    }
+                    0x25 => self.player_step(-5.0),
+                    0x27 => self.player_step(5.0),
+                    _ => {}
+                }
             }
         }
     }
@@ -2284,12 +2338,13 @@ impl App {
         let Some(clip) = self.clips.get(index).cloned() else {
             return;
         };
-        if clip.missing {
-            self.set_notice(format!("File is missing: {}", clip.path.display()));
+        if !clip.path.is_file() {
+            // The file is gone: clean the library and cards right away.
+            self.reload_gallery();
             return;
         }
         if clip.kind == MediaKind::Photo {
-            self.shell_open(&clip.path);
+            self.open_photo(&clip.path);
             return;
         }
         self.open_player(&clip.path);
@@ -2354,7 +2409,6 @@ impl App {
                 self.remove_paths_from_active_album(&paths);
             }
             Some(CtxAct::EditTags) => self.open_tag_edit(index),
-            Some(CtxAct::RemoveFromLibrary) => self.remove_from_library(index),
             None => {}
         }
     }
@@ -2386,7 +2440,6 @@ impl App {
             .shown
             .iter()
             .filter_map(|i| self.clips.get(*i))
-            .filter(|c| !c.missing)
             .map(|c| c.path.clone())
             .collect();
         self.selected_clips = paths.into_iter().collect();
@@ -2454,19 +2507,12 @@ impl App {
                 self.library.remove_clip(path);
                 continue;
             };
-            if clip.missing {
-                self.library.remove_clip(&clip.path);
-                log::info(&format!(
-                    "Removed from library (file not deleted): {}",
-                    clip.path.display()
-                ));
-                deleted += 1;
-                continue;
-            }
             match storage::delete_file(&clip.path, self.config.use_recycle_bin) {
                 Ok(()) => {
                     log::info(&format!("Deleted: {}", clip.path.display()));
                     self.library.remove_clip(&clip.path);
+                    self.favorites.set(&clip.file_name, false);
+                    thumbs::remove_thumb(&clip.path);
                     deleted += 1;
                     if self.player_path.as_ref() == Some(&clip.path) {
                         current_gone = true;
@@ -2479,6 +2525,7 @@ impl App {
             }
         }
         self.save_library();
+        let _ = self.favorites.save();
         if current_gone {
             self.close_player();
         }
@@ -2508,6 +2555,9 @@ impl App {
             Ok(()) => {
                 log::info(&format!("Deleted: {}", clip.path.display()));
                 self.library.remove_clip(&clip.path);
+                self.favorites.set(&clip.file_name, false);
+                let _ = self.favorites.save();
+                thumbs::remove_thumb(&clip.path);
                 self.selected_clips.remove(&clip.path);
                 self.save_library();
                 if self.player_path.as_ref() == Some(&clip.path) {
@@ -2826,7 +2876,6 @@ impl App {
                     .shown
                     .iter()
                     .filter_map(|i| self.clips.get(*i))
-                    .filter(|c| !c.missing)
                     .map(|c| c.path.clone())
                     .collect();
                 if self.selected_clips.len() == paths.len() && !paths.is_empty() {
@@ -3238,17 +3287,22 @@ impl App {
 
     fn mouse_down_player(&mut self, l: &Layout, x: f32, y: f32) {
         let p = &l.player;
+        let photo_mode = self.photo.is_some();
         if p.back.contains(x, y) {
             self.close_player();
-        } else if p.play.contains(x, y) {
+        } else if photo_mode && p.prev.contains(x, y) {
+            self.photo_step(-1);
+        } else if photo_mode && p.next.contains(x, y) {
+            self.photo_step(1);
+        } else if !photo_mode && p.play.contains(x, y) {
             self.player_toggle();
-        } else if p.minus5.contains(x, y) {
+        } else if !photo_mode && p.minus5.contains(x, y) {
             self.player_step(-5.0);
-        } else if p.plus5.contains(x, y) {
+        } else if !photo_mode && p.plus5.contains(x, y) {
             self.player_step(5.0);
-        } else if p.timeline.contains(x, y) {
+        } else if !photo_mode && p.timeline.contains(x, y) {
             self.player_seek_to(x);
-        } else if p.mute.contains(x, y) {
+        } else if !photo_mode && p.mute.contains(x, y) {
             self.player_toggle_mute();
         } else if p.star.contains(x, y) {
             if let Some(name) = self.current_clip().map(|c| c.file_name.clone()) {
@@ -3363,6 +3417,7 @@ impl App {
         self.kb_focus = None;
         // Only one decoder at a time: release an open view first.
         self.player = None;
+        self.photo = None;
         self.player_frame = None;
         self.player_path = None;
         match Player::open(path, self.hwnd, self.player_muted) {
@@ -3380,9 +3435,70 @@ impl App {
         }
     }
 
+    /// Opens a screenshot (PNG) in the big in-app view. The file is read once
+    /// and decoded into memory; no file handle stays open.
+    fn open_photo(&mut self, path: &Path) {
+        self.popup = None;
+        self.ctx_menu = None;
+        self.selected_clips.clear();
+        self.kb_focus = None;
+        self.player = None;
+        self.player_frame = None;
+        self.photo = None;
+        match crate::screenshot::load_image_bgra(path) {
+            Ok((width, height, bgra)) => {
+                self.photo_seq = self.photo_seq.wrapping_add(1).max(1);
+                self.photo = Some(PhotoView {
+                    path: path.to_path_buf(),
+                    width,
+                    height,
+                    bgra,
+                    seq: self.photo_seq,
+                });
+                self.player_path = Some(path.to_path_buf());
+                self.view = View::Player;
+                log::info(&format!("Photo opened: {}", path.display()));
+                self.invalidate();
+            }
+            Err(e) => {
+                self.player_path = None;
+                self.set_notice(format!("Cannot open image: {e:#}"));
+            }
+        }
+    }
+
+    /// Photos in the current view (tab, filter, album, search), in card order.
+    fn photo_list(&self) -> Vec<PathBuf> {
+        self.shown
+            .iter()
+            .filter_map(|i| self.clips.get(*i))
+            .filter(|c| c.kind == MediaKind::Photo && c.path.is_file())
+            .map(|c| c.path.clone())
+            .collect()
+    }
+
+    fn photo_step(&mut self, delta: isize) {
+        let Some(cur) = self.photo.as_ref().map(|p| p.path.clone()) else {
+            return;
+        };
+        let list = self.photo_list();
+        if list.is_empty() {
+            return;
+        }
+        let pos = list.iter().position(|p| p == &cur).unwrap_or(0) as isize;
+        let next = (pos + delta).clamp(0, list.len() as isize - 1) as usize;
+        if list[next] != cur {
+            let path = list[next].clone();
+            self.open_photo(&path);
+        }
+    }
+
     fn close_player(&mut self) {
         if self.player.take().is_some() {
             log::info("Player closed; decoder and audio released.");
+        }
+        if self.photo.take().is_some() {
+            log::info("Photo view closed; image memory released.");
         }
         self.player_frame = None;
         self.player_path = None;
@@ -3611,22 +3727,6 @@ impl App {
             .collect();
         self.album_pick = Some(AlbumPickState { paths });
         self.build_popup(PopupKind::AlbumPick, anchor, options);
-    }
-
-    fn remove_from_library(&mut self, index: usize) {
-        let Some(clip) = self.clips.get(index).cloned() else {
-            return;
-        };
-        self.library.remove_clip(&clip.path);
-        self.selected_clips.remove(&clip.path);
-        self.save_library();
-        log::info(&format!(
-            "Removed from library (file not deleted): {}",
-            clip.path.display()
-        ));
-        self.reload_gallery();
-        self.notice = Some(format!("Removed from library: {}", clip.file_name));
-        self.invalidate();
     }
 
     fn open_tag_edit(&mut self, index: usize) {
@@ -3999,11 +4099,29 @@ impl App {
             self.last_clip_count = st.clip_count;
             changed = true;
             self.notice = None;
+            let mut lib_dirty = false;
             if matches!(st.last_kind.as_str(), "clip" | "long") {
                 if let Some(path) = &st.last_clip {
                     self.library.set_no_audio(path, st.last_no_audio);
-                    self.save_library();
+                    lib_dirty = true;
                 }
+            }
+            // Automatic game tag: the name of the game detected at save time
+            // becomes a normal tag (same list and filter as Medal tags).
+            if matches!(st.last_kind.as_str(), "clip" | "long" | "screenshot") {
+                if let (Some(path), Some(game)) = (&st.last_clip, &st.last_game) {
+                    if self.library.add_tag(path, game) {
+                        log::info(&format!(
+                            "Game tag '{}' added to {}",
+                            game,
+                            path.display()
+                        ));
+                        lib_dirty = true;
+                    }
+                }
+            }
+            if lib_dirty {
+                self.save_library();
             }
             self.reload_gallery();
             if self.config.sound_alerts && st.last_kind != "error" {
@@ -4036,37 +4154,40 @@ impl App {
 
         // Refresh stored drive space about every 5 s (cheap Win32 call).
         self.tick = self.tick.wrapping_add(1);
-        // Once per second check only the visible cards: a file that disappears
-        // turns into "Missing" right away, without a directory scan or file read.
+        // Once per second check only the visible cards: a file that disappeared
+        // is removed from library, albums, favorites and thumbnails at once.
         if self.tick % 5 == 0 && self.view == View::Main && !self.clips.is_empty() {
             let l = compute(self);
             let area = l.main.cards_area;
-            let mut missing_changed = false;
+            let mut any_missing = false;
             for card in &l.main.cards {
                 if card.rect.bottom() < area.y || card.rect.y > area.bottom() {
                     continue;
                 }
-                if let Some(clip) = self.clips.get_mut(card.index) {
+                if let Some(clip) = self.clips.get(card.index) {
                     let exists = fs::metadata(&clip.path)
                         .map(|m| m.is_file())
                         .unwrap_or(false);
-                    let missing = !exists;
-                    if clip.missing != missing {
-                        clip.missing = missing;
-                        missing_changed = true;
-                        if missing {
-                            log::info(&format!(
-                                "File missing: {}",
-                                clip.path.display()
-                            ));
-                        }
+                    if !exists {
+                        any_missing = true;
+                        break;
                     }
                 }
             }
-            if missing_changed {
-                self.refresh_shown();
+            if any_missing {
+                self.reload_gallery();
                 changed = true;
             }
+        }
+        // A photo in the big view that disappears closes the view.
+        if self.photo.is_some()
+            && self
+                .photo
+                .as_ref()
+                .is_some_and(|p| !p.path.is_file())
+        {
+            self.reload_gallery();
+            changed = true;
         }
         if self.tick % 25 == 0 {
             self.drive = storage::drive_space(&self.config.resolved_save_dir());
@@ -4568,6 +4689,8 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         autostart: autostart::is_enabled(),
         mic_test: false,
         player: None,
+        photo: None,
+        photo_seq: 0,
         player_path: None,
         player_frame: None,
         player_muted: false,

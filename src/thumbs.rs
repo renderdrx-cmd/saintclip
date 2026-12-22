@@ -40,15 +40,9 @@ pub fn preview_for(clip: &Path, is_photo: bool) -> Option<PathBuf> {
     }
 }
 
-/// Removes the cached thumbnail of a clip (best effort).
+/// Removes the cached thumbnail of a clip (best effort). Also used for
+/// screenshots and for files that disappeared from the library.
 pub fn remove_thumb(clip: &Path) {
-    if clip
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
-    {
-        return;
-    }
     let p = thumb_path_for(clip);
     if p.is_file() {
         let _ = fs::remove_file(p);
