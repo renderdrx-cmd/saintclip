@@ -2,7 +2,7 @@
 //!
 //! No network, no login, no other server. The application ID lives in
 //! `DISCORD_APP_ID`; while it is empty the feature is off and the switch in
-//! the settings is disabled. Connecting and writing happen on one worker
+//! the settings is disabled. When it is set the switch is active (default on). Connecting and writing happen on one worker
 //! thread that sleeps on a channel receive (no busy loop). When Discord is not
 //! running it retries every 30 seconds.
 
@@ -11,9 +11,9 @@ use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Discord application ID. Empty = feature not configured yet (switch stays
-/// off/disabled). Put the ID here when the Discord app exists.
-pub const DISCORD_APP_ID: &str = "";
+/// Discord application ID of the "saintclip" Discord app. Empty = feature not
+/// configured (switch stays off/disabled).
+pub const DISCORD_APP_ID: &str = "1584931043352256564";
 
 pub const DETAILS: &str = "Clipping with saintclip";
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
@@ -486,5 +486,7 @@ mod tests {
         assert_eq!(pretty_game_name("minecraft"), "Minecraft");
         assert_eq!(pretty_game_name("rocketleague"), "Rocketleague");
         assert_eq!(app_id_configured(), !DISCORD_APP_ID.trim().is_empty());
+        assert!(app_id_configured());
+        assert_eq!(DISCORD_APP_ID, "1584931043352256564");
     }
 }
