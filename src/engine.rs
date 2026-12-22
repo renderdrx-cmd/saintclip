@@ -68,6 +68,8 @@ pub struct Status {
     pub last_game: Option<String>,
     /// Live audio statistics of the running audio pipeline (mic test meter).
     pub mic_stats: Option<Arc<AudioStats>>,
+    /// Webcam overlay state of the active video pipeline.
+    pub webcam: crate::webcam::WebcamStatus,
 }
 
 impl Default for Status {
@@ -89,6 +91,7 @@ impl Default for Status {
             last_no_audio: false,
             last_game: None,
             mic_stats: None,
+            webcam: crate::webcam::WebcamStatus::Off,
         }
     }
 }
@@ -266,6 +269,7 @@ struct VideoPipeline {
     capture_worker: JoinHandle<()>,
     capture_stop: Arc<AtomicBool>,
     shot: Arc<ShotControl>,
+    webcam: Option<crate::webcam::WebcamOverlay>,
     raw_tx: Option<SyncSender<RawVideoFrame>>,
     width: u32,
     height: u32,
@@ -279,6 +283,7 @@ impl VideoPipeline {
         events: Sender<EngineEvent>,
         generation: u32,
         shot: Arc<ShotControl>,
+        status: SharedStatus,
     ) -> Result<Self> {
         let (src_w, src_h) =
             monitor_size(config.monitor).context("monitor size could not be determined")?;
@@ -308,7 +313,9 @@ impl VideoPipeline {
             gop_frames: gop,
             encoder: config.encoder.clone(),
         };
-        let worker = spawn_video_worker(params, raw_rx, events.clone(), generation);
+        let webcam = crate::webcam::start_overlay(config, target.width, target.height, status);
+        let composite = webcam.as_ref().map(|w| w.composite());
+        let worker = spawn_video_worker(params, raw_rx, events.clone(), generation, composite);
         let capture_stop = Arc::new(AtomicBool::new(false));
         let capture_worker = spawn_capture_worker(
             config.clone(),
@@ -323,6 +330,7 @@ impl VideoPipeline {
             capture_worker,
             capture_stop,
             shot,
+            webcam,
             raw_tx: Some(raw_tx),
             width: target.width,
             height: target.height,
@@ -332,6 +340,9 @@ impl VideoPipeline {
     }
 
     fn stop(mut self) {
+        if let Some(mut w) = self.webcam.take() {
+            w.stop();
+        }
         self.capture_stop.store(true, Ordering::Relaxed);
         let _ = self.capture_worker.join();
         self.raw_tx.take();
@@ -615,7 +626,7 @@ fn run_engine(
             Some(g) => {
                 log::info(&format!("Game detected: {} ({})", g.name, g.exe));
                 last_game = Some(g.name);
-                let v = VideoPipeline::start(&config, tx.clone(), video_gen, shot.clone())
+                let v = VideoPipeline::start(&config, tx.clone(), video_gen, shot.clone(), status.clone())
                     .context("video pipeline could not be started")?;
                 set_status(status, |s| {
                     s.capture = format!(
@@ -649,7 +660,7 @@ fn run_engine(
             }
         }
     } else {
-        let v = VideoPipeline::start(&config, tx.clone(), video_gen, shot.clone())
+        let v = VideoPipeline::start(&config, tx.clone(), video_gen, shot.clone(), status.clone())
             .context("video pipeline could not be started")?;
         set_status(status, |s| {
             s.capture = format!(
@@ -809,7 +820,7 @@ fn run_engine(
                             long_gen = long_gen.wrapping_add(2).max(1);
                             let l_vg = long_gen;
                             let l_ag = long_gen.wrapping_add(1).max(1);
-                            match VideoPipeline::start(&eff, tx.clone(), l_vg, shot.clone()) {
+                            match VideoPipeline::start(&eff, tx.clone(), l_vg, shot.clone(), status.clone()) {
                                 Ok(v) => {
                                     let width = v.width;
                                     let height = v.height;
@@ -886,7 +897,7 @@ fn run_engine(
                                 BridgeRelease::Reset("capture restarted"),
                             );
                             video_gen = video_gen.wrapping_add(1).max(1);
-                            match VideoPipeline::start(&eff, tx.clone(), video_gen, shot.clone()) {
+                            match VideoPipeline::start(&eff, tx.clone(), video_gen, shot.clone(), status.clone()) {
                                 Ok(v) => {
                                     log::info("Capture started (game scene).");
                                     paused = false;
@@ -1322,7 +1333,7 @@ fn run_engine(
                     long_gen = long_gen.wrapping_add(2).max(1);
                     let l_vg = long_gen;
                     let l_ag = long_gen.wrapping_add(1).max(1);
-                    match VideoPipeline::start(&config, tx.clone(), l_vg, shot.clone()) {
+                    match VideoPipeline::start(&config, tx.clone(), l_vg, shot.clone(), status.clone()) {
                         Ok(v) => {
                             let width = v.width;
                             let height = v.height;
@@ -1434,7 +1445,7 @@ fn run_engine(
                         BridgeRelease::Reset("recording resumed by hotkey"),
                     );
                     video_gen = video_gen.wrapping_add(1).max(1);
-                    match VideoPipeline::start(&config, tx.clone(), video_gen, shot.clone()) {
+                    match VideoPipeline::start(&config, tx.clone(), video_gen, shot.clone(), status.clone()) {
                         Ok(v) => {
                             paused = false;
                             set_status(status, |s| {
@@ -1485,7 +1496,12 @@ fn run_engine(
                     || new.encoder != config.encoder
                     || new.quality != config.quality
                     || new.bitrate_kbps != config.bitrate_kbps
-                    || new.capture_cursor != config.capture_cursor;
+                    || new.capture_cursor != config.capture_cursor
+                    || new.webcam_overlay != config.webcam_overlay
+                    || new.webcam_device != config.webcam_device
+                    || new.webcam_size != config.webcam_size
+                    || new.webcam_corner != config.webcam_corner
+                    || new.webcam_mirror != config.webcam_mirror;
                 let audio_changed = new.microphone != config.microphone
                     || new.audio_bitrate_kbps != config.audio_bitrate_kbps;
                 let mode_changed = new.game_mode != config.game_mode
@@ -1601,7 +1617,7 @@ fn run_engine(
                         s.capture = "starting ...".to_string();
                         s.message = "Applying settings ...".to_string();
                     });
-                                        match VideoPipeline::start(&config, tx.clone(), video_gen, shot.clone()) {
+                                        match VideoPipeline::start(&config, tx.clone(), video_gen, shot.clone(), status.clone()) {
                         Ok(v) => {
                             set_status(status, |s| {
                                 s.capture = format!(
@@ -1669,7 +1685,7 @@ fn run_engine(
                                     BridgeRelease::Reset("capture resumed"),
                                 );
                                 video_gen = video_gen.wrapping_add(1).max(1);
-                                match VideoPipeline::start(&config, tx.clone(), video_gen, shot.clone()) {
+                                match VideoPipeline::start(&config, tx.clone(), video_gen, shot.clone(), status.clone()) {
                                     Ok(v) => {
                                         set_status(status, |s| {
                                             s.state = "Starting ...".to_string();

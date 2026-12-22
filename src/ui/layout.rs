@@ -1283,6 +1283,52 @@ fn build_recording(b: &mut Builder, app: &super::App) {
         b.dim_text("Install a speech pack in Windows Settings → Language → Speech.");
     }
 
+    // ---------------- Webcam ----------------
+    b.divider();
+    b.sub(
+        "Webcam",
+        "Camera picture in a corner of the recorded video; saved into the clip, no overlay window",
+    );
+    let has_camera = !app.cameras.is_empty();
+    if has_camera {
+        b.toggle(
+            "Webcam overlay",
+            c.webcam_overlay,
+            Act::SetKey("webcam_overlay", None),
+        );
+    } else {
+        b.toggle_disabled("Webcam overlay");
+    }
+    b.text(&app.webcam_status());
+    if has_camera {
+        b.dropdown(
+            "Camera",
+            &app.webcam_device_label(),
+            Act::Popup(PopupKind::WebcamDevice),
+        );
+        b.segs(
+            "Size",
+            vec![("small", "Small"), ("medium", "Medium"), ("large", "Large")],
+            &c.webcam_size,
+            "webcam_size",
+        );
+        b.segs(
+            "Corner",
+            vec![
+                ("top_left", "Top left"),
+                ("top_right", "Top right"),
+                ("bottom_left", "Bottom left"),
+                ("bottom_right", "Bottom right"),
+            ],
+            &c.webcam_corner,
+            "webcam_corner",
+        );
+        b.toggle("Mirror", c.webcam_mirror, Act::SetKey("webcam_mirror", None));
+        b.dim_text("The camera runs only while the clip buffer or a recording is active. 15 fps camera, margin fits the size.");
+    } else {
+        b.dim_text("Connect a camera to use the webcam overlay.");
+    }
+
     // ---------------- Monitor ----------------
     b.sub("Monitor", "Primary monitor, all monitors side by side or a single monitor");
     b.dropdown(

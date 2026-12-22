@@ -39,6 +39,7 @@ mod ui;
 mod update;
 mod util;
 mod voice;
+mod webcam;
 
 use config::Config;
 use std::fs;

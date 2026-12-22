@@ -12,6 +12,7 @@ use crate::capture::{self, MonitorInfo};
 use crate::discord;
 use crate::editor;
 use crate::voice;
+use crate::webcam;
 use crate::config::{
     hotkey_from_parts, parse_hotkey_combo, Config, ExtraHotkey, GameSetting, Hotkey,
     HK_MOD_ALT, HK_MOD_CONTROL, HK_MOD_SHIFT, HK_MOD_WIN, MAX_AUDIO_BITRATE_KBPS,
@@ -159,6 +160,7 @@ pub enum PopupKind {
     Monitor,
     Sort,
     Resolution,
+    WebcamDevice,
     AlbumPick,
 }
 
@@ -317,6 +319,7 @@ pub struct App {
     shown: Vec<usize>,
     monitors: Vec<MonitorInfo>,
     mic_devices: Vec<String>,
+    cameras: Vec<String>,
     audio_apps: Vec<String>,
     gallery_scroll: f32,
     settings_scroll: [f32; 3],
@@ -1511,6 +1514,20 @@ impl App {
                 .collect();
                 self.build_popup(PopupKind::Resolution, anchor, options);
             }
+            PopupKind::WebcamDevice => {
+                self.cameras = webcam::list_cameras();
+                if self.cameras.is_empty() {
+                    self.set_notice("No camera found.");
+                    return;
+                }
+                let current = self.webcam_selected().unwrap_or_default();
+                let options: Vec<(String, String, bool)> = self
+                    .cameras
+                    .iter()
+                    .map(|name| (name.clone(), name.clone(), *name == current))
+                    .collect();
+                self.build_popup(PopupKind::WebcamDevice, anchor, options);
+            }
             PopupKind::AlbumPick => {}
         }
     }
@@ -1547,6 +1564,7 @@ impl App {
                     c.resolution = value;
                     c.active_profile = "custom".to_string();
                 }),
+                PopupKind::WebcamDevice => self.apply_full(|c| c.webcam_device = value),
                 PopupKind::AlbumPick => {
                     if let Some(state) = self.album_pick.take() {
                         if value == "__new__" {
@@ -3150,6 +3168,7 @@ impl App {
                 self.settings_section = *sec;
                 if *sec == Section::Recording {
                     self.mic_devices = list_microphones();
+                    self.cameras = webcam::list_cameras();
                     self.audio_apps = list_audio_apps();
                 }
                 self.invalidate();
@@ -3353,6 +3372,16 @@ impl App {
                 self.apply_full(|c| c.voice_clip = on);
                 self.sync_voice();
             }
+            "webcam_overlay" => {
+                if on && self.cameras.is_empty() {
+                    self.cameras = webcam::list_cameras();
+                    if self.cameras.is_empty() {
+                        return;
+                    }
+                }
+                self.apply_full(|c| c.webcam_overlay = on);
+            }
+            "webcam_mirror" => self.apply_full(|c| c.webcam_mirror = on),
             "capture_cursor" => self.apply_full(|c| c.capture_cursor = on),
             "mic_test" => self.mic_test = on,
             "autostart" => {
@@ -3405,6 +3434,8 @@ impl App {
                 c.toast_position = value.to_string();
             }),
             "aspect_ratio" => self.apply_full(|c| c.aspect_ratio = value.to_string()),
+            "webcam_size" => self.apply_full(|c| c.webcam_size = value.to_string()),
+            "webcam_corner" => self.apply_full(|c| c.webcam_corner = value.to_string()),
             "storage_limit" => {
                 if let Ok(gb) = value.parse::<u32>() {
                     self.apply_full(|c| c.storage_limit_gb = gb);
@@ -4698,6 +4729,29 @@ impl App {
         )
     }
 
+    pub(crate) fn webcam_selected(&self) -> Option<String> {
+        let want = self.config.webcam_device.trim();
+        if !want.is_empty() {
+            if let Some(name) = self.cameras.iter().find(|n| n.eq_ignore_ascii_case(want)) {
+                return Some(name.clone());
+            }
+        }
+        self.cameras.first().cloned()
+    }
+
+    pub(crate) fn webcam_device_label(&self) -> String {
+        self.webcam_selected()
+            .unwrap_or_else(|| "No camera found".to_string())
+    }
+
+    pub(crate) fn webcam_status(&self) -> String {
+        webcam::status_text(
+            self.config.webcam_overlay,
+            !self.cameras.is_empty(),
+            self.last_status.webcam,
+        )
+    }
+
     pub(crate) fn voice_status(&self) -> String {
         let available = self.voice_lang.is_some();
         if available && self.config.voice_clip {
@@ -5049,6 +5103,7 @@ impl App {
             || st.error != self.last_status.error
             || st.last_clip != self.last_status.last_clip
             || st.game != self.last_status.game
+            || st.webcam != self.last_status.webcam
             || long_changed;
         let clip_added = st.clip_count > self.last_clip_count;
         let bookmark_added = st.last_event != self.last_event;
@@ -5630,6 +5685,10 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
     let theme = Theme::detect();
     let monitors = capture::enumerate_monitors();
     let mic_devices = list_microphones();
+    let cameras = webcam::list_cameras();
+    if cameras.is_empty() && config.webcam_overlay {
+        log::info("Webcam overlay: no camera found.");
+    }
     let audio_apps = list_audio_apps();
     let save_dir = config.resolved_save_dir();
     let mut clips = gallery::list_clips(&save_dir);
@@ -5665,6 +5724,7 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         shown: Vec::new(),
         monitors,
         mic_devices,
+        cameras,
         audio_apps,
         gallery_scroll: 0.0,
         settings_scroll: [0.0; 3],

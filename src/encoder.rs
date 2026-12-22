@@ -827,6 +827,7 @@ pub fn spawn_video_worker(
     rx: Receiver<RawVideoFrame>,
     events: Sender<EngineEvent>,
     generation: u32,
+    webcam: Option<crate::webcam::WebcamComposite>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("saintclip-video-enc".into())
@@ -840,7 +841,7 @@ pub fn spawn_video_worker(
                         message: format!("Video encoder thread panicked: {msg}"),
                     });
                 },
-                || video_worker_main(params, rx, events, generation),
+                || video_worker_main(params, rx, events, generation, webcam),
             );
         })
         .expect("video encoder thread could not be started")
@@ -851,6 +852,7 @@ fn video_worker_main(
     rx: Receiver<RawVideoFrame>,
     events: Sender<EngineEvent>,
     generation: u32,
+    webcam: Option<crate::webcam::WebcamComposite>,
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -944,6 +946,9 @@ fn video_worker_main(
                     .unwrap_or(true);
                 if accept && pending.len() < 4 {
                     last_accepted_pts = Some(frame.pts);
+                    if let Some(w) = &webcam {
+                        w.apply(&frame.sample.0, params.width, params.height);
+                    }
                     pending.push_back(frame);
                 }
             }
@@ -959,6 +964,9 @@ fn video_worker_main(
                         .unwrap_or(true);
                     if accept {
                         last_accepted_pts = Some(frame.pts);
+                        if let Some(w) = &webcam {
+                            w.apply(&frame.sample.0, params.width, params.height);
+                        }
                         pending.push_back(frame);
                     }
                 }

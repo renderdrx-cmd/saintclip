@@ -272,6 +272,15 @@ pub struct Config {
     pub discord_presence: bool,
     /// Start a clip with a spoken command (offline Windows speech recognition).
     pub voice_clip: bool,
+    /// Webcam picture composited into the recorded video (default off).
+    pub webcam_overlay: bool,
+    /// Camera friendly name; empty = first available camera.
+    pub webcam_device: String,
+    /// "small" | "medium" | "large"
+    pub webcam_size: String,
+    /// "top_left" | "top_right" | "bottom_left" | "bottom_right"
+    pub webcam_corner: String,
+    pub webcam_mirror: bool,
     /// "monitor" (full monitor), "16:9", "16:10" or "4:3".
     pub aspect_ratio: String,
     /// Per-game recorder overrides (empty by default).
@@ -322,6 +331,11 @@ impl Default for Config {
             auto_install_updates: true,
             discord_presence: true,
             voice_clip: false,
+            webcam_overlay: false,
+            webcam_device: String::new(),
+            webcam_size: "medium".to_string(),
+            webcam_corner: "bottom_left".to_string(),
+            webcam_mirror: true,
             aspect_ratio: "monitor".to_string(),
             custom_games: Vec::new(),
         }
@@ -434,6 +448,18 @@ impl Config {
         normalize_hotkey(&mut self.hotkey, "F9");
         self.system_volume = self.system_volume.clamp(0.0, 2.0);
         self.microphone_volume = self.microphone_volume.clamp(0.0, 2.0);
+        self.webcam_device = self.webcam_device.trim().to_string();
+        self.webcam_size = self.webcam_size.trim().to_ascii_lowercase();
+        if !matches!(self.webcam_size.as_str(), "small" | "medium" | "large") {
+            self.webcam_size = "medium".to_string();
+        }
+        self.webcam_corner = self.webcam_corner.trim().to_ascii_lowercase();
+        if !matches!(
+            self.webcam_corner.as_str(),
+            "top_left" | "top_right" | "bottom_left" | "bottom_right"
+        ) {
+            self.webcam_corner = "bottom_left".to_string();
+        }
         self.microphone = self.microphone.trim().to_string();
         if self.microphone.is_empty() {
             // Alte Standardwerte (leer) bedeuten jetzt: Windows-Standardgeraet an.
@@ -994,6 +1020,11 @@ mod tests {
         assert!(c.auto_install_updates);
         assert!(c.discord_presence);
         assert!(!c.voice_clip);
+        assert!(!c.webcam_overlay);
+        assert_eq!(c.webcam_device, "");
+        assert_eq!(c.webcam_size, "medium");
+        assert_eq!(c.webcam_corner, "bottom_left");
+        assert!(c.webcam_mirror);
         assert_eq!(c.aspect_ratio, "monitor");
         assert!(c.custom_games.is_empty());
         assert_eq!(parse_hotkey("F9"), Some(0x78));
