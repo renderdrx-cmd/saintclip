@@ -10,8 +10,8 @@ pub const RELEASES_URL: &str =
     "https://api.github.com/repos/renderdrx-cmd/saintclip/releases/latest";
 pub const USER_AGENT: &str = concat!("saintclip/", env!("CARGO_PKG_VERSION"));
 
-/// UI tick is 200 ms (5 ticks per second).
-pub const TICKS_PER_SECOND: u32 = 5;
+/// UI tick is 500 ms (2 ticks per second).
+pub const TICKS_PER_SECOND: u32 = 2;
 /// First check a few seconds after start.
 pub const STARTUP_CHECK_TICKS: u32 = 3 * TICKS_PER_SECOND;
 /// Repeat check every 6 hours.

@@ -961,7 +961,7 @@ fn loopback_thread(
                 }
             }
         }
-        thread::sleep(Duration::from_millis(3));
+        thread::sleep(Duration::from_millis(6));
     }
     state.set(false, None);
     if let Some(c) = stream.as_ref() {
@@ -1100,7 +1100,7 @@ fn microphone_thread(
                 }
             }
         }
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(8));
     }
     state.set(false, None);
     if let Some(c) = stream.as_ref() {
@@ -1201,7 +1201,7 @@ fn app_loopback_thread(
                 }
             }
         }
-        thread::sleep(Duration::from_millis(3));
+        thread::sleep(Duration::from_millis(6));
     }
     unsafe {
         let _ = client.client.Stop();

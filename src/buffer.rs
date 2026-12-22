@@ -48,6 +48,8 @@ pub struct SampleRing {
     bytes: usize,
     /// Total number of dropped packets (diagnostics).
     dropped: u64,
+    /// Number of packets dropped because the RAM limit was reached (not time).
+    byte_pruned: u64,
 }
 
 impl SampleRing {
@@ -59,6 +61,7 @@ impl SampleRing {
             max_bytes: None,
             bytes: 0,
             dropped: 0,
+            byte_pruned: 0,
         }
     }
 
@@ -89,12 +92,16 @@ impl SampleRing {
             return;
         };
         let cutoff = newest_pts.saturating_sub(self.retention_100ns);
+        let mut hit_bytes = false;
         while let Some(front) = self.samples.front() {
             let too_old = front.pts < cutoff;
             let too_big = self
                 .max_bytes
                 .is_some_and(|limit| self.bytes > limit && self.samples.len() > 1);
             if too_old || too_big {
+                if too_big && !too_old {
+                    hit_bytes = true;
+                }
                 if let Some(old) = self.samples.pop_front() {
                     self.bytes = self.bytes.saturating_sub(old.data.len());
                     self.dropped += 1;
@@ -103,11 +110,15 @@ impl SampleRing {
                 break;
             }
         }
+        if hit_bytes {
+            self.byte_pruned += 1;
+        }
     }
 
     pub fn clear(&mut self) {
         self.samples.clear();
         self.bytes = 0;
+        self.byte_pruned = 0;
     }
 
     #[allow(dead_code)]
@@ -122,6 +133,15 @@ impl SampleRing {
 
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Number of times packets were dropped because of the RAM limit.
+    pub fn byte_pruned(&self) -> u64 {
+        self.byte_pruned
+    }
+
+    pub fn max_bytes(&self) -> Option<usize> {
+        self.max_bytes
     }
 
     #[allow(dead_code)]
@@ -678,5 +698,101 @@ mod tests {
         let last = bridge.take().expect("last bridge pair");
         drop(last);
         assert!(bridge.is_empty());
+    }
+
+    fn frame(pts: i64, keyframe: bool, bytes: usize) -> EncodedSample {
+        let mut s = sample(pts, keyframe, 1);
+        s.duration = 166_666;
+        s.data.resize(bytes.max(1), 1);
+        s
+    }
+
+    #[test]
+    fn buffer_fills_and_then_covers_clip() {
+        // 60 fps, keyframe every second, retention 32 s.
+        let mut ring = SampleRing::new(32 * 10_000_000);
+        let mut i = 0i64;
+        while i * 166_666 < 20 * 10_000_000 {
+            ring.push(frame(i * 166_666, i % 60 == 0, 1));
+            i += 1;
+        }
+        assert!(!ring.covers_clip(30 * 10_000_000));
+        while i * 166_666 < 36 * 10_000_000 {
+            ring.push(frame(i * 166_666, i % 60 == 0, 1));
+            i += 1;
+        }
+        assert!(ring.covers_clip(30 * 10_000_000));
+    }
+
+    #[test]
+    fn clip_longer_than_buffer_is_short_and_starts_at_keyframe() {
+        // Buffer holds 10 s, requested clip is 30 s.
+        let mut ring = SampleRing::new(10 * 10_000_000);
+        for sec in 0..20i64 {
+            ring.push(frame(sec * 10_000_000, true, 4));
+        }
+        assert!(!ring.covers_clip(30 * 10_000_000));
+        let (samples, range) = ring.samples_for_clip(30 * 10_000_000).unwrap();
+        let secs = (range.end_pts - range.start_pts) as f64 / 10_000_000.0;
+        assert!(secs < 30.0);
+        assert!(samples[0].keyframe);
+        assert_eq!(samples[0].pts, ring.oldest_pts().unwrap());
+        assert_eq!(
+            samples.last().unwrap().pts + samples.last().unwrap().duration,
+            range.end_pts
+        );
+    }
+
+    #[test]
+    fn save_right_after_start_is_a_clean_short_clip() {
+        // Only 3 s of material exist, the hotkey asks for 30 s.
+        let mut ring = SampleRing::new(32 * 10_000_000);
+        let mut i = 0i64;
+        while i * 166_666 <= 3 * 10_000_000 {
+            ring.push(frame(i * 166_666, i % 60 == 0, 1));
+            i += 1;
+        }
+        let (samples, range) = ring.samples_for_clip(30 * 10_000_000).unwrap();
+        let secs = (range.end_pts - range.start_pts) as f64 / 10_000_000.0;
+        assert!((secs - 3.0).abs() < 0.05);
+        assert!(samples.first().unwrap().keyframe);
+        // The last frame is fully inside the clip (no cut at the end).
+        let last = samples.last().unwrap();
+        assert!(last.pts + last.duration <= range.end_pts + 1);
+        assert_eq!(samples.len(), ring.len());
+    }
+
+    #[test]
+    fn timestamp_gap_does_not_break_clip_selection() {
+        // Encoder gap of 20 s between 5 s and 25 s, then 5 s more material.
+        let mut ring = SampleRing::new(40 * 10_000_000);
+        for pts in [0i64, 1_000_000_000, 2_000_000_000, 3_000_000_000, 4_000_000_000, 5_000_000_000]
+        {
+            ring.push(frame(pts, true, 4));
+        }
+        for sec in 25..=30i64 {
+            ring.push(frame(sec * 1_000_000_000, true, 4));
+        }
+        let (samples, range) = ring.samples_for_clip(30 * 10_000_000).unwrap();
+        assert!(samples[0].keyframe);
+        assert_eq!(samples[0].pts, 0);
+        assert_eq!(
+            samples.last().unwrap().pts + samples.last().unwrap().duration,
+            range.end_pts
+        );
+        assert!(range.end_pts - range.start_pts >= 30 * 10_000_000);
+    }
+
+    #[test]
+    fn byte_limit_drops_are_reported_and_oldest_keyframe_remains() {
+        let mut ring = SampleRing::new(60 * 10_000_000);
+        for sec in 0..20i64 {
+            ring.push(frame(sec * 10_000_000, true, 100));
+        }
+        assert_eq!(ring.byte_pruned(), 0);
+        ring.set_max_bytes(Some(450));
+        assert!(ring.bytes() <= 450);
+        assert!(ring.byte_pruned() > 0);
+        assert!(ring.oldest_pts().unwrap() > 0);
     }
 }

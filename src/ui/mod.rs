@@ -417,6 +417,8 @@ pub struct App {
     settings_section: Section,
     autostart: bool,
     mic_test: bool,
+    /// Last painted microphone level (quantized repaint only on change).
+    last_mic: f32,
     player: Option<Player>,
     photo: Option<PhotoView>,
     photo_seq: u64,
@@ -5961,12 +5963,11 @@ impl App {
         }
         self.last_status = st;
 
-        // Refresh stored drive space about every 5 s (cheap Win32 call).
         self.tick = self.tick.wrapping_add(1);
-        // Once per second check watched folders for external changes (one
-        // level, max 2000 entries each) and visible cards/player file. A new
-        // or removed file reloads the gallery; a missing file is cleaned up.
-        if self.tick % 5 == 0 {
+        let shown = !self.window_hidden && unsafe { IsWindowVisible(self.hwnd).as_bool() };
+        // Watched folders are scanned every 3 s (not continuously) and only
+        // while the window is visible. Max 2000 entries per folder.
+        if shown && self.tick % 6 == 0 {
             if self.view == View::Settings && self.settings_section == Section::Audio {
                 let apps = list_audio_apps();
                 if apps != self.audio_apps {
@@ -6012,10 +6013,11 @@ impl App {
                 changed = true;
             }
         }
-        if self.tick % 25 == 0 {
+        // Drive space every 10 s, theme every 5 s, tray tip only on change.
+        if shown && self.tick % 20 == 0 {
             self.drive = storage::drive_space(&self.config.resolved_save_dir());
         }
-        if self.tick % 5 == 0 {
+        if shown && self.tick % 10 == 0 {
             let th = Theme::detect();
             if th != self.theme {
                 self.theme = th;
@@ -6023,7 +6025,7 @@ impl App {
                 changed = true;
             }
         }
-        if self.tick % 7 == 0 || long_changed {
+        if self.tick % 10 == 0 || long_changed {
             self.update_tray_tip();
         }
         self.editor_tick();
@@ -6040,9 +6042,19 @@ impl App {
         self.sync_discord();
         self.sync_voice();
         self.sync_input_overlay();
-        // Live mic level: repaint only while the mic meter is visible or the
-        // mic test is on.
-        if self.mic_test || self.view == View::Main {
+        // Live mic level: repaint only when the visible level actually changes.
+        let mic_now = if self.microphone_is_off() {
+            0.0
+        } else {
+            self.last_status
+                .mic_stats
+                .as_ref()
+                .map(|s| (s.snapshot().mic_level * 2.5).clamp(0.0, 1.0))
+                .unwrap_or(0.0)
+        };
+        let mic_changed = (mic_now - self.last_mic).abs() >= 0.02;
+        self.last_mic = mic_now;
+        if mic_changed && shown && (self.mic_test || self.view == View::Main) {
             changed = true;
         }
         if changed {
@@ -6656,6 +6668,7 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         audio_drag: None,
         autostart: autostart::is_enabled(),
         mic_test: false,
+        last_mic: 0.0,
         player: None,
         photo: None,
         photo_seq: 0,
@@ -6815,7 +6828,9 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = UpdateWindow(hwnd);
         }
-        let _ = SetTimer(hwnd, TIMER_ID, 200, None);
+        // 500 ms tick: idle UI wakes only twice per second and repaints only
+        // when something actually changed.
+        let _ = SetTimer(hwnd, TIMER_ID, 500, None);
     }
     app.tick();
 

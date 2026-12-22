@@ -539,20 +539,24 @@ fn start_audio_state(
     }
 }
 
+/// Hard ceiling for the video ring when the encoder writes much more data
+/// than configured. Only reached in extreme cases; clips stay honest.
+const MAX_VIDEO_RING_BYTES: usize = 1536 * 1024 * 1024;
+
+/// Applies ring sizes derived from clip length, bitrate, resolution and FPS.
+/// The fixed `buffer_mb` value is no longer split into a video cap that can
+/// cut a 30 s or 60 s clip down to a few seconds at high bitrates.
 fn apply_buffer_limits(
     video: &mut SampleRing,
     audio: &mut SampleRing,
     audio_mic: &mut SampleRing,
     config: &Config,
 ) {
-    let total = config.buffer_limit_bytes();
-    let video_limit = (total * 4 / 5).max(1);
-    let audio_limit = (total - video_limit).max(1);
-    video.set_max_bytes(Some(video_limit));
+    video.set_max_bytes(Some(config.video_ring_bytes().min(MAX_VIDEO_RING_BYTES)));
+    let audio_limit = config.audio_ring_bytes();
     if config.separate_audio_tracks {
-        let each = (audio_limit / 2).max(1);
-        audio.set_max_bytes(Some(each));
-        audio_mic.set_max_bytes(Some(each));
+        audio.set_max_bytes(Some(audio_limit));
+        audio_mic.set_max_bytes(Some(audio_limit));
     } else {
         audio.set_max_bytes(Some(audio_limit));
         audio_mic.set_max_bytes(None);
@@ -669,6 +673,69 @@ fn release_bridge(fallback: &mut Option<ClipFallback>, reason: BridgeRelease) {
     }
 }
 
+/// Keeps the current video/audio rings as a bridge before the encoder restarts
+/// and installs fresh rings for the new encoder. The old ring pair is moved,
+/// never copied, and stays usable for a clip saved during the first seconds
+/// after the restart.
+fn install_bridge_from_rings(
+    config: &Config,
+    video_ring: &mut SampleRing,
+    audio_ring: &mut SampleRing,
+    audio_mic_ring: &mut SampleRing,
+    avc: &mut Option<AvcConfig>,
+    video_dims: Option<(u32, u32, u32)>,
+    fallback: &mut Option<ClipFallback>,
+) {
+    let Some(old_avc) = avc.take() else {
+        video_ring.clear();
+        release_bridge(fallback, BridgeRelease::Reset("encoder not ready for a bridge ring"));
+        return;
+    };
+    let Some((w, h, fps)) = video_dims else {
+        video_ring.clear();
+        release_bridge(fallback, BridgeRelease::Reset("capture restarted"));
+        return;
+    };
+    let fresh_video = SampleRing::new(config.video_retention_100ns());
+    let old_video = std::mem::replace(video_ring, fresh_video);
+    let keep = keep_switched_bridge(
+        fallback.is_some(),
+        old_video.covers_clip(config.max_clip_seconds() as i64 * 10_000_000),
+    );
+    if keep {
+        if fallback.is_some() {
+            release_bridge(fallback, BridgeRelease::Replaced);
+        }
+        let fresh_audio = SampleRing::new(config.audio_retention_100ns());
+        let old_audio = std::mem::replace(audio_ring, fresh_audio);
+        let fresh_mic = SampleRing::new(config.audio_retention_100ns());
+        let old_mic = std::mem::replace(audio_mic_ring, fresh_mic);
+        let mut rings = BridgeRings::new();
+        let _ = rings.install_tracks(
+            old_video,
+            old_audio,
+            config.separate_audio_tracks.then_some(old_mic),
+        );
+        *fallback = Some(ClipFallback {
+            rings,
+            avc: old_avc,
+            width: w,
+            height: h,
+            fps,
+        });
+    } else {
+        drop(old_video);
+        if fallback.is_some() {
+            release_bridge(fallback, BridgeRelease::RapidSwitch);
+        }
+        let fresh_audio = SampleRing::new(config.audio_retention_100ns());
+        drop(std::mem::replace(audio_ring, fresh_audio));
+        let fresh_mic = SampleRing::new(config.audio_retention_100ns());
+        drop(std::mem::replace(audio_mic_ring, fresh_mic));
+    }
+    apply_buffer_limits(video_ring, audio_ring, audio_mic_ring, config);
+}
+
 fn run_engine(
     mut config: Config,
     status: &SharedStatus,
@@ -695,9 +762,10 @@ fn run_engine(
     let mut audio_gen: u32 = 1;
 
     log::info(&format!(
-        "Engine starting: clip {} s, buffer {} MB, audio {} kbit/s",
+        "Engine starting: clip {} s, ring video {:.0} MB + audio {:.1} MB (adaptive to bitrate/resolution/FPS), audio {} kbit/s",
         config.clip_seconds,
-        config.buffer_mb,
+        config.video_ring_bytes().min(MAX_VIDEO_RING_BYTES) as f64 / (1024.0 * 1024.0),
+        config.audio_ring_bytes() as f64 / (1024.0 * 1024.0),
         config.audio_bitrate_kbps
     ));
     set_status(status, |s| {
@@ -718,6 +786,7 @@ fn run_engine(
     let mut avc: Option<AvcConfig> = None;
     let mut fallback: Option<ClipFallback> = None;
     let mut pending_saves: VecDeque<(Option<u32>, Instant)> = VecDeque::new();
+    let mut last_video_byte_pruned: u64 = 0;
     let mut shutting_down = false;
     // State of the per-game override scene: "off" | "session" | "clips".
     let mut scene: String;
@@ -1202,21 +1271,32 @@ fn run_engine(
                     continue;
                 }
                 if reset {
-                    video_ring.clear();
-                    release_bridge(
+                    // Keep the old rings as a bridge, so a clip saved right
+                    // after an encoder restart still has the full length.
+                    let dims = video.as_ref().map(|v| (v.width, v.height, v.fps));
+                    install_bridge_from_rings(
+                        &config,
+                        &mut video_ring,
+                        &mut audio_ring,
+                        &mut audio_mic_ring,
+                        &mut avc,
+                        dims,
                         &mut fallback,
-                        BridgeRelease::Reset("encoder restarted"),
                     );
-                    avc = None;
                 } else if let Some(new_cfg) = &cfg {
                     if avc.as_ref().is_some_and(|old| old != new_cfg) {
-                        // SPS/PPS haben sich geaendert: alte Pakete passen nicht mehr.
-                        video_ring.clear();
-                        release_bridge(
+                        // SPS/PPS changed: old packets must not mix with new
+                        // video, but the old ring stays usable as a bridge.
+                        let dims = video.as_ref().map(|v| (v.width, v.height, v.fps));
+                        install_bridge_from_rings(
+                            &config,
+                            &mut video_ring,
+                            &mut audio_ring,
+                            &mut audio_mic_ring,
+                            &mut avc,
+                            dims,
                             &mut fallback,
-                            BridgeRelease::Reset("sequence header changed"),
                         );
-                        avc = None;
                     }
                 }
                 if let Some(c) = cfg {
@@ -1243,6 +1323,39 @@ fn run_engine(
                     continue;
                 }
                 video_ring.push(sample);
+                // Hardware encoders can write far more data than the configured
+                // bitrate. If the RAM limit starts to cut the ring below the
+                // clip length, grow it to the measured data rate so a clip is
+                // never silently shortened by memory.
+                let pruned = video_ring.byte_pruned();
+                if pruned != last_video_byte_pruned {
+                    last_video_byte_pruned = pruned;
+                    if let (Some(limit), Some(oldest), Some(newest)) = (
+                        video_ring.max_bytes(),
+                        video_ring.oldest_pts(),
+                        video_ring.newest_pts(),
+                    ) {
+                        let span = newest.saturating_sub(oldest);
+                        if span > 0 {
+                            let bytes_per_s =
+                                video_ring.bytes() as f64 / (span as f64 / 10_000_000.0);
+                            let retention_s = config.video_retention_100ns() as f64 / 10_000_000.0;
+                            let need =
+                                (bytes_per_s * retention_s * 1.20) as usize + 8 * 1024 * 1024;
+                            let target = need.max(limit + limit / 4);
+                            let new_limit = target.min(MAX_VIDEO_RING_BYTES);
+                            if new_limit > limit {
+                                video_ring.set_max_bytes(Some(new_limit));
+                                log::warn(&format!(
+                                    "Ring buffer memory limit increased to {:.0} MB: encoder writes {:.1} Mbit/s, needed for {:.0} s at this resolution/FPS. This keeps the full clip length.",
+                                    new_limit as f64 / (1024.0 * 1024.0),
+                                    bytes_per_s * 8.0 / 1_000_000.0,
+                                    retention_s
+                                ));
+                            }
+                        }
+                    }
+                }
                 // The bridge rings are released at the top of the event loop
                 // by the one owner action (release_bridge), never here.
                 update_buffer_status(status, &video_ring, &audio_ring, &audio_mic_ring);
@@ -1734,12 +1847,6 @@ fn run_engine(
                     config.effective_microphone_volume(),
                 );
                 volumes.set_app_volumes(&config.app_volumes);
-                video_ring.set_retention(config.video_retention_100ns());
-                audio_ring.set_retention(config.audio_retention_100ns());
-                audio_mic_ring.set_retention(config.audio_retention_100ns());
-                apply_buffer_limits(&mut video_ring, &mut audio_ring, &mut audio_mic_ring, &config);
-                update_buffer_status(status, &video_ring, &audio_ring, &audio_mic_ring);
-
                 if video_changed && !paused {
                     // Keep the old rings as a short bridge: a clip saved right
                     // after a profile switch uses the old video and the old
@@ -1860,6 +1967,13 @@ fn run_engine(
                         }
                     }
                 }
+                // Limits apply after the bridge move: old rings keep their
+                // previous size, fresh rings get the new clip-length limit.
+                video_ring.set_retention(config.video_retention_100ns());
+                audio_ring.set_retention(config.audio_retention_100ns());
+                audio_mic_ring.set_retention(config.audio_retention_100ns());
+                apply_buffer_limits(&mut video_ring, &mut audio_ring, &mut audio_mic_ring, &config);
+                update_buffer_status(status, &video_ring, &audio_ring, &audio_mic_ring);
                 if channels_changed {
                     // Old bridge audio has the previous channel layout; drop it
                     // so no clip mixes old stereo frames with a mono header.
@@ -2250,6 +2364,74 @@ const AUDIO_FRAME_100NS: i64 = 213_333;
 pub const NO_PICTURE_MSG: &str = "No picture: the game runs in exclusive fullscreen. Switch it to borderless or windowed and clip again.";
 const NO_PICTURE_LOG: &str = "Clip skipped: no picture (exclusive fullscreen).";
 
+/// Why a saved clip is shorter than the requested clip length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipShortReason {
+    /// The ring has not collected enough material yet (start, restart, switch).
+    BufferFilling,
+    /// The ring lost old packets because of its memory limit.
+    MemoryLimit,
+    /// The ring has enough time, but no keyframe early enough for the clip.
+    KeyframeGap,
+}
+
+impl ClipShortReason {
+    pub fn message_fragment(self) -> &'static str {
+        match self {
+            ClipShortReason::BufferFilling => "buffer was still filling",
+            ClipShortReason::MemoryLimit => "ring buffer memory limit reached",
+            ClipShortReason::KeyframeGap => "no keyframe for the full length yet",
+        }
+    }
+}
+
+/// Classifies a short clip from measured values. Returns `None` when the clip
+/// has the requested length (within half a second).
+pub fn clip_short_reason(
+    actual_secs: f64,
+    requested_secs: u32,
+    ring_span_secs: f64,
+    keyframe_late: bool,
+    byte_limited: bool,
+) -> Option<ClipShortReason> {
+    let wanted = requested_secs as f64;
+    if actual_secs + 0.5 >= wanted {
+        return None;
+    }
+    let ring_short = ring_span_secs + 0.5 < wanted;
+    if ring_short && byte_limited {
+        return Some(ClipShortReason::MemoryLimit);
+    }
+    if ring_short {
+        return Some(ClipShortReason::BufferFilling);
+    }
+    if keyframe_late {
+        return Some(ClipShortReason::KeyframeGap);
+    }
+    Some(ClipShortReason::BufferFilling)
+}
+
+/// Status message for a saved clip. A short clip always says why it is short.
+pub fn clip_length_message(
+    actual_secs: f64,
+    requested_secs: u32,
+    reason: Option<ClipShortReason>,
+) -> String {
+    let secs = if (actual_secs - actual_secs.round()).abs() < 0.05 {
+        format!("{:.0} s", actual_secs)
+    } else {
+        format!("{:.1} s", actual_secs)
+    };
+    match reason {
+        None => format!("Clip saved: {secs}"),
+        Some(r) => format!(
+            "Clip saved: {secs} ({}; {} s requested)",
+            r.message_fragment(),
+            requested_secs
+        ),
+    }
+}
+
 fn handle_save(
     config: &Config,
     video_ring: &SampleRing,
@@ -2279,11 +2461,13 @@ fn handle_save(
         bool,
         bool,
         Option<String>,
+        bool,
     )>> {
         let avc = avc.ok_or_else(|| anyhow!("no video data yet (SPS/PPS missing)"))?;
         let (video_samples, range) = video_ring
             .samples_for_clip(seconds as i64 * 10_000_000)
             .ok_or_else(|| anyhow!("no keyframe in the buffer yet"))?;
+        let keyframe_late = range.start_pts > range.wanted_start_pts;
         // No silent black clip: skip the save when most frames have no picture.
         let black_frames = video_samples.iter().filter(|s| s.black).count();
         if !video_samples.is_empty() && black_frames * 2 > video_samples.len() {
@@ -2363,6 +2547,7 @@ fn handle_save(
             partial_audio,
             mic_silent,
             dir_note,
+            keyframe_late,
         )))
     })();
 
@@ -2391,14 +2576,47 @@ fn handle_save(
             partial_audio,
             mic_silent,
             dir_note,
+            keyframe_late,
         ))) => {
-            // A clip shorter than requested means the ring was still filling
-            // (for example right after a profile switch or app start).
-            let ring_full = seconds + 0.5 >= requested_secs as f64;
-            if !ring_full {
+            let ring_span_secs = match (video_ring.newest_pts(), video_ring.oldest_pts()) {
+                (Some(newest), Some(oldest)) => {
+                    newest.saturating_sub(oldest) as f64 / 10_000_000.0
+                }
+                _ => 0.0,
+            };
+            let byte_limited = video_ring.byte_pruned() > 0;
+            let short_reason = clip_short_reason(
+                seconds,
+                requested_secs,
+                ring_span_secs,
+                keyframe_late,
+                byte_limited,
+            );
+            let limit_mb = video_ring
+                .max_bytes()
+                .map(|b| b as f64 / (1024.0 * 1024.0))
+                .unwrap_or(0.0);
+            if let Some(reason) = short_reason {
+                log::warn(&format!(
+                    "Clip shorter than requested: saved {:.1} s of {} s; reason: {}; ring span {:.1} s, video bytes {:.2} MB (limit {:.0} MB), byte-limited {} times, dropped packets {}, keyframe late {}",
+                    seconds,
+                    requested_secs,
+                    reason.message_fragment(),
+                    ring_span_secs,
+                    video_ring.bytes() as f64 / (1024.0 * 1024.0),
+                    limit_mb,
+                    video_ring.byte_pruned(),
+                    video_ring.dropped(),
+                    keyframe_late
+                ));
+            } else {
                 log::info(&format!(
-                    "Ring buffer is not full yet: {:.1} s of {} s available; saving the available part.",
-                    seconds, requested_secs
+                    "Clip length check: saved {:.1} s of {} s requested; ring span {:.1} s, video bytes {:.2} MB (limit {:.0} MB)",
+                    seconds,
+                    requested_secs,
+                    ring_span_secs,
+                    video_ring.bytes() as f64 / (1024.0 * 1024.0),
+                    limit_mb
                 ));
             }
             // Genau diese Zeile steht auch in Konsole und Logdatei.
@@ -2470,11 +2688,7 @@ fn handle_save(
                 s.last_no_audio = !has_audio;
                 s.last_game = game_at_save;
                 s.last_session_id = None;
-                let base = if ring_full {
-                    format!("Saved: {:.1} s", seconds)
-                } else {
-                    format!("Ring not full yet: {:.1} s of {} s", seconds, requested_secs)
-                };
+                let base = clip_length_message(seconds, requested_secs, short_reason);
                 let base = if mic_silent {
                     format!(
                         "{base}. Microphone track is silent (no microphone sound was recorded)."
@@ -2498,5 +2712,59 @@ fn handle_save(
                 s.error = Some(msg);
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_clip_message_states_reason_and_target() {
+        assert_eq!(
+            clip_length_message(9.0, 30, Some(ClipShortReason::BufferFilling)),
+            "Clip saved: 9 s (buffer was still filling; 30 s requested)"
+        );
+        assert_eq!(
+            clip_length_message(9.0, 30, Some(ClipShortReason::MemoryLimit)),
+            "Clip saved: 9 s (ring buffer memory limit reached; 30 s requested)"
+        );
+        assert_eq!(
+            clip_length_message(12.5, 60, Some(ClipShortReason::KeyframeGap)),
+            "Clip saved: 12.5 s (no keyframe for the full length yet; 60 s requested)"
+        );
+    }
+
+    #[test]
+    fn full_length_clip_message_has_no_warning() {
+        assert_eq!(clip_length_message(30.0, 30, None), "Clip saved: 30 s");
+        assert_eq!(clip_length_message(29.8, 30, None), "Clip saved: 29.8 s");
+    }
+
+    #[test]
+    fn short_clip_reason_uses_measured_values() {
+        // Ring was still filling: short ring span, no byte drops.
+        assert_eq!(
+            clip_short_reason(9.0, 30, 9.0, false, false),
+            Some(ClipShortReason::BufferFilling)
+        );
+        // Memory limit dropped old packets although time retention would fit.
+        assert_eq!(
+            clip_short_reason(9.0, 30, 9.0, false, true),
+            Some(ClipShortReason::MemoryLimit)
+        );
+        // Full time span exists, but the first keyframe is too late.
+        assert_eq!(
+            clip_short_reason(20.0, 30, 30.0, true, false),
+            Some(ClipShortReason::KeyframeGap)
+        );
+        // A short ring is "still filling" even though the wanted start is
+        // before the oldest packet (so the keyframe flag is also late).
+        assert_eq!(
+            clip_short_reason(9.0, 30, 9.0, true, false),
+            Some(ClipShortReason::BufferFilling)
+        );
+        assert_eq!(clip_short_reason(30.0, 30, 30.0, false, false), None);
+        assert_eq!(clip_short_reason(29.6, 30, 30.0, false, false), None);
     }
 }

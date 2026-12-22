@@ -865,9 +865,37 @@ impl Config {
         self.max_clip_seconds() as i64 * 10_000_000 + 50_000_000
     }
 
-    /// RAM-Limit des Ringpuffers in Bytes.
+    /// RAM-Limit des Ringpuffers in Bytes (settings/diagnostics; the engine
+    /// derives the real ring size from bitrate, resolution and FPS).
+    #[allow(dead_code)]
     pub fn buffer_limit_bytes(&self) -> usize {
         self.buffer_mb as usize * 1024 * 1024
+    }
+
+    /// Video ring size that holds the full longest clip at the configured
+    /// bitrate, resolution and FPS, including keyframe and encoder headroom.
+    /// The fixed `buffer_mb` value is not used for the real allocation, so a
+    /// high bitrate can never squeeze the ring below the clip length.
+    pub fn video_ring_bytes(&self) -> usize {
+        let out_h = resolution_cap_height(&self.resolution, 1080).max(2);
+        let out_w = ((out_h as u64 * 16) / 9).max(2) as u32;
+        let retention_s = self.video_retention_100ns() as f64 / 10_000_000.0;
+        let bytes_per_s = self.bitrate_bps(out_w, out_h) as f64 / 8.0;
+        let megapixels_s = out_w as f64 * out_h as f64 * self.fps.max(1) as f64 / 1_000_000.0;
+        // Higher resolutions/FPS need more headroom for keyframes and
+        // encoder rate-control overshoot. Runtime growth covers encoders
+        // that still write more than configured.
+        let overhead = 1.05 + (megapixels_s / 1_000.0).min(0.15);
+        let need = (bytes_per_s * retention_s * overhead + 8.0 * 1024.0 * 1024.0) as usize;
+        need.max(16 * 1024 * 1024)
+    }
+
+    /// Audio ring size for the full retention window (one track or per track).
+    pub fn audio_ring_bytes(&self) -> usize {
+        let retention_s = self.audio_retention_100ns() as f64 / 10_000_000.0;
+        let bytes_per_s = self.audio_bitrate_bps() as f64 / 8.0;
+        ((bytes_per_s * retention_s * 1.5 + 2.0 * 1024.0 * 1024.0) as usize)
+            .max(4 * 1024 * 1024)
     }
 
     pub fn audio_bitrate_bps(&self) -> u32 {
@@ -1674,6 +1702,23 @@ mod tests {
         short.clip_seconds = 30;
         short.extra_hotkeys = vec![ExtraHotkey { key: "F10".into(), seconds: 999 }];
         assert_eq!(short.max_clip_seconds(), 120);
+    }
+
+    #[test]
+    fn ring_bytes_follow_bitrate_resolution_and_fps() {
+        let low = Config::default();
+        // Default 1080p60 at 8 Mbit/s: ring stays well below the old fixed 256 MB.
+        let low_bytes = low.video_ring_bytes();
+        assert!(low_bytes > 64 * 1024 * 1024);
+        assert!(low_bytes < 256 * 1024 * 1024);
+        // 4K120 at 24 Mbit/s needs more memory for the same clip length.
+        let mut high = Config::default();
+        high.resolution = "4k".into();
+        high.fps = 120;
+        high.bitrate_kbps = 24_000;
+        assert!(high.video_ring_bytes() > low_bytes);
+        // Audio ring scales with audio bitrate/retention, not the video buffer.
+        assert!(low.audio_ring_bytes() >= 4 * 1024 * 1024);
     }
 }
 
