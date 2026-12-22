@@ -1121,8 +1121,6 @@ fn write_atomic(save_dir: &Path, bytes: &[u8], now: SystemTime) -> Result<PathBu
 /// the original file is never changed.
 pub fn save_edit(req: &SaveRequest) -> Result<SaveDone> {
     let now = SystemTime::now();
-    let bytes = fs::read(&req.source)
-        .with_context(|| format!("cannot read {}", req.source.display()))?;
     let meta = read_clip_meta(&req.source).ok_or_else(|| anyhow!("clip metadata not readable"))?;
     let plan = plan_trim(
         req.in_secs,
@@ -1135,6 +1133,8 @@ pub fn save_edit(req: &SaveRequest) -> Result<SaveDone> {
         TrimPlan::Remux {
             start_us, end_us, ..
         } => {
+            let bytes = fs::read(&req.source)
+                .with_context(|| format!("cannot read {}", req.source.display()))?;
             match remux_trim(&bytes, start_us, end_us) {
                 Ok(out) => {
                     let path = write_atomic(&req.save_dir, &out, now)?;
@@ -1158,7 +1158,7 @@ pub fn save_edit(req: &SaveRequest) -> Result<SaveDone> {
             crate::log::info(&format!("Editor: re-encode needed: {reason}."));
         }
     }
-    let (out, label) = reencode(&req, &bytes)?;
+    let (out, label) = reencode(&req)?;
     let path = write_atomic(&req.save_dir, &out, now)?;
     let method = format!("reencode:{label}");
     crate::log::info(&format!(
@@ -1172,12 +1172,87 @@ pub fn save_edit(req: &SaveRequest) -> Result<SaveDone> {
     Ok(SaveDone { path, method })
 }
 
+const MAX_FRAMES: usize = 1_000_000;
+
+/// Number of output frames for a source span at `speed`. 0.5x doubles the
+/// frame count, 0.25x quadruples it.
+fn output_frame_count(span_ticks: i64, frame_dur: i64, speed: f64) -> usize {
+    let step = speed * frame_dur.max(1) as f64;
+    if step <= 0.0 || span_ticks <= 0 {
+        return 1;
+    }
+    ((span_ticks as f64 / step).ceil() as usize).clamp(1, MAX_FRAMES)
+}
+
+fn parse_track_duration_secs(t: &Track) -> f64 {
+    let total: u64 = t.durations.iter().map(|&d| d as u64).sum();
+    total as f64 / t.timescale.max(1) as f64
+}
+
+/// Checks the finished file before it is reported as success: a video track
+/// with the expected frame count, a keyframe at the start, non-empty samples,
+/// and a video duration that matches the audio track.
+fn validate_export(
+    bytes: &[u8],
+    expected_frames: usize,
+    fps: u32,
+    expect_audio: bool,
+) -> Result<()> {
+    let tracks = parse_tracks(bytes)?;
+    let video = tracks
+        .iter()
+        .find(|t| &t.handler == b"vide")
+        .ok_or_else(|| anyhow!("export has no video track"))?;
+    ensure!(!video.durations.is_empty(), "export video track has no frames");
+    ensure!(
+        video.durations.len() == video.sizes.len() && video.durations.len() == video.keys.len(),
+        "export video tables are inconsistent"
+    );
+    ensure!(
+        video.durations.len() == expected_frames,
+        "export has {} video frames, expected {}",
+        video.durations.len(),
+        expected_frames
+    );
+    ensure!(
+        video.keys.first().copied().unwrap_or(false),
+        "export video does not start with a keyframe"
+    );
+    ensure!(
+        video.sps.len() >= 4 && video.pps.len() >= 2 && video.width >= 2 && video.height >= 2,
+        "export video header is incomplete"
+    );
+    ensure!(
+        video.sizes.iter().all(|&s| s > 0),
+        "export contains an empty video sample"
+    );
+    let vdur = parse_track_duration_secs(video);
+    ensure!(vdur > 0.0, "export video duration is zero");
+    if let Some(audio) = tracks.iter().find(|t| &t.handler == b"soun") {
+        let adur = parse_track_duration_secs(audio);
+        ensure!(!audio.durations.is_empty(), "export audio track has no frames");
+        ensure!(adur > 0.0, "export audio duration is zero");
+        let tol = (1.0 / fps.max(1) as f64).max(0.05);
+        ensure!(
+            (vdur - adur).abs() <= tol,
+            "export video duration {:.3}s does not match audio {:.3}s (tolerance {:.3}s)",
+            vdur,
+            adur,
+            tol
+        );
+    } else if expect_audio {
+        bail!("export audio track is missing");
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 mod encode_worker {
     use super::*;
     use crate::buffer::EncodedSample;
     use crate::encoder::{
-        open_best_encoder, AacEncoder, RawVideoFrame, VideoParams, VideoSample,
+        open_next_encoder, AacEncoder, AvcConfig, RawEncodedVideo, RawVideoFrame, VideoEncoder,
+        VideoParams, VideoSample,
     };
     use windows::Win32::Media::MediaFoundation::{
         IMFMediaBuffer, IMFSample, MFCreateMemoryBuffer, MFCreateSample, MFShutdown, MFStartup,
@@ -1203,151 +1278,115 @@ mod encode_worker {
         }
     }
 
-    pub(super) fn reencode(req: &SaveRequest, source_bytes: &[u8]) -> Result<(Vec<u8>, String)> {
-        let _ = source_bytes;
-        struct Guard;
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                unsafe {
-                    let _ = MFShutdown();
-                    CoUninitialize();
-                }
-            }
-        }
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            MFStartup(MF_VERSION, MFSTARTUP_FULL)
-                .map_err(|e| anyhow!("Media Foundation could not be started: {e}"))?;
-        }
-        let _guard = Guard;
+    struct PreparedAudio {
+        input: Mp4AudioInput,
+        duration_secs: f64,
+    }
 
-        let decoded = crate::player::decode_video_all(&req.source)?;
-        let src_w = decoded.width as usize;
-        let src_h = decoded.height as usize;
-        ensure!(src_w >= 2 && src_h >= 2 && !decoded.frames.is_empty(), "no video frames");
-        let w = src_w & !1;
-        let h = src_h & !1;
-        let t0 = decoded.frames[0].0;
-        let in_us = (req.in_secs.max(0.0) * 1_000_000.0) as i64;
-        let out_us = (req.out_secs.max(0.0) * 1_000_000.0) as i64;
-        // Selected frames (relative timestamps), cropped to even size.
-        let mut selected: Vec<(i64, Vec<u8>)> = Vec::new();
-        for (ts, bgra) in &decoded.frames {
-            let rel = ts - t0;
-            if rel < in_us || rel >= out_us {
-                continue;
-            }
-            let mut frame = if src_w == w && src_h == h {
-                bgra.clone()
-            } else {
-                let mut f = vec![0u8; w * h * 4];
-                for y in 0..h {
-                    let s = y * src_w * 4;
-                    f[y * w * 4..y * w * 4 + w * 4]
-                        .copy_from_slice(&bgra[s..s + w * 4]);
-                }
-                f
-            };
-            if req.options.has_effects() {
-                render_overlay(&mut frame, w, h, &req.options);
-            }
-            selected.push((rel, frame));
-        }
-        ensure!(!selected.is_empty(), "trim range contains no video frames");
-
-        // Source frame rate from timestamps.
-        let fps = if selected.len() >= 2 {
-            let mut deltas = Vec::new();
-            for pair in selected.windows(2).take(60) {
-                let d = pair[1].0 - pair[0].0;
-                if d > 0 {
-                    deltas.push(d);
-                }
-            }
-            deltas.sort_unstable();
-            if let Some(&med) = deltas.get(deltas.len() / 2) {
-                (10_000_000.0 / med as f64).round().clamp(15.0, 120.0) as u32
-            } else {
-                30
-            }
+    fn prepare_audio(req: &SaveRequest, speed: f64) -> Result<Option<PreparedAudio>> {
+        let Some(pcm) = (unsafe { crate::player::audio::load_audio(&req.source) }) else {
+            return Ok(None);
+        };
+        let channels = pcm.channels.max(1) as usize;
+        let rate = pcm.sample_rate.max(1) as usize;
+        let mut stereo: Vec<u8> = Vec::new();
+        if channels == 2 {
+            stereo = pcm.bytes;
         } else {
-            30
-        };
-        let speed = req.options.speed.multiplier();
-        let frame_dur = (10_000_000 / fps.max(1) as i64).max(1);
-        let first = selected[0].0;
-        let last = selected.last().map(|f| f.0).unwrap_or(first) + frame_dur;
-        let span = ((last - first).max(1) as f64 / 10_000_000.0) * speed;
-        let out_count = ((span * fps as f64).ceil() as usize).max(1).min(1_000_000);
-
-        let params = VideoParams {
-            width: w as u32,
-            height: h as u32,
-            fps,
-            bitrate_bps: req.bitrate_bps.max(1_000_000),
-            gop_frames: (fps * 2).max(1),
-            encoder: if req.encoder.trim().is_empty() {
-                "auto".to_string()
-            } else {
-                req.encoder.clone()
-            },
-        };
-        let mut enc = open_best_encoder(&params)?;
-        let mut config = enc.take_config();
-        let mut encoded: Vec<EncodedSample> = Vec::new();
-        let mut raw_out = Vec::new();
-        let mut nv12: Vec<u8> = Vec::new();
-        let mut last_src_idx = 0usize;
-        for j in 0..out_count {
-            let rel_out = j as f64 * speed / fps as f64 * 10_000_000.0;
-            let target_ts = first + rel_out.round() as i64;
-            // Advance to the last source frame whose timestamp is <= target.
-            while last_src_idx + 1 < selected.len() && selected[last_src_idx + 1].0 <= target_ts {
-                last_src_idx += 1;
-            }
-            bgra_to_nv12(&selected[last_src_idx].1, w, h, &mut nv12);
-            let sample = make_nv12_sample(&nv12)?;
-            let frame = RawVideoFrame {
-                pts: j as i64 * frame_dur,
-                duration: frame_dur,
-                sample,
-                black: false,
-            };
-            raw_out.clear();
-            enc.encode_frame(frame, &mut raw_out)?;
-            if let Some(cfg) = enc.take_config() {
-                config = Some(cfg);
-            }
-            for pkt in raw_out.drain(..) {
-                if let Some(sps) = &pkt.avcc.sps {
-                    if let Some(pps) = &pkt.avcc.pps {
-                        config = Some(crate::encoder::AvcConfig {
-                            sps: sps.clone(),
-                            pps: pps.clone(),
-                        });
-                    }
-                }
-                if !pkt.avcc.data.is_empty() {
-                    encoded.push(EncodedSample {
-                        pts: pkt.pts,
-                        duration: pkt.duration,
-                        data: pkt.avcc.data,
-                        keyframe: pkt.avcc.keyframe,
-                        audio_system_peak: 0.0,
-                        audio_mic_peak: 0.0,
-                        black: false,
-                    });
-                }
+            let frames = pcm.bytes.len() / 2;
+            stereo.reserve(frames * 4);
+            for i in 0..frames {
+                let s = &pcm.bytes[i * 2..i * 2 + 2];
+                stereo.extend_from_slice(s);
+                stereo.extend_from_slice(s);
             }
         }
-        enc.finish_encoding(&mut raw_out)?;
+        let total_frames = stereo.len() / 4;
+        let start_f = ((req.in_secs.max(0.0) * rate as f64) as usize).min(total_frames);
+        let end_f = ((req.out_secs.max(0.0) * rate as f64) as usize).min(total_frames);
+        if end_f <= start_f || rate != 48_000 {
+            return Ok(None);
+        }
+        let cut = &stereo[start_f * 4..end_f * 4];
+        let stretched = stretch_pcm(cut, speed);
+        if stretched.is_empty() {
+            return Ok(None);
+        }
+        let frame_bytes = 1024 * 4;
+        let mut padded = stretched;
+        let rem = padded.len() % frame_bytes;
+        if rem != 0 {
+            padded.resize(padded.len() + (frame_bytes - rem), 0);
+        }
+        let mut aac = AacEncoder::open(req.audio_bitrate_bps.max(64_000), 2)?;
+        let mut samples: Vec<EncodedSample> = Vec::new();
+        for (block_idx, block) in padded.chunks_exact(frame_bytes).enumerate() {
+            let block_pts = block_idx as i64 * 213_333;
+            for (_p, data) in aac.encode(block_pts, block)? {
+                let pts = samples.len() as i64 * 213_333;
+                samples.push(EncodedSample {
+                    pts,
+                    duration: 213_333,
+                    data,
+                    keyframe: true,
+                    audio_system_peak: 0.0,
+                    audio_mic_peak: 0.0,
+                    black: false,
+                });
+            }
+        }
+        if samples.is_empty() {
+            return Ok(None);
+        }
+        let duration_secs = samples.len() as f64 * 1024.0 / 48_000.0;
+        Ok(Some(PreparedAudio {
+            input: Mp4AudioInput {
+                sample_rate: 48_000,
+                channels: 2,
+                asc: AAC_LC_48K_STEREO_ASC.to_vec(),
+                bitrate_bps: req.audio_bitrate_bps.max(64_000),
+                samples,
+            },
+            duration_secs,
+        }))
+    }
+
+    fn fill_source_frame(
+        src: &[u8],
+        src_w: usize,
+        src_h: usize,
+        w: usize,
+        h: usize,
+        options: &EditOptions,
+        dst: &mut Vec<u8>,
+    ) {
+        dst.resize(w * h * 4, 0);
+        if src_w == w && src_h == h {
+            dst.copy_from_slice(&src[..w * h * 4]);
+        } else {
+            for y in 0..h {
+                let s = y * src_w * 4;
+                dst[y * w * 4..y * w * 4 + w * 4].copy_from_slice(&src[s..s + w * 4]);
+            }
+        }
+        if options.has_effects() {
+            render_overlay(dst, w, h, options);
+        }
+    }
+
+    fn collect_packets(
+        enc: &mut VideoEncoder,
+        raw_out: &mut Vec<RawEncodedVideo>,
+        encoded: &mut Vec<EncodedSample>,
+        config: &mut Option<AvcConfig>,
+    ) {
         if let Some(cfg) = enc.take_config() {
-            config = Some(cfg);
+            *config = Some(cfg);
         }
         for pkt in raw_out.drain(..) {
             if let Some(sps) = &pkt.avcc.sps {
                 if let Some(pps) = &pkt.avcc.pps {
-                    config = Some(crate::encoder::AvcConfig {
+                    *config = Some(AvcConfig {
                         sps: sps.clone(),
                         pps: pps.clone(),
                     });
@@ -1365,101 +1404,309 @@ mod encode_worker {
                 });
             }
         }
-        ensure!(!encoded.is_empty(), "encoder returned no video packets");
-        // Rebase timestamps to 0.
-        let base = encoded[0].pts;
-        for s in encoded.iter_mut() {
-            s.pts -= base;
+    }
+
+    fn emit_frame(
+        enc: &mut VideoEncoder,
+        index: usize,
+        frame_dur: i64,
+        frame: &[u8],
+        w: usize,
+        h: usize,
+        nv12: &mut Vec<u8>,
+        raw_out: &mut Vec<RawEncodedVideo>,
+        encoded: &mut Vec<EncodedSample>,
+        config: &mut Option<AvcConfig>,
+    ) -> Result<()> {
+        bgra_to_nv12(frame, w, h, nv12);
+        let sample = make_nv12_sample(nv12)?;
+        let raw = RawVideoFrame {
+            pts: index as i64 * frame_dur,
+            duration: frame_dur,
+            sample,
+            black: false,
+        };
+        raw_out.clear();
+        enc.encode_frame(raw, raw_out)?;
+        collect_packets(enc, raw_out, encoded, config);
+        Ok(())
+    }
+
+    /// Streams the source once, applies speed/crop/overlay per source frame and
+    /// submits every output frame to the encoder. Only one decoded frame is
+    /// kept in memory. Output timestamps use a fixed grid so the video stream
+    /// starts at 0 and matches the audio stream duration.
+    fn encode_video_attempt(
+        req: &SaveRequest,
+        enc: &mut VideoEncoder,
+        fps: u32,
+        w: usize,
+        h: usize,
+        audio: Option<&PreparedAudio>,
+    ) -> Result<Mp4VideoInput> {
+        let in_us = (req.in_secs.max(0.0) * 1_000_000.0) as i64;
+        let out_us = (req.out_secs.max(0.0) * 1_000_000.0) as i64;
+        let speed = req.options.speed.multiplier();
+        ensure!(speed > 0.0, "invalid playback speed");
+        let frame_dur = (10_000_000 / fps.max(1) as i64).max(1);
+        // One output frame advances the source timeline by `speed` frames:
+        // 0.5x -> twice as many output frames, 0.25x -> four times as many.
+        let step = speed * frame_dur as f64;
+        let target_limit: Option<usize> = audio.map(|a| {
+            ((a.duration_secs * fps as f64).round().max(1.0) as usize).clamp(1, MAX_FRAMES)
+        });
+
+        let mut config: Option<AvcConfig> = enc.take_config();
+        let mut encoded: Vec<EncodedSample> = Vec::new();
+        let mut raw_out: Vec<RawEncodedVideo> = Vec::new();
+        let mut nv12: Vec<u8> = Vec::new();
+        let mut prev_frame: Vec<u8> = vec![0u8; w * h * 4];
+        let mut origin: Option<i64> = None;
+        let mut first_rel: Option<i64> = None;
+        let mut prev_rel: i64 = 0;
+        let mut had_prev = false;
+        let mut target_j: usize = 0;
+        let mut stop_decode = false;
+
+        crate::player::stream_video_frames(&req.source, |ts, fw, fh, bgra| -> Result<bool> {
+            if stop_decode {
+                return Ok(false);
+            }
+            let t0 = *origin.get_or_insert(ts);
+            let rel = ts - t0;
+            if rel >= out_us {
+                stop_decode = true;
+                return Ok(false);
+            }
+            if rel < in_us {
+                return Ok(true);
+            }
+            let sw = fw as usize;
+            let sh = fh as usize;
+            if sw < 2 || sh < 2 {
+                return Ok(true);
+            }
+            if first_rel.is_none() {
+                first_rel = Some(rel);
+                prev_rel = rel;
+                fill_source_frame(bgra, sw, sh, w, h, &req.options, &mut prev_frame);
+                had_prev = true;
+                if target_limit.map_or(true, |lim| target_j < lim) && target_j < MAX_FRAMES {
+                    emit_frame(
+                        enc,
+                        target_j,
+                        frame_dur,
+                        &prev_frame,
+                        w,
+                        h,
+                        &mut nv12,
+                        &mut raw_out,
+                        &mut encoded,
+                        &mut config,
+                    )?;
+                    target_j += 1;
+                }
+                if let Some(lim) = target_limit {
+                    if target_j >= lim {
+                        stop_decode = true;
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            let first = first_rel.unwrap_or(rel);
+            // Output frames whose timestamp lies before this source frame use
+            // the previous source frame.
+            while target_j < MAX_FRAMES && target_limit.map_or(true, |lim| target_j < lim) {
+                let target = first as f64 + target_j as f64 * step;
+                if target >= rel as f64 {
+                    break;
+                }
+                emit_frame(
+                    enc,
+                    target_j,
+                    frame_dur,
+                    &prev_frame,
+                    w,
+                    h,
+                    &mut nv12,
+                    &mut raw_out,
+                    &mut encoded,
+                    &mut config,
+                )?;
+                target_j += 1;
+            }
+            prev_rel = rel;
+            fill_source_frame(bgra, sw, sh, w, h, &req.options, &mut prev_frame);
+            had_prev = true;
+            // Output frames exactly on this source timestamp use this frame.
+            while target_j < MAX_FRAMES && target_limit.map_or(true, |lim| target_j < lim) {
+                let target = first as f64 + target_j as f64 * step;
+                if target > rel as f64 + 0.5 {
+                    break;
+                }
+                emit_frame(
+                    enc,
+                    target_j,
+                    frame_dur,
+                    &prev_frame,
+                    w,
+                    h,
+                    &mut nv12,
+                    &mut raw_out,
+                    &mut encoded,
+                    &mut config,
+                )?;
+                target_j += 1;
+            }
+            if let Some(lim) = target_limit {
+                if target_j >= lim {
+                    stop_decode = true;
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
+        ensure!(had_prev, "trim range contains no video frames");
+        let first = first_rel.unwrap_or(0);
+        let target_frames = match target_limit {
+            Some(lim) => lim,
+            None => output_frame_count(prev_rel - first + frame_dur, frame_dur, speed),
+        };
+        // Repeat the last frame if the audio is slightly longer than the
+        // source span, so video and audio end together.
+        while target_j < target_frames {
+            emit_frame(
+                enc,
+                target_j,
+                frame_dur,
+                &prev_frame,
+                w,
+                h,
+                &mut nv12,
+                &mut raw_out,
+                &mut encoded,
+                &mut config,
+            )?;
+            target_j += 1;
         }
-        ensure!(encoded[0].keyframe, "encoder did not start with a keyframe");
-        let cfg = config.ok_or_else(|| anyhow!("encoder did not report SPS/PPS"))?;
-        let label = format!(
-            "{} ({})",
-            enc.label(),
-            if enc.is_hardware() { "hardware" } else { "software" }
+        ensure!(
+            target_j == target_frames && target_frames > 0,
+            "no video frames were submitted"
         );
-
-        // Audio: decode once, cut to the trim range, stretch, encode to AAC.
-        let mut audio_input: Option<Mp4AudioInput> = None;
-        if let Some(pcm) = unsafe { crate::player::audio::load_audio(&req.source) } {
-            let channels = pcm.channels.max(1) as usize;
-            let rate = pcm.sample_rate.max(1) as usize;
-            let mut stereo: Vec<u8> = Vec::new();
-            if channels == 2 {
-                stereo = pcm.bytes;
-            } else {
-                let frames = pcm.bytes.len() / 2;
-                stereo.reserve(frames * 4);
-                for i in 0..frames {
-                    let s = &pcm.bytes[i * 2..i * 2 + 2];
-                    stereo.extend_from_slice(s);
-                    stereo.extend_from_slice(s);
-                }
-            }
-            let total_frames = stereo.len() / 4;
-            let start_f = ((req.in_secs.max(0.0) * rate as f64) as usize).min(total_frames);
-            let end_f = ((req.out_secs.max(0.0) * rate as f64) as usize).min(total_frames);
-            if end_f > start_f && rate == 48_000 {
-                let cut = &stereo[start_f * 4..end_f * 4];
-                let stretched = stretch_pcm(cut, speed);
-                if !stretched.is_empty() {
-                    // Pad to full AAC frames.
-                    let frame_bytes = 1024 * 4;
-                    let mut padded = stretched;
-                    let rem = padded.len() % frame_bytes;
-                    if rem != 0 {
-                        padded.resize(padded.len() + (frame_bytes - rem), 0);
-                    }
-                    let mut aac = AacEncoder::open(req.audio_bitrate_bps.max(64_000), 2)?;
-                    let mut a_samples: Vec<EncodedSample> = Vec::new();
-                    let mut pts = 0i64;
-                    for block in padded.chunks_exact(frame_bytes) {
-                        for (p, data) in aac.encode(pts, block)? {
-                            a_samples.push(EncodedSample {
-                                pts: p - base,
-                                duration: 213_333,
-                                data,
-                                keyframe: true,
-                                audio_system_peak: 0.0,
-                                audio_mic_peak: 0.0,
-                                black: false,
-                            });
-                        }
-                        pts += 213_333;
-                    }
-                    if !a_samples.is_empty() {
-                        audio_input = Some(Mp4AudioInput {
-                            sample_rate: 48_000,
-                            channels: 2,
-                            asc: AAC_LC_48K_STEREO_ASC.to_vec(),
-                            bitrate_bps: req.audio_bitrate_bps.max(64_000),
-                            samples: a_samples,
-                        });
-                    }
-                }
-            }
+        enc.finish_encoding(&mut raw_out)?;
+        collect_packets(enc, &mut raw_out, &mut encoded, &mut config);
+        ensure!(
+            encoded.len() == target_frames,
+            "encoder returned {} video packets for {} submitted frames",
+            encoded.len(),
+            target_frames
+        );
+        ensure!(
+            encoded.first().map(|s| s.keyframe).unwrap_or(false),
+            "encoder did not start with a keyframe"
+        );
+        // Fixed timestamp grid: frame i starts at i * frame_dur.
+        for (i, s) in encoded.iter_mut().enumerate() {
+            s.pts = i as i64 * frame_dur;
+            s.duration = frame_dur;
         }
-
-        let video_input = Mp4VideoInput {
+        let cfg = config.ok_or_else(|| anyhow!("encoder did not report SPS/PPS"))?;
+        Ok(Mp4VideoInput {
             width: w as u32,
             height: h as u32,
             fps,
             sps: cfg.sps,
             pps: cfg.pps,
             samples: encoded,
+        })
+    }
+
+    pub(super) fn reencode(req: &SaveRequest) -> Result<(Vec<u8>, String)> {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = MFShutdown();
+                    CoUninitialize();
+                }
+            }
+        }
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            MFStartup(MF_VERSION, MFSTARTUP_FULL)
+                .map_err(|e| anyhow!("Media Foundation could not be started: {e}"))?;
+        }
+        let _guard = Guard;
+
+        let (src_w, src_h, fps) = crate::player::video_stream_info(&req.source)?;
+        let src_w = src_w as usize;
+        let src_h = src_h as usize;
+        ensure!(src_w >= 2 && src_h >= 2, "video has invalid dimensions");
+        let w = src_w & !1;
+        let h = src_h & !1;
+        let speed = req.options.speed.multiplier();
+        let audio = prepare_audio(req, speed)?;
+        let params = VideoParams {
+            width: w as u32,
+            height: h as u32,
+            fps,
+            bitrate_bps: req.bitrate_bps.max(1_000_000),
+            gop_frames: (fps * 2).max(1),
+            encoder: if req.encoder.trim().is_empty() {
+                "auto".to_string()
+            } else {
+                req.encoder.clone()
+            },
         };
-        let out = build_mp4(&video_input, audio_input.as_ref())?;
-        Ok((out, label))
+        let mut next_idx = 0usize;
+        let mut last_err: Option<String> = None;
+        while let Some(mut enc) = open_next_encoder(&params, &mut next_idx)? {
+            let kind = if enc.is_hardware() { "hardware" } else { "software" };
+            let label = format!("{} ({})", enc.label(), kind);
+            let attempt = (|| -> Result<(Vec<u8>, usize)> {
+                let video = encode_video_attempt(
+                    req, &mut enc, fps, w, h, audio.as_ref(),
+                )?;
+                let frame_count = video.samples.len();
+                let out = build_mp4(&video, audio.as_ref().map(|a| &a.input))?;
+                validate_export(&out, frame_count, fps, audio.is_some())?;
+                Ok((out, frame_count))
+            })();
+            match attempt {
+                Ok((out, frames)) => {
+                    crate::log::info(&format!(
+                        "Editor: re-encode video complete with {} ({} frames, {:.2} s, speed {}).",
+                        label,
+                        frames,
+                        frames as f64 / fps.max(1) as f64,
+                        req.options.speed.label()
+                    ));
+                    return Ok((out, label));
+                }
+                Err(e) => {
+                    let reason = format!("{label} did not deliver a complete video track: {e:#}");
+                    crate::log::warn(&format!(
+                        "Editor: {reason}; falling back to software H.264 / next encoder."
+                    ));
+                    last_err = Some(reason);
+                }
+            }
+        }
+        Err(anyhow!(
+            "Video export failed: no encoder produced a complete video track. {}",
+            last_err.unwrap_or_else(|| "No H.264 encoder found.".to_string())
+        ))
     }
 }
 
 #[cfg(windows)]
-fn reencode(req: &SaveRequest, source_bytes: &[u8]) -> Result<(Vec<u8>, String)> {
-    encode_worker::reencode(req, source_bytes)
+fn reencode(req: &SaveRequest) -> Result<(Vec<u8>, String)> {
+    encode_worker::reencode(req)
 }
 
 #[cfg(not(windows))]
-fn reencode(_req: &SaveRequest, _source_bytes: &[u8]) -> Result<(Vec<u8>, String)> {
+fn reencode(_req: &SaveRequest) -> Result<(Vec<u8>, String)> {
     bail!("re-encoding is available on Windows only")
 }
 
@@ -1624,6 +1871,83 @@ mod tests {
         bgra_to_nv12(&black, 4, 4, &mut nv12);
         assert_eq!(nv12[0], 16);
         assert_eq!(nv12[16], 128);
+    }
+
+    #[test]
+    fn speed_frame_count_scales_inverse_to_speed() {
+        let frame_dur = 333_333i64; // 30 fps
+        let one_second = 30 * frame_dur;
+        assert_eq!(
+            output_frame_count(one_second, frame_dur, 1.0),
+            30
+        );
+        assert_eq!(
+            output_frame_count(one_second, frame_dur, 0.5),
+            60
+        );
+        assert_eq!(
+            output_frame_count(one_second, frame_dur, 0.25),
+            120
+        );
+    }
+
+    #[test]
+    fn export_validation_rejects_incomplete_video_and_duration_mismatch() {
+        fn mk(pts: i64, data: Vec<u8>, key: bool) -> EncodedSample {
+            EncodedSample {
+                pts,
+                duration: 333_333,
+                data,
+                keyframe: key,
+                audio_system_peak: 0.0,
+                audio_mic_peak: 0.0,
+                black: false,
+            }
+        }
+        let fps = 30usize;
+        let make = |video_frames: usize, audio_frames: usize| {
+            let video: Vec<EncodedSample> = (0..video_frames)
+                .map(|i| {
+                    mk(
+                        i as i64 * 333_333,
+                        vec![0, 0, 0, 2, if i == 0 { 0x65 } else { 0x41 }, i as u8],
+                        i == 0,
+                    )
+                })
+                .collect();
+            let audio: Vec<EncodedSample> = (0..audio_frames)
+                .map(|i| mk(i as i64 * 213_333, vec![0x21, i as u8, 0x10], true))
+                .collect();
+            build_mp4(
+                &Mp4VideoInput {
+                    width: 320,
+                    height: 180,
+                    fps: fps as u32,
+                    sps: vec![0x67, 0x42, 0x00, 0x1E],
+                    pps: vec![0x68, 0xCE, 0x3C, 0x80],
+                    samples: video,
+                },
+                Some(&Mp4AudioInput {
+                    sample_rate: 48_000,
+                    channels: 2,
+                    asc: AAC_LC_48K_STEREO_ASC.to_vec(),
+                    bitrate_bps: 160_000,
+                    samples: audio,
+                }),
+            )
+            .unwrap()
+        };
+        // 30 video frames = 1.0 s, 47 AAC frames = 1.0027 s.
+        let ok = make(30, 47);
+        validate_export(&ok, 30, fps as u32, true).unwrap();
+        // Truncated video track (like the reported 12-frame export) must fail.
+        let broken = make(12, 47);
+        let err = validate_export(&broken, 30, fps as u32, true).unwrap_err();
+        assert!(err.to_string().contains("video frames"), "{err}");
+        // Video present but much shorter than audio must fail as well.
+        let short = make(30, 94);
+        let err = validate_export(&short, 30, fps as u32, true).unwrap_err();
+        assert!(err.to_string().contains("does not match audio"), "{err}");
     }
 
     #[test]

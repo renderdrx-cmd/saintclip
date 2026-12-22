@@ -131,6 +131,45 @@ pub fn visible_events(
     out
 }
 
+/// Result of decoding one mouse hook message (pure, testable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseInput {
+    Button {
+        index: usize,
+        label: &'static str,
+        down: bool,
+    },
+    Wheel {
+        label: &'static str,
+    },
+}
+
+/// Decodes mouse button and wheel messages. `wheel_delta` is the signed high
+/// word of `MSLLHOOKSTRUCT.mouseData` for `WM_MOUSEWHEEL` (positive = up).
+pub fn decode_mouse_message(msg: u32, wheel_delta: i16) -> Option<MouseInput> {
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_RBUTTONDOWN: u32 = 0x0204;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_MBUTTONDOWN: u32 = 0x0207;
+    const WM_MBUTTONUP: u32 = 0x0208;
+    const WM_MOUSEWHEEL: u32 = 0x020A;
+    let button = |index: usize, label: &'static str, down: bool| {
+        Some(MouseInput::Button { index, label, down })
+    };
+    match msg {
+        WM_LBUTTONDOWN => button(0, "LMB", true),
+        WM_LBUTTONUP => button(0, "LMB", false),
+        WM_RBUTTONDOWN => button(1, "RMB", true),
+        WM_RBUTTONUP => button(1, "RMB", false),
+        WM_MBUTTONDOWN => button(2, "MMB", true),
+        WM_MBUTTONUP => button(2, "MMB", false),
+        WM_MOUSEWHEEL if wheel_delta > 0 => Some(MouseInput::Wheel { label: "WHEEL UP" }),
+        WM_MOUSEWHEEL if wheel_delta < 0 => Some(MouseInput::Wheel { label: "WHEEL DOWN" }),
+        _ => None,
+    }
+}
+
 /// Maps a Windows virtual key code to a short key label.
 pub fn key_label(vk: u32) -> Option<&'static str> {
     const LETTERS: [&str; 26] = [
@@ -536,9 +575,8 @@ mod win {
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, GetMessageW, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
         UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE,
-        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
-        WM_SYSKEYUP,
+        WH_KEYBOARD_LL, WH_MOUSE_LL, MSLLHOOKSTRUCT, WM_KEYDOWN, WM_KEYUP, WM_MOUSEWHEEL,
+        WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
     struct HookState {
@@ -631,36 +669,51 @@ mod win {
     unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 {
             let msg = wparam.0 as u32;
-            let button = match msg {
-                WM_LBUTTONDOWN | WM_LBUTTONUP => Some((0usize, "LMB")),
-                WM_RBUTTONDOWN | WM_RBUTTONUP => Some((1usize, "RMB")),
-                WM_MBUTTONDOWN | WM_MBUTTONUP => Some((2usize, "MMB")),
-                _ => None,
+            let wheel_delta = if msg == WM_MOUSEWHEEL && lparam.0 != 0 {
+                let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                ((info.mouseData >> 16) as u16) as i16
+            } else {
+                0
             };
-            if let Some((idx, label)) = button {
-                let down = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
-                let mut fresh = false;
-                HOOK_STATE.with(|cell| {
-                    if let Ok(mut guard) = cell.try_borrow_mut() {
-                        if let Some(st) = guard.as_mut() {
-                            if st.record_input {
-                                if down {
-                                    if !st.held_mouse[idx] {
-                                        st.held_mouse[idx] = true;
-                                        fresh = true;
+            if let Some(action) = decode_mouse_message(msg, wheel_delta) {
+                match action {
+                    MouseInput::Button { index, label, down } => {
+                        let mut fresh = false;
+                        HOOK_STATE.with(|cell| {
+                            if let Ok(mut guard) = cell.try_borrow_mut() {
+                                if let Some(st) = guard.as_mut() {
+                                    if st.record_input {
+                                        if down {
+                                            if !st.held_mouse[index] {
+                                                st.held_mouse[index] = true;
+                                                fresh = true;
+                                            }
+                                        } else {
+                                            st.held_mouse[index] = false;
+                                        }
                                     }
-                                } else {
-                                    st.held_mouse[idx] = false;
                                 }
                             }
+                        });
+                        if fresh {
+                            push_event(label, EventKind::Mouse);
                         }
                     }
-                });
-                if fresh {
-                    push_event(label, EventKind::Mouse);
+                    MouseInput::Wheel { label } => {
+                        let mut record = false;
+                        HOOK_STATE.with(|cell| {
+                            if let Ok(guard) = cell.try_borrow() {
+                                if let Some(st) = guard.as_ref() {
+                                    record = st.record_input;
+                                }
+                            }
+                        });
+                        if record {
+                            push_event(label, EventKind::Mouse);
+                        }
+                    }
                 }
             }
-            let _ = lparam;
         }
         CallNextHookEx(HHOOK(std::ptr::null_mut()), code, wparam, lparam)
     }
@@ -955,5 +1008,58 @@ mod tests {
     fn status_text_is_on_or_off() {
         assert_eq!(status_text(false), "Input overlay: off");
         assert_eq!(status_text(true), "Input overlay: on");
+    }
+
+    #[test]
+    fn mouse_messages_cover_buttons_and_wheel() {
+        let btn = |index, label, down| Some(MouseInput::Button { index, label, down });
+        assert_eq!(decode_mouse_message(0x0201, 0), btn(0, "LMB", true));
+        assert_eq!(decode_mouse_message(0x0202, 0), btn(0, "LMB", false));
+        assert_eq!(decode_mouse_message(0x0204, 0), btn(1, "RMB", true));
+        assert_eq!(decode_mouse_message(0x0205, 0), btn(1, "RMB", false));
+        assert_eq!(decode_mouse_message(0x0207, 0), btn(2, "MMB", true));
+        assert_eq!(decode_mouse_message(0x0208, 0), btn(2, "MMB", false));
+        assert_eq!(
+            decode_mouse_message(0x020A, 120),
+            Some(MouseInput::Wheel { label: "WHEEL UP" })
+        );
+        assert_eq!(
+            decode_mouse_message(0x020A, -120),
+            Some(MouseInput::Wheel { label: "WHEEL DOWN" })
+        );
+        assert_eq!(decode_mouse_message(0x020A, 0), None);
+        assert_eq!(decode_mouse_message(0x0200, 0), None);
+    }
+
+    #[test]
+    fn mmb_and_wheel_labels_are_visible_and_drawn() {
+        let now = Instant::now();
+        let mut events = VecDeque::new();
+        events.push_back(ev("MMB", EventKind::Mouse, 0, now));
+        events.push_back(ev("WHEEL UP", EventKind::Mouse, 0, now));
+        events.push_back(ev("WHEEL DOWN", EventKind::Mouse, 0, now));
+        let shown = visible_events(&events, now, false, true);
+        assert_eq!(
+            shown.iter().map(|e| e.label).collect::<Vec<_>>(),
+            vec!["MMB", "WHEEL UP", "WHEEL DOWN"]
+        );
+        let fw = 640u32;
+        let fh = 360u32;
+        let boxes = layout_boxes(&shown, fw, fh, "medium", "bottom_right");
+        assert_eq!(boxes.len(), 3);
+        let mut frame = vec![100u8; (fw * fh * 3 / 2) as usize];
+        assert!(draw_boxes(&mut frame, fw, fh, &boxes));
+        for b in &boxes {
+            let mut bright = 0;
+            for y in b.y..b.y + b.h {
+                for x in b.x..b.x + b.w {
+                    if frame[(y * fw + x) as usize] > 200 {
+                        bright += 1;
+                    }
+                }
+            }
+            assert!(bright > 0, "label '{}' must draw text pixels", b.label);
+            assert!(b.x + b.w <= fw && b.y + b.h <= fh);
+        }
     }
 }

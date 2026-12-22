@@ -661,7 +661,7 @@ impl VideoEncoder {
     /// Queries all pending MFT events (asynchronous only).
     fn poll_events(&mut self, outputs: &mut Vec<RawEncodedVideo>) -> Result<usize> {
         let mut handled = 0usize;
-        for _ in 0..64 {
+        for _ in 0..100_000 {
             let Some(events) = self.events.as_ref() else {
                 break;
             };
@@ -684,13 +684,17 @@ impl VideoEncoder {
             if ev_type == METransformNeedInput.0 as u32 {
                 self.need_input = self.need_input.saturating_add(1);
             } else if ev_type == METransformHaveOutput.0 as u32 {
-                match self.process_one_output()? {
-                    OutputStep::Sample { data, pts, duration } => {
-                        self.handle_output_data(data, pts, duration, outputs)?
-                    }
-                    OutputStep::NeedMoreInput => {}
-                    OutputStep::StreamChanged => {
-                        self.renegotiate_output()?;
+                // An async MFT may queue more than one output sample behind one
+                // event. Drain ProcessOutput until the MFT needs more input.
+                loop {
+                    match self.process_one_output()? {
+                        OutputStep::Sample { data, pts, duration } => {
+                            self.handle_output_data(data, pts, duration, outputs)?
+                        }
+                        OutputStep::NeedMoreInput => break,
+                        OutputStep::StreamChanged => {
+                            self.renegotiate_output()?;
+                        }
                     }
                 }
             } else if ev_type == METransformDrainComplete.0 as u32 {
@@ -788,7 +792,24 @@ impl VideoEncoder {
         }
     }
 
-    /// Drains remaining packets at the end of a file encode.
+    /// Processes output samples without waiting for another event. Safe for
+    /// sync and async MFTs; stops when the MFT needs more input.
+    fn drain_available_outputs(&mut self, outputs: &mut Vec<RawEncodedVideo>) -> Result<()> {
+        loop {
+            match self.process_one_output()? {
+                OutputStep::Sample { data, pts, duration } => {
+                    self.handle_output_data(data, pts, duration, outputs)?;
+                }
+                OutputStep::NeedMoreInput => break,
+                OutputStep::StreamChanged => self.renegotiate_output()?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends end-of-stream, drains every remaining packet and reports an error
+    /// when the encoder does not finish the drain in time. A silent timeout
+    /// must never be treated as a successful export.
     pub fn finish_encoding(&mut self, outputs: &mut Vec<RawEncodedVideo>) -> Result<()> {
         unsafe {
             self.transform
@@ -797,26 +818,25 @@ impl VideoEncoder {
                 .ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
         }
         if !self.is_async {
-            loop {
-                match self.process_one_output()? {
-                    OutputStep::Sample { data, pts, duration } => {
-                        self.handle_output_data(data, pts, duration, outputs)?;
-                    }
-                    OutputStep::NeedMoreInput => break,
-                    OutputStep::StreamChanged => self.renegotiate_output()?,
-                }
-            }
-            return Ok(());
+            return self.drain_available_outputs(outputs);
         }
         self.drain_done = false;
         let start = std::time::Instant::now();
         while !self.drain_done {
             self.poll_events(outputs)?;
-            if start.elapsed() > Duration::from_secs(5) {
+            if self.drain_done {
                 break;
+            }
+            if start.elapsed() > Duration::from_secs(10) {
+                return Err(anyhow!(
+                    "encoder {} did not finish draining after end of stream",
+                    self.label
+                ));
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        // Process any output that is still inside the MFT without a queued event.
+        self.drain_available_outputs(outputs)?;
         self.poll_events(outputs)?;
         Ok(())
     }
@@ -858,27 +878,31 @@ impl Drop for VideoEncoder {
 // Video worker
 // ---------------------------------------------------------------------------
 
-/// Opens the first usable encoder (hardware first, software fallback) for a
-/// one-shot file encode in the clip editor. The caller must call
-/// `CoInitializeEx` and `MFStartup` on this thread.
-pub fn open_best_encoder(params: &VideoParams) -> Result<VideoEncoder> {
+/// Opens the next usable H.264 encoder after `*next_idx` (hardware first,
+/// software last). `Ok(None)` means no candidates are left. Open failures are
+/// logged and skipped so a file encode can fall back to the software encoder.
+pub fn open_next_encoder(
+    params: &VideoParams,
+    next_idx: &mut usize,
+) -> Result<Option<VideoEncoder>> {
     let candidates = enumerate_video_candidates(&params.encoder);
     if candidates.is_empty() {
         return Err(anyhow!("No H.264 encoder (Media Foundation) found."));
     }
-    let mut last_error = String::new();
-    for cand in &candidates {
+    while *next_idx < candidates.len() {
+        let cand = &candidates[*next_idx];
+        *next_idx += 1;
         match VideoEncoder::open(&cand.activate, &cand.name, cand.hardware, params) {
-            Ok(enc) => return Ok(enc),
+            Ok(enc) => return Ok(Some(enc)),
             Err(e) => {
-                last_error = format!("{}: {e:#}", cand.name);
-                log::warn(&format!("Editor: video encoder not usable: {last_error}"));
+                log::warn(&format!(
+                    "Editor: video encoder {} not usable: {e:#}",
+                    cand.name
+                ));
             }
         }
     }
-    Err(anyhow!(
-        "No video encoder can be started. Last error: {last_error}"
-    ))
+    Ok(None)
 }
 
 /// Starts the video encoder thread. `rx` delivers raw frames from the capture thread.

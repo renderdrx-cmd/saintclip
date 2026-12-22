@@ -183,37 +183,48 @@ impl Drop for Player {
     }
 }
 
-/// Decoded video frames for the clip editor.
-pub(crate) struct DecodedVideo {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) frames: Vec<(i64, Vec<u8>)>,
+/// Returns width, height and frame rate of the video stream. The frame rate
+/// comes from the source media type; 30 fps is the fallback when it is missing.
+pub(crate) fn video_stream_info(path: &Path) -> Result<(u32, u32, u32)> {
+    unsafe {
+        let (reader, _hw, _keep) = mf_reader::create_video_reader(path, false)?;
+        let (w, h) = mf_reader::video_dimensions(&reader)?;
+        let parse_rate = |mt: &windows::Win32::Media::MediaFoundation::IMFMediaType| -> Option<u32> {
+            let v = mt.GetUINT64(&windows::Win32::Media::MediaFoundation::MF_MT_FRAME_RATE).ok()?;
+            let num = (v >> 32) as u32;
+            let den = (v & 0xffff_ffff) as u32;
+            if num == 0 || den == 0 {
+                return None;
+            }
+            let fps = (num as f64 / den as f64).round() as u32;
+            (fps > 0).then_some(fps)
+        };
+        let fps = reader
+            .GetNativeMediaType(VIDEO_STREAM, 0)
+            .ok()
+            .and_then(|mt| parse_rate(&mt))
+            .or_else(|| reader.GetCurrentMediaType(VIDEO_STREAM).ok().and_then(|mt| parse_rate(&mt)))
+            .unwrap_or(30)
+            .clamp(15, 120);
+        Ok((w, h, fps))
+    }
 }
 
-/// Decodes all video frames of a file to BGRA (upper first) for the clip
-/// editor. Runs synchronously on the calling thread and starts/stops Media
-/// Foundation for the duration of the call.
-pub(crate) fn decode_video_all(path: &Path) -> Result<DecodedVideo> {
+/// Streams decoded video frames to `on_frame`. Returning `Ok(false)` from the
+/// callback stops decoding early. This keeps the editor export at one frame
+/// in memory instead of decoding the whole clip into a large buffer.
+pub(crate) fn stream_video_frames<F>(path: &Path, mut on_frame: F) -> Result<()>
+where
+    F: FnMut(i64, u32, u32, &[u8]) -> Result<bool>,
+{
     unsafe {
-        use windows::Win32::Media::MediaFoundation::{
-            MFShutdown, MFStartup, MFSTARTUP_FULL, MF_VERSION,
-        };
-        MFStartup(MF_VERSION, MFSTARTUP_FULL)
-            .map_err(|e| anyhow!("Media Foundation could not be started: {e}"))?;
-        let res = (|| -> Result<DecodedVideo> {
-            let (reader, _hw, _keep) = mf_reader::create_video_reader(path, false)?;
-            let (w, h) = mf_reader::video_dimensions(&reader)?;
-            let mut frames = Vec::new();
-            while let Some((ts, bgra)) = frame::read_video_frame(&reader, w, h)? {
-                frames.push((ts, bgra));
+        let (reader, _hw, _keep) = mf_reader::create_video_reader(path, false)?;
+        let (w, h) = mf_reader::video_dimensions(&reader)?;
+        while let Some((ts, bgra)) = frame::read_video_frame(&reader, w, h)? {
+            if !on_frame(ts, w, h, &bgra)? {
+                break;
             }
-            Ok(DecodedVideo {
-                width: w,
-                height: h,
-                frames,
-            })
-        })();
-        let _ = MFShutdown();
-        res
+        }
+        Ok(())
     }
 }
