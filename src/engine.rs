@@ -396,7 +396,13 @@ fn start_audio_state(
 ) -> AudioState {
     let stats = Arc::new(AudioStats::default());
     let (pcm_tx, pcm_rx) = sync_channel::<RawAudioBlock>(64);
-    let worker = spawn_audio_worker(pcm_rx, events, generation, config.audio_bitrate_bps());
+    let worker = spawn_audio_worker(
+        pcm_rx,
+        events,
+        generation,
+        config.audio_bitrate_bps(),
+        config.audio_channels(),
+    );
     let system_state;
     let microphone_state;
     let microphone_enabled;
@@ -1525,7 +1531,11 @@ fn run_engine(
                     || new.input_keys != config.input_keys
                     || new.input_mouse != config.input_mouse;
                 let audio_changed = new.microphone != config.microphone
-                    || new.audio_bitrate_kbps != config.audio_bitrate_kbps;
+                    || new.audio_bitrate_kbps != config.audio_bitrate_kbps
+                    || new.audio_mono != config.audio_mono
+                    || new.ptt_enabled != config.ptt_enabled
+                    || new.noise_suppression != config.noise_suppression;
+                let channels_changed = new.audio_mono != config.audio_mono;
                 let mode_changed = new.game_mode != config.game_mode
                     || new.game_detection != config.game_detection
                     || new.custom_games != config.custom_games;
@@ -1665,6 +1675,11 @@ fn run_engine(
                             });
                         }
                     }
+                }
+                if channels_changed {
+                    // Old bridge audio has the previous channel layout; drop it
+                    // so no clip mixes old stereo frames with a mono header.
+                    release_bridge(&mut fallback, BridgeRelease::Reset("audio channels changed"));
                 }
                 if audio_changed && !paused {
                     if let Some(a) = audio.take() {
@@ -1891,6 +1906,7 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
             video_samples: &video_samples,
             audio_samples: audio_opt,
             audio_bitrate_bps: config.audio_bitrate_bps(),
+            audio_channels: config.audio_channels(),
         })?;
         let save_dir = config.resolved_save_dir();
         let path = write_long_clip(&save_dir, &bytes, SystemTime::now())?;
@@ -2037,6 +2053,7 @@ fn handle_save(
             video_samples: &video_samples,
             audio_samples: audio_opt,
             audio_bitrate_bps: config.audio_bitrate_bps(),
+            audio_channels: config.audio_channels(),
         })?;
         let size = bytes.len();
         let video_count = video_samples.len();

@@ -1245,8 +1245,14 @@ fn mixer_thread(
     stop: Arc<AtomicBool>,
     volumes: Arc<VolumeControl>,
     stats: Arc<AudioStats>,
+    mono: bool,
+    noise_suppression: bool,
+    ptt_enabled: bool,
 ) {
     let mut sys_buf: VecDeque<f32> = VecDeque::with_capacity(OUT_RATE as usize * 2);
+    let mut noise = noise_suppression.then(|| crate::audio_fx::NoiseFilter::new(OUT_RATE));
+    let mut ptt_gate = ptt_enabled.then(|| crate::audio_fx::PttGate::new(OUT_RATE));
+    let channels = if mono { 1usize } else { 2usize };
     let mut mic_buf: VecDeque<f32> = VecDeque::new();
     let mut app_bufs: HashMap<String, VecDeque<f32>> = HashMap::new();
     let mut sys_end_pts: i64 = 0;
@@ -1302,16 +1308,49 @@ fn mixer_thread(
             let pts = end_pts.saturating_sub(BLOCK_100NS);
             let sys_vol = volumes.system();
             let mic_vol = volumes.microphone();
-            let mut pcm = Vec::with_capacity(BLOCK_FRAMES * 2);
+            let held = if ptt_enabled {
+                crate::audio_fx::ptt_held()
+            } else {
+                true
+            };
+            let mut pcm = Vec::with_capacity(BLOCK_FRAMES * channels);
             let mut sys_peak = 0f32;
             let mut mic_peak = 0f32;
-            for i in 0..BLOCK_FRAMES * 2 {
-                let s = sys[i] * sys_vol;
-                let m = mic[i] * mic_vol;
-                sys_peak = sys_peak.max(s.abs());
-                mic_peak = mic_peak.max(m.abs());
-                let v = (s + m).clamp(-1.0, 1.0);
-                pcm.push((v * 32767.0).round() as i16);
+            for frame in 0..BLOCK_FRAMES {
+                let i = frame * 2;
+                let mut ml = mic[i];
+                let mut mr = mic[i + 1];
+                if let Some(filter) = noise.as_mut() {
+                    let out = filter.process([ml, mr]);
+                    ml = out[0];
+                    mr = out[1];
+                }
+                if let Some(gate) = ptt_gate.as_mut() {
+                    let gain = gate.process(held);
+                    ml *= gain;
+                    mr *= gain;
+                }
+                let s_l = sys[i] * sys_vol;
+                let s_r = sys[i + 1] * sys_vol;
+                let m_l = ml * mic_vol;
+                let m_r = mr * mic_vol;
+                sys_peak = sys_peak.max(s_l.abs()).max(s_r.abs());
+                mic_peak = mic_peak.max(m_l.abs()).max(m_r.abs());
+                if mono {
+                    let v = crate::audio_fx::mix_sample(
+                        [sys[i], sys[i + 1]],
+                        [ml, mr],
+                        sys_vol,
+                        mic_vol,
+                        true,
+                    )[0];
+                    pcm.push((v.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+                } else {
+                    let vl = (s_l + m_l).clamp(-1.0, 1.0);
+                    let vr = (s_r + m_r).clamp(-1.0, 1.0);
+                    pcm.push((vl * 32767.0).round() as i16);
+                    pcm.push((vr * 32767.0).round() as i16);
+                }
             }
             AudioStats::set_level(&stats.mic_level_bits, mic_peak);
             if pcm_tx
@@ -1418,6 +1457,19 @@ pub fn start_audio(
     stats: Arc<AudioStats>,
 ) -> Result<AudioPipeline> {
     volumes.set_app_volumes(&config.app_volumes);
+    if config.audio_mono || config.noise_suppression || config.ptt_enabled {
+        log::info(&format!(
+            "Audio extras: mono {}, noise suppression {}, push to talk {} ({}).",
+            if config.audio_mono { "on" } else { "off" },
+            if config.noise_suppression { "on" } else { "off" },
+            if config.ptt_enabled { "on" } else { "off" },
+            if config.ptt_enabled {
+                config.ptt_hotkey.as_str()
+            } else {
+                "-"
+            }
+        ));
+    }
 
     let mic_req = config.microphone.trim();
     let mic_enabled = !(mic_req.is_empty()
@@ -1598,13 +1650,27 @@ pub fn start_audio(
         let stop = stop.clone();
         let volumes = volumes.clone();
         let stats = stats.clone();
+        let mono = config.audio_mono;
+        let noise_suppression = config.noise_suppression;
+        let ptt_enabled = config.ptt_enabled;
         thread::Builder::new()
             .name("saintclip-audio-mixer".into())
             .spawn(move || {
                 log::guard_worker(
                     "saintclip-audio-mixer",
                     |_| {},
-                    || mixer_thread(mix_rx, pcm_tx, stop, volumes, stats),
+                    || {
+                        mixer_thread(
+                            mix_rx,
+                            pcm_tx,
+                            stop,
+                            volumes,
+                            stats,
+                            mono,
+                            noise_suppression,
+                            ptt_enabled,
+                        )
+                    },
                 );
             })
             .context("audio mixer thread could not be started")?

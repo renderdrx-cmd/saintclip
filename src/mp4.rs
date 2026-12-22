@@ -14,6 +14,8 @@ pub const AUDIO_TIMESCALE: u32 = 48_000;
 pub const AAC_SAMPLES_PER_FRAME: u32 = 1024;
 /// AudioSpecificConfig for AAC-LC, 48 kHz, stereo: 00010 0011 0010 000.
 pub const AAC_LC_48K_STEREO_ASC: [u8; 2] = [0x11, 0x90];
+/// AudioSpecificConfig for AAC-LC, 48 kHz, mono: 00010 0011 0001 000.
+pub const AAC_LC_48K_MONO_ASC: [u8; 2] = [0x11, 0x88];
 
 /// Result of an Annex B/AVCC normalization of a video packet.
 #[derive(Debug, Clone, Default)]

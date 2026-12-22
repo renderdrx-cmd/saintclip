@@ -1256,6 +1256,33 @@ fn build_recording(b: &mut Builder, app: &super::App) {
         b.text("Speak into the microphone: the bar should move.");
     }
 
+    // ---------------- Audio extras ----------------
+    b.divider();
+    b.sub(
+        "Audio extras",
+        "Mono output, push-to-talk and microphone noise suppression",
+    );
+    b.toggle("Mono", c.audio_mono, Act::SetKey("audio_mono", None));
+    b.dim_text("Writes one audio channel: PC sound and microphone mixed to the center.");
+    b.toggle(
+        "Push to talk",
+        c.ptt_enabled,
+        Act::SetKey("ptt_enabled", None),
+    );
+    b.hotkey(
+        "Push to talk key",
+        &c.ptt_hotkey,
+        app.hotkey_target == Some(HotkeyTarget::Ptt),
+        HotkeyTarget::Ptt,
+    );
+    b.dim_text("Single key, default V. Microphone is mixed in only while the key is held; PC sound plays always. Works only while recording.");
+    b.toggle(
+        "Noise suppression",
+        c.noise_suppression,
+        Act::SetKey("noise_suppression", None),
+    );
+    b.dim_text("Soft gate and high-pass filter on the microphone before mixing; no ML model.");
+
     // ---------------- Voice clipping ----------------
     b.divider();
     b.sub(

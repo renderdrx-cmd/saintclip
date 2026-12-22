@@ -225,6 +225,14 @@ pub struct Config {
     pub microphone_volume: f32,
     /// AAC-Bitrate in kbit/s (64..320).
     pub audio_bitrate_kbps: u32,
+    /// Write the clip audio as one mono channel (default off).
+    pub audio_mono: bool,
+    /// Mix the microphone only while the push-to-talk key is held (default off).
+    pub ptt_enabled: bool,
+    /// Single key for push to talk (default "V").
+    pub ptt_hotkey: String,
+    /// Soft gate and high-pass filter on the microphone (default off).
+    pub noise_suppression: bool,
     /// RAM-Limit fuer die Ringpuffer (Video + Audio) in MB (64..1024).
     pub buffer_mb: u32,
     /// Monitor: -2 = Hauptmonitor (Standard), -1 = alle Monitore nebeneinander,
@@ -315,6 +323,10 @@ impl Default for Config {
             system_volume: 1.0,
             microphone_volume: 1.0,
             audio_bitrate_kbps: DEFAULT_AUDIO_BITRATE_KBPS,
+            audio_mono: false,
+            ptt_enabled: false,
+            ptt_hotkey: "V".to_string(),
+            noise_suppression: false,
             buffer_mb: DEFAULT_BUFFER_MB,
             monitor: -2,
             toast: true,
@@ -494,6 +506,7 @@ impl Config {
         self.audio_bitrate_kbps = self
             .audio_bitrate_kbps
             .clamp(MIN_AUDIO_BITRATE_KBPS, MAX_AUDIO_BITRATE_KBPS);
+        self.ptt_hotkey = normalize_ptt_key(&self.ptt_hotkey);
         self.buffer_mb = self.buffer_mb.clamp(MIN_BUFFER_MB, MAX_BUFFER_MB);
         if self.monitor > 15 || self.monitor < -2 {
             self.monitor = -2;
@@ -728,6 +741,12 @@ impl Config {
         self.audio_bitrate_kbps * 1000
     }
 
+    /// Number of audio channels written to clips: 1 for mono, 2 for stereo.
+    pub fn audio_channels(&self) -> u16 {
+        if self.audio_mono { 1 } else { 2 }
+    }
+
+
     pub fn hotkey_combo(&self) -> Hotkey {
         parse_hotkey_combo(&self.hotkey).unwrap_or(Hotkey {
             modifiers: 0,
@@ -909,6 +928,9 @@ pub fn key_name(vk: u32) -> String {
     if (0x70..=0x7B).contains(&vk) {
         return format!("F{}", vk - 0x70 + 1);
     }
+    if vk == 0x14 {
+        return "CapsLock".to_string();
+    }
     if (0x41..=0x5A).contains(&vk) {
         return ((vk as u8) as char).to_string();
     }
@@ -952,8 +974,40 @@ fn key_vk(token: &str) -> Option<u32> {
         "END" | "ENDE" => Some(0x23),
         "PAGEUP" | "BILD" => Some(0x21),
         "PAGEDOWN" | "BILDUNTEN" => Some(0x22),
+        "CAPSLOCK" | "CAPS" | "FESTSTELLTASTE" => Some(0x14),
         _ => None,
     }
+}
+
+/// Parses the push-to-talk key: a single key without modifiers (letters,
+/// digits, F1..F12, special keys, CapsLock). Returns None for anything else.
+pub fn parse_ptt_key(name: &str) -> Option<u32> {
+    let token = name.trim();
+    if token.is_empty() || token.contains('+') {
+        return None;
+    }
+    key_vk(token)
+}
+
+/// Canonical display name for a push-to-talk key, or the default "V".
+pub fn normalize_ptt_key(value: &str) -> String {
+    match parse_ptt_key(value) {
+        Some(vk) => key_name(vk),
+        None => "V".to_string(),
+    }
+}
+
+/// Maps a captured virtual key code to a push-to-talk key. Modifiers are not
+/// allowed as push-to-talk keys.
+pub fn ptt_key_from_vk(vk: u32) -> Option<u32> {
+    let supported = (0x70..=0x7B).contains(&vk)
+        || (0x41..=0x5A).contains(&vk)
+        || (0x30..=0x39).contains(&vk)
+        || matches!(
+            vk,
+            0x14 | 0x20 | 0x2C | 0x13 | 0x91 | 0x2D | 0x2E | 0x24 | 0x23 | 0x21 | 0x22
+        );
+    supported.then_some(vk)
 }
 
 /// Baut einen Hotkey aus Modifikator-Bits und virtuellem Tastencode (fuer die
@@ -1022,6 +1076,12 @@ mod tests {
         assert_eq!(c.active_profile, "custom");
         assert_eq!(c.encoder, "auto");
         assert_eq!(c.audio_bitrate_kbps, 192);
+        assert!(!c.audio_mono);
+        assert!(!c.ptt_enabled);
+        assert_eq!(c.ptt_hotkey, "V");
+        assert!(!c.noise_suppression);
+        assert_eq!(c.audio_channels(), 2);
+        assert_eq!(parse_ptt_key(&c.ptt_hotkey), Some(0x56));
         assert_eq!(c.buffer_mb, 256);
         assert_eq!(c.monitor, -2);
         assert_eq!(c.microphone, "default");
@@ -1246,13 +1306,27 @@ mod tests {
         c.microphone = "  ".into();
         c.toast_position = "Mitte".into();
         c.hotkey = "ctrl+shift+f8".into();
+        c.ptt_hotkey = "  v ".into();
         c.sanitize();
+        assert_eq!(c.ptt_hotkey, "V");
         assert_eq!(c.audio_bitrate_kbps, MAX_AUDIO_BITRATE_KBPS);
         assert_eq!(c.buffer_mb, MIN_BUFFER_MB);
         assert_eq!(c.monitor, -2);
         assert_eq!(c.microphone, "default");
         assert_eq!(c.toast_position, "bottom_right");
         assert_eq!(c.hotkey, "Ctrl+Shift+F8");
+        assert_eq!(normalize_ptt_key("capslock"), "CapsLock");
+        assert_eq!(normalize_ptt_key("f5"), "F5");
+        assert_eq!(normalize_ptt_key("ctrl+v"), "V");
+        assert_eq!(normalize_ptt_key(""), "V");
+        assert_eq!(normalize_ptt_key("Mouse1"), "V");
+        assert_eq!(parse_ptt_key("CapsLock"), Some(0x14));
+        assert_eq!(ptt_key_from_vk(0x56), Some(0x56));
+        assert_eq!(ptt_key_from_vk(0x14), Some(0x14));
+        assert_eq!(ptt_key_from_vk(0x10), None);
+        let mut mono = Config::default();
+        mono.audio_mono = true;
+        assert_eq!(mono.audio_channels(), 1);
     }
 
     #[test]

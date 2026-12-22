@@ -545,6 +545,11 @@ mod win {
         shared: SharedInput,
         held_keys: [bool; 256],
         held_mouse: [bool; 3],
+        /// Only record overlay events while the input overlay is actually active.
+        record_input: bool,
+        /// Virtual key code of the push-to-talk key, if enabled.
+        ptt_vk: Option<u32>,
+        ptt_down: bool,
     }
 
     thread_local! {
@@ -576,33 +581,48 @@ mod win {
             let msg = wparam.0 as u32;
             let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
             let vk = kb.vkCode.min(255) as usize;
-            if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+            let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+            if down || up {
                 let mut fresh = false;
                 let mut label = None;
+                let mut ptt_change: Option<bool> = None;
                 HOOK_STATE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(st) = guard.as_mut() {
-                            if !st.held_keys[vk] {
-                                st.held_keys[vk] = true;
-                                fresh = true;
-                                label = key_label(kb.vkCode);
+                            // Push to talk: only observe the configured key, set
+                            // one held flag and never log or store the key.
+                            if st.ptt_vk == Some(kb.vkCode) {
+                                if down && !st.ptt_down {
+                                    st.ptt_down = true;
+                                    ptt_change = Some(true);
+                                } else if up && st.ptt_down {
+                                    st.ptt_down = false;
+                                    ptt_change = Some(false);
+                                }
+                            }
+                            if st.record_input {
+                                if down {
+                                    if !st.held_keys[vk] {
+                                        st.held_keys[vk] = true;
+                                        fresh = true;
+                                        label = key_label(kb.vkCode);
+                                    }
+                                } else {
+                                    st.held_keys[vk] = false;
+                                }
                             }
                         }
                     }
                 });
+                if let Some(held) = ptt_change {
+                    crate::audio_fx::set_ptt_held(held);
+                }
                 if fresh {
                     if let Some(label) = label {
                         push_event(label, EventKind::Key);
                     }
                 }
-            } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
-                HOOK_STATE.with(|cell| {
-                    if let Ok(mut guard) = cell.try_borrow_mut() {
-                        if let Some(st) = guard.as_mut() {
-                            st.held_keys[vk] = false;
-                        }
-                    }
-                });
             }
         }
         CallNextHookEx(HHOOK(std::ptr::null_mut()), code, wparam, lparam)
@@ -623,13 +643,15 @@ mod win {
                 HOOK_STATE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(st) = guard.as_mut() {
-                            if down {
-                                if !st.held_mouse[idx] {
-                                    st.held_mouse[idx] = true;
-                                    fresh = true;
+                            if st.record_input {
+                                if down {
+                                    if !st.held_mouse[idx] {
+                                        st.held_mouse[idx] = true;
+                                        fresh = true;
+                                    }
+                                } else {
+                                    st.held_mouse[idx] = false;
                                 }
-                            } else {
-                                st.held_mouse[idx] = false;
                             }
                         }
                     }
@@ -643,7 +665,12 @@ mod win {
         CallNextHookEx(HHOOK(std::ptr::null_mut()), code, wparam, lparam)
     }
 
-    fn hook_thread(ready: std::sync::mpsc::Sender<Result<u32>>) {
+    fn hook_thread(
+        ready: std::sync::mpsc::Sender<Result<u32>>,
+        record_input: bool,
+        ptt_vk: Option<u32>,
+    ) {
+        crate::audio_fx::set_ptt_held(false);
         let shared = shared_state();
         if let Ok(mut state) = shared.lock() {
             state.clear();
@@ -653,6 +680,9 @@ mod win {
                 shared: shared.clone(),
                 held_keys: [false; 256],
                 held_mouse: [false; 3],
+                record_input,
+                ptt_vk,
+                ptt_down: false,
             });
         });
         unsafe {
@@ -688,6 +718,7 @@ mod win {
         HOOK_STATE.with(|cell| {
             *cell.borrow_mut() = None;
         });
+        crate::audio_fx::set_ptt_held(false);
         clear_shared();
     }
 
@@ -697,11 +728,14 @@ mod win {
     }
 
     impl InputOverlayWorker {
-        pub fn start() -> Result<Self> {
+        /// Starts the low-level hooks. `record_input` enables overlay events;
+        /// `ptt_vk` enables the push-to-talk held flag for that key. Either can
+        /// be off while the other is on.
+        pub fn start(record_input: bool, ptt_vk: Option<u32>) -> Result<Self> {
             let (tx, rx) = channel::<Result<u32>>();
             let join = thread::Builder::new()
                 .name("saintclip-input".into())
-                .spawn(move || hook_thread(tx))
+                .spawn(move || hook_thread(tx, record_input, ptt_vk))
                 .map_err(|e| anyhow!("input hook thread could not be started: {e}"))?;
             match rx.recv() {
                 Ok(Ok(thread_id)) => Ok(Self {
@@ -731,6 +765,7 @@ mod win {
             if let Some(join) = self.join.take() {
                 let _ = join.join();
             }
+            crate::audio_fx::set_ptt_held(false);
             clear_shared();
         }
     }

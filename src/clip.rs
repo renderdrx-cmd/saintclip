@@ -2,7 +2,10 @@
 //! file and save it. Nothing is re-encoded here.
 
 use crate::buffer::EncodedSample;
-use crate::mp4::{build_mp4, Mp4AudioInput, Mp4VideoInput, AAC_LC_48K_STEREO_ASC, AAC_SAMPLES_PER_FRAME};
+use crate::mp4::{
+    build_mp4, Mp4AudioInput, Mp4VideoInput, AAC_LC_48K_MONO_ASC, AAC_LC_48K_STEREO_ASC,
+    AAC_SAMPLES_PER_FRAME,
+};
 use crate::util::file_timestamp;
 use anyhow::{Context, Result};
 use std::fs;
@@ -20,6 +23,8 @@ pub struct ClipInput<'a> {
     pub video_samples: &'a [EncodedSample],
     pub audio_samples: Option<&'a [EncodedSample]>,
     pub audio_bitrate_bps: u32,
+    /// 1 = mono, 2 = stereo (must match the encoded AAC frames).
+    pub audio_channels: u16,
 }
 
 /// Builds the MP4 bytes for a clip (no re-encode).
@@ -35,12 +40,19 @@ pub fn assemble_clip(input: &ClipInput<'_>) -> Result<Vec<u8>> {
     let audio = input
         .audio_samples
         .filter(|s| !s.is_empty())
-        .map(|samples| Mp4AudioInput {
-            sample_rate: 48_000,
-            channels: 2,
-            asc: AAC_LC_48K_STEREO_ASC.to_vec(),
-            bitrate_bps: input.audio_bitrate_bps.max(64_000),
-            samples: samples.to_vec(),
+        .map(|samples| {
+            let mono = input.audio_channels == 1;
+            Mp4AudioInput {
+                sample_rate: 48_000,
+                channels: if mono { 1 } else { 2 },
+                asc: if mono {
+                    AAC_LC_48K_MONO_ASC.to_vec()
+                } else {
+                    AAC_LC_48K_STEREO_ASC.to_vec()
+                },
+                bitrate_bps: input.audio_bitrate_bps.max(64_000),
+                samples: samples.to_vec(),
+            }
         });
     build_mp4(&video, audio.as_ref())
 }
@@ -139,6 +151,7 @@ mod tests {
             video_samples: &video,
             audio_samples: Some(&audio),
             audio_bitrate_bps: 160_000,
+            audio_channels: 2,
         })
         .unwrap();
         assert_eq!(&bytes[4..8], b"ftyp");

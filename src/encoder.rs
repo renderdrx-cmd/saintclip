@@ -7,7 +7,7 @@
 //! encoder (Microsoft H264 Video Encoder MFT).
 //!
 //! Audio: AAC-LC (Microsoft AAC Audio Encoder MFT), input PCM 16 bit,
-//! 48 kHz, stereo, 1024 samples per packet.
+//! 48 kHz, mono or stereo, 1024 samples per packet.
 
 use crate::buffer::EncodedSample;
 use crate::engine::EngineEvent;
@@ -26,7 +26,6 @@ use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize,
 
 const AAC_FRAME_SAMPLES: usize = 1024;
 const AAC_SAMPLE_RATE: u32 = 48_000;
-const AAC_CHANNELS: u16 = 2;
 const AAC_FRAME_DURATION_100NS: i64 = 213_333;
 
 /// Media Foundation sample that can safely be passed to the encoder thread
@@ -46,7 +45,7 @@ pub struct RawVideoFrame {
     pub black: bool,
 }
 
-/// Raw audio from the mixer: PCM 16 bit, stereo, 48 kHz.
+/// Raw audio from the mixer: PCM 16 bit, 48 kHz, mono or stereo.
 pub struct RawAudioBlock {
     pub pts: i64,
     pub pcm: Vec<i16>,
@@ -1142,7 +1141,8 @@ impl Drop for AacEncoder {
 }
 
 impl AacEncoder {
-    pub fn open(bitrate_bps: u32) -> Result<Self> {
+    pub fn open(bitrate_bps: u32, channels: u16) -> Result<Self> {
+        let channels = if channels == 1 { 1 } else { 2 };
         let input_info = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Audio,
             guidSubtype: MFAudioFormat_PCM,
@@ -1162,10 +1162,11 @@ impl AacEncoder {
         let mut last_err = String::from("no AAC encoder MFT found");
         for (i, act) in candidates.iter().enumerate() {
             let name = activate_name(act, &format!("AAC encoder {}", i + 1));
-            match Self::open_activate(act, &name, bitrate_bps) {
+            match Self::open_activate(act, &name, bitrate_bps, channels) {
                 Ok(enc) => {
                     log::info(&format!(
-                        "Audio encoder active: {name} (AAC-LC 48 kHz stereo, {} kbit/s)",
+                        "Audio encoder active: {name} (AAC-LC 48 kHz {}, {} kbit/s)",
+                        if channels == 1 { "mono" } else { "stereo" },
                         enc.bitrate_bps() / 1000
                     ));
                     return Ok(enc);
@@ -1187,7 +1188,10 @@ impl AacEncoder {
             out_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
             out_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)?;
             out_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels as u32)?;
-            out_type.SetUINT32(&MF_MT_AUDIO_CHANNEL_MASK, 0x3)?; // FL | FR
+            out_type.SetUINT32(
+                &MF_MT_AUDIO_CHANNEL_MASK,
+                if channels == 1 { 0x4 } else { 0x3 }, // mono center | stereo FL+FR
+            )?;
             // The Microsoft AAC encoder requires AVG_BYTES_PER_SECOND (bytes/s),
             // not AvgBitrate. If the attribute is missing, 0xC00D36E6 occurs.
             out_type.SetUINT32(
@@ -1200,28 +1204,43 @@ impl AacEncoder {
         Ok(out_type)
     }
 
-    fn open_activate(activate: &IMFActivate, name: &str, bitrate_bps: u32) -> Result<Self> {
+    fn open_activate(
+        activate: &IMFActivate,
+        name: &str,
+        bitrate_bps: u32,
+        channels: u16,
+    ) -> Result<Self> {
+        let channels = if channels == 1 { 1 } else { 2 };
         let transform: IMFTransform = unsafe { activate.ActivateObject()? };
         let mut guard = ActivateGuard::new(activate);
         let bitrate_bps = bitrate_bps.clamp(96_000, 256_000);
+        let block_align = channels as u32 * 2;
+        let channel_mask = if channels == 1 { 0x4 } else { 0x3 };
 
-        // 1. Set the PCM input first (16 bit, 48 kHz, stereo).
+        // 1. Set the PCM input first (16 bit, 48 kHz, mono or stereo).
         let in_type = unsafe { MFCreateMediaType()? };
         unsafe {
             in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
             in_type.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
             in_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AAC_SAMPLE_RATE)?;
-            in_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, AAC_CHANNELS as u32)?;
+            in_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels as u32)?;
             in_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-            in_type.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
-            in_type.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AAC_SAMPLE_RATE * 4)?;
-            in_type.SetUINT32(&MF_MT_AUDIO_CHANNEL_MASK, 0x3)?;
+            in_type.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, block_align)?;
+            in_type.SetUINT32(
+                &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                AAC_SAMPLE_RATE * block_align,
+            )?;
+            in_type.SetUINT32(&MF_MT_AUDIO_CHANNEL_MASK, channel_mask)?;
         }
-        unsafe { transform.SetInputType(0, &in_type, 0) }
-            .context("PCM input type (16 bit, 48 kHz, stereo) is not accepted")?;
+        unsafe { transform.SetInputType(0, &in_type, 0) }.with_context(|| {
+            format!(
+                "PCM input type (16 bit, 48 kHz, {}) is not accepted",
+                if channels == 1 { "mono" } else { "stereo" }
+            )
+        })?;
 
-        // 2. Test the preferred AAC output (AAC-LC, 48 kHz, stereo, raw frame).
-        let preferred = Self::build_output_type(AAC_SAMPLE_RATE, AAC_CHANNELS, bitrate_bps)?;
+        // 2. Test the preferred AAC output (AAC-LC, 48 kHz, raw frame).
+        let preferred = Self::build_output_type(AAC_SAMPLE_RATE, channels, bitrate_bps)?;
         let mut accepted = false;
         let mut last_err: Option<windows::core::Error> = None;
         match unsafe { transform.SetOutputType(0, &preferred, 0) } {
@@ -1247,8 +1266,8 @@ impl AacEncoder {
                 let rate = unsafe { candidate.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND) }.unwrap_or(0);
                 let ch = unsafe { candidate.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) }.unwrap_or(0);
                 let payload = unsafe { candidate.GetUINT32(&MF_MT_AAC_PAYLOAD_TYPE) }.unwrap_or(0);
-                // MP4 needs raw AAC frames; 48 kHz stereo is hard-wired.
-                if rate != AAC_SAMPLE_RATE || ch != AAC_CHANNELS as u32 || payload != 0 {
+                // MP4 needs raw AAC frames; 48 kHz and the chosen channel count.
+                if rate != AAC_SAMPLE_RATE || ch != channels as u32 || payload != 0 {
                     continue;
                 }
                 match unsafe { transform.SetOutputType(0, &candidate, 0) } {
@@ -1278,7 +1297,7 @@ impl AacEncoder {
         let ch = unsafe { current.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) }.unwrap_or(0);
         let payload = unsafe { current.GetUINT32(&MF_MT_AAC_PAYLOAD_TYPE) }.unwrap_or(0);
         let bytes_per_sec = unsafe { current.GetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND) }.unwrap_or(0);
-        if rate != AAC_SAMPLE_RATE || ch != AAC_CHANNELS as u32 {
+        if rate != AAC_SAMPLE_RATE || ch != channels as u32 {
             bail!("AAC encoder returns an unexpected format: {rate} Hz, {ch} channels");
         }
         if payload != 0 {
@@ -1455,6 +1474,7 @@ pub fn spawn_audio_worker(
     events: Sender<EngineEvent>,
     generation: u32,
     bitrate_bps: u32,
+    channels: u16,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("saintclip-audio-enc".into())
@@ -1468,7 +1488,7 @@ pub fn spawn_audio_worker(
                         message: format!("Audio encoder thread panicked: {msg}"),
                     });
                 },
-                || audio_worker_main(rx, events, generation, bitrate_bps),
+                || audio_worker_main(rx, events, generation, bitrate_bps, channels),
             );
         })
         .expect("audio encoder thread could not be started")
@@ -1479,11 +1499,13 @@ fn audio_worker_main(
     events: Sender<EngineEvent>,
     generation: u32,
     bitrate_bps: u32,
+    channels: u16,
 ) {
+            let channels = if channels == 1 { 1u16 } else { 2u16 };
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
-            let mut enc = match AacEncoder::open(bitrate_bps) {
+            let mut enc = match AacEncoder::open(bitrate_bps, channels) {
                 Ok(e) => e,
                 Err(e) => {
                     let _ = events.send(EngineEvent::AudioUnavailable {
@@ -1494,12 +1516,13 @@ fn audio_worker_main(
                     return;
                 }
             };
-            let mut pcm_bytes = Vec::with_capacity(AAC_FRAME_SAMPLES * 4);
+            let mut pcm_bytes =
+                Vec::with_capacity(AAC_FRAME_SAMPLES * channels as usize * 2);
             let mut peaks: VecDeque<(f32, f32)> = VecDeque::new();
             let mut encoded_frames: u64 = 0;
             let mut logged_first = false;
             'audio: while let Ok(block) = rx.recv() {
-                let expected = AAC_FRAME_SAMPLES * AAC_CHANNELS as usize;
+                let expected = AAC_FRAME_SAMPLES * channels as usize;
                 if block.pcm.len() != expected {
                     continue; // Mixer always delivers exactly 1024 frames.
                 }

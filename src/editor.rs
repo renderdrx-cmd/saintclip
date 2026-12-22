@@ -7,7 +7,8 @@
 //! hardware encoder and AAC encoder.
 
 use crate::mp4::{
-    build_mp4, Mp4AudioInput, Mp4VideoInput, AAC_LC_48K_STEREO_ASC, AAC_SAMPLES_PER_FRAME,
+    build_mp4, Mp4AudioInput, Mp4VideoInput, AAC_LC_48K_MONO_ASC, AAC_LC_48K_STEREO_ASC,
+    AAC_SAMPLES_PER_FRAME,
 };
 use crate::util::file_timestamp;
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -675,13 +676,23 @@ pub fn remux_trim(bytes: &[u8], start_us: i64, end_us: i64) -> Result<Vec<u8>> {
         "no keyframe at the trim start"
     );
 
-    // Audio: AAC-LC 48 kHz stereo only (otherwise the caller re-encodes).
+    // Audio: AAC-LC 48 kHz mono or stereo (otherwise the caller re-encodes).
     let mut a_input: Option<Mp4AudioInput> = None;
     if let Some(audio) = tracks.iter().find(|t| &t.handler == b"soun") {
-        if audio.channels == 2
-            && audio.sample_rate == 48_000
+        let layout = if audio.sample_rate == 48_000
+            && audio.channels == 2
             && (audio.asc == AAC_LC_48K_STEREO_ASC || audio.asc.is_empty())
         {
+            Some((2u16, AAC_LC_48K_STEREO_ASC.to_vec()))
+        } else if audio.sample_rate == 48_000
+            && audio.channels == 1
+            && (audio.asc == AAC_LC_48K_MONO_ASC || audio.asc.is_empty())
+        {
+            Some((1u16, AAC_LC_48K_MONO_ASC.to_vec()))
+        } else {
+            None
+        };
+        if let Some((channels, asc)) = layout {
             let a_pts = track_pts_us(audio);
             let frame_us = (AAC_SAMPLES_PER_FRAME as i64 * 1_000_000) / 48_000;
             let mut a_samples = Vec::new();
@@ -706,8 +717,8 @@ pub fn remux_trim(bytes: &[u8], start_us: i64, end_us: i64) -> Result<Vec<u8>> {
             if !a_samples.is_empty() {
                 a_input = Some(Mp4AudioInput {
                     sample_rate: 48_000,
-                    channels: 2,
-                    asc: AAC_LC_48K_STEREO_ASC.to_vec(),
+                    channels,
+                    asc,
                     bitrate_bps: 192_000,
                     samples: a_samples,
                 });
@@ -1399,7 +1410,7 @@ mod encode_worker {
                     if rem != 0 {
                         padded.resize(padded.len() + (frame_bytes - rem), 0);
                     }
-                    let mut aac = AacEncoder::open(req.audio_bitrate_bps.max(64_000))?;
+                    let mut aac = AacEncoder::open(req.audio_bitrate_bps.max(64_000), 2)?;
                     let mut a_samples: Vec<EncodedSample> = Vec::new();
                     let mut pts = 0i64;
                     for block in padded.chunks_exact(frame_bytes) {

@@ -8,6 +8,7 @@
 #![windows_subsystem = "windows"]
 
 mod audio;
+mod audio_fx;
 mod autostart;
 mod autotag;
 mod autotune;

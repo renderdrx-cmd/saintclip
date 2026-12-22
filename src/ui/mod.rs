@@ -140,6 +140,7 @@ pub enum HotkeyTarget {
     Long,
     Bookmark,
     GameToggle,
+    Ptt,
 }
 
 impl HotkeyTarget {
@@ -151,6 +152,7 @@ impl HotkeyTarget {
             HotkeyTarget::Long => "Long recording".to_string(),
             HotkeyTarget::Bookmark => "Bookmark".to_string(),
             HotkeyTarget::GameToggle => "Recording toggle".to_string(),
+            HotkeyTarget::Ptt => "Push to talk".to_string(),
         }
     }
 }
@@ -395,6 +397,8 @@ pub struct App {
     voice_start_error: Option<String>,
     input_overlay: Option<input::InputOverlayWorker>,
     input_overlay_failed: bool,
+    /// Active hook parameters: (input overlay recording, push-to-talk VK).
+    input_hook_params: Option<(bool, Option<u32>)>,
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -446,6 +450,7 @@ fn hotkey_target_id(target: HotkeyTarget) -> Option<i32> {
         HotkeyTarget::Long => Some(HKID_LONG),
         HotkeyTarget::Bookmark => Some(HKID_BOOKMARK),
         HotkeyTarget::GameToggle => Some(HKID_GAME_TOGGLE),
+        HotkeyTarget::Ptt => None,
     }
 }
 
@@ -458,6 +463,10 @@ fn configured_hotkey(cfg: &Config, target: HotkeyTarget) -> Option<Hotkey> {
         HotkeyTarget::Long => cfg.long_hotkey.as_str(),
         HotkeyTarget::Bookmark => cfg.bookmark_hotkey.as_str(),
         HotkeyTarget::GameToggle => cfg.game_toggle_hotkey.as_str(),
+        HotkeyTarget::Ptt => {
+            return crate::config::parse_ptt_key(cfg.ptt_hotkey.as_str())
+                .map(|vk| Hotkey { modifiers: 0, vk });
+        }
     };
     parse_hotkey_combo(key)
 }
@@ -1739,6 +1748,7 @@ impl App {
             HotkeyTarget::Long => cfg.long_hotkey.clear(),
             HotkeyTarget::Bookmark => cfg.bookmark_hotkey.clear(),
             HotkeyTarget::GameToggle => cfg.game_toggle_hotkey.clear(),
+            HotkeyTarget::Ptt => cfg.ptt_hotkey.clear(),
         }
         cfg.sanitize();
         if let Some(id) = hotkey_target_id(target) {
@@ -1750,7 +1760,11 @@ impl App {
         self.sync_engine_config();
         self.notice = None;
         self.update_tray_tip();
-        log::info(&format!("Hotkey cleared for {}.", target.label()));
+        if matches!(target, HotkeyTarget::Ptt) {
+            log::info("Push to talk key reset to default (V).");
+        } else {
+            log::info(&format!("Hotkey cleared for {}.", target.label()));
+        }
         self.invalidate();
     }
 
@@ -1774,8 +1788,30 @@ impl App {
             HotkeyTarget::Long => cfg.long_hotkey = display.clone(),
             HotkeyTarget::Bookmark => cfg.bookmark_hotkey = display.clone(),
             HotkeyTarget::GameToggle => cfg.game_toggle_hotkey = display.clone(),
+            HotkeyTarget::Ptt => cfg.ptt_hotkey = display.clone(),
         }
         cfg.sanitize();
+        if matches!(target, HotkeyTarget::Ptt) {
+            // Push to talk is a single key and must not collide with a clip,
+            // screenshot, bookmark or recording hotkey.
+            let conflict = desired_hotkeys(&cfg).iter().any(|(_, h)| {
+                h.vk == combo.vk && (h.modifiers == 0 || combo.modifiers == 0)
+            });
+            if conflict {
+                self.cancel_hotkey_capture();
+                self.set_notice(format!("Hotkey {} is already in use.", display));
+                return;
+            }
+            self.hotkey_target = None;
+            self.config = cfg;
+            self.save_config();
+            self.sync_engine_config();
+            self.notice = None;
+            self.update_tray_tip();
+            log::info(&format!("Push to talk key set to {}.", display));
+            self.invalidate();
+            return;
+        }
         let desired = desired_hotkeys(&cfg);
         if desired.iter().filter(|(_, h)| *h == combo).count() > 1 {
             self.cancel_hotkey_capture();
@@ -1827,6 +1863,12 @@ impl App {
                 return;
             }
             if is_modifier_vk(vk) {
+                return;
+            }
+            if self.hotkey_target == Some(HotkeyTarget::Ptt) {
+                if let Some(key_vk) = crate::config::ptt_key_from_vk(vk) {
+                    self.commit_hotkey(Hotkey { modifiers: 0, vk: key_vk });
+                }
                 return;
             }
             let mut modifiers = 0u32;
@@ -3385,6 +3427,9 @@ impl App {
                 self.apply_full(|c| c.webcam_overlay = on);
             }
             "webcam_mirror" => self.apply_full(|c| c.webcam_mirror = on),
+            "audio_mono" => self.apply_full(|c| c.audio_mono = on),
+            "ptt_enabled" => self.apply_full(|c| c.ptt_enabled = on),
+            "noise_suppression" => self.apply_full(|c| c.noise_suppression = on),
             "input_overlay" => self.apply_full(|c| c.input_overlay = on),
             "input_keys" => self.apply_full(|c| c.input_keys = on),
             "input_mouse" => self.apply_full(|c| c.input_mouse = on),
@@ -4769,26 +4814,45 @@ impl App {
     fn sync_input_overlay(&mut self) {
         let recording = self.last_status.long_recording
             || self.last_status.state == "Recording";
-        let active = self.config.input_overlay
+        let overlay_active = self.config.input_overlay
             && recording
             && self.view != View::Player
             && self.editor.is_none();
-        if active && self.input_overlay.is_none() && !self.input_overlay_failed {
-            match input::InputOverlayWorker::start() {
-                Ok(w) => {
-                    self.input_overlay = Some(w);
-                    log::info("Input overlay: hooks started.");
-                }
-                Err(e) => {
-                    self.input_overlay_failed = true;
-                    log::warn(&format!("Input overlay: hooks could not be installed: {e:#}"));
-                }
-            }
-        } else if !active {
-            self.input_overlay_failed = false;
+        let ptt_vk = if self.config.ptt_enabled {
+            crate::config::parse_ptt_key(&self.config.ptt_hotkey)
+        } else {
+            None
+        };
+        let ptt_active = recording && ptt_vk.is_some();
+        let desired = if overlay_active || ptt_active {
+            Some((overlay_active, if ptt_active { ptt_vk } else { None }))
+        } else {
+            None
+        };
+        if desired != self.input_hook_params {
             if let Some(w) = self.input_overlay.take() {
                 w.stop();
-                log::info("Input overlay: hooks stopped.");
+                log::info("Input hooks: stopped.");
+            }
+            self.input_hook_params = desired;
+            self.input_overlay_failed = false;
+        }
+        if self.input_overlay.is_none() && !self.input_overlay_failed {
+            if let Some((record_input, ptt_key)) = self.input_hook_params {
+                match input::InputOverlayWorker::start(record_input, ptt_key) {
+                    Ok(w) => {
+                        self.input_overlay = Some(w);
+                        log::info(&format!(
+                            "Input hooks: started (input overlay {}, push to talk {}).",
+                            if record_input { "on" } else { "off" },
+                            if ptt_key.is_some() { "on" } else { "off" }
+                        ));
+                    }
+                    Err(e) => {
+                        self.input_overlay_failed = true;
+                        log::warn(&format!("Input hooks could not be installed: {e:#}"));
+                    }
+                }
             }
         }
     }
@@ -5347,7 +5411,7 @@ impl App {
         }
         if let Some(w) = self.input_overlay.take() {
             w.stop();
-            log::info("Input overlay: hooks stopped.");
+            log::info("Input hooks: stopped.");
         }
         if let Some(engine) = self.engine.take() {
             log::info("Exit requested; waiting for capture threads ...");
@@ -5845,6 +5909,7 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         voice_start_error: None,
         input_overlay: None,
         input_overlay_failed: false,
+        input_hook_params: None,
     });
     app.refresh_shown();
     app.refresh_profiles();
