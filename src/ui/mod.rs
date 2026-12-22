@@ -9,6 +9,7 @@ use crate::audio::{list_audio_apps, list_microphones};
 use crate::autostart;
 use crate::autotune;
 use crate::capture::{self, MonitorInfo};
+use crate::discord;
 use crate::config::{
     hotkey_from_parts, parse_hotkey_combo, Config, ExtraHotkey, GameSetting, Hotkey,
     HK_MOD_ALT, HK_MOD_CONTROL, HK_MOD_SHIFT, HK_MOD_WIN, MAX_AUDIO_BITRATE_KBPS,
@@ -355,6 +356,10 @@ pub struct App {
     next_update_check: u32,
     pending_installer: Option<PathBuf>,
     install_tray: bool,
+    discord: Option<discord::DiscordPresence>,
+    discord_last: Option<(bool, Option<String>, bool)>,
+    discord_game: Option<String>,
+    discord_status_last: String,
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -3252,6 +3257,10 @@ impl App {
                 self.apply_full(|c| c.auto_install_updates = on);
                 self.run_update_actions();
             }
+            "discord_presence" => {
+                self.apply_full(|c| c.discord_presence = on);
+                self.sync_discord();
+            }
             "capture_cursor" => self.apply_full(|c| c.capture_cursor = on),
             "mic_test" => self.mic_test = on,
             "autostart" => {
@@ -4144,10 +4153,54 @@ impl App {
             && !self.update_job
     }
 
-    pub(crate) fn update_show_install(&self) -> bool {
+    pub(crate)     fn update_show_install(&self) -> bool {
         self.update_downloaded.is_some()
             && matches!(self.update_phase, update::UpdatePhase::Ready { .. })
             && !self.update_job
+    }
+
+    pub(crate) fn discord_status(&self) -> String {
+        let st = self
+            .discord
+            .as_ref()
+            .map(|d| d.status())
+            .unwrap_or(discord::DiscordStatus::Off);
+        discord::status_text(
+            discord::app_id_configured(),
+            self.config.discord_presence,
+            st,
+        )
+    }
+
+    /// Sends the current Discord presence state to the worker when it changed.
+    /// Game detection runs only when Discord presence is configured (once per
+    /// 5 s) and reuses the engine status game when available.
+    fn sync_discord(&mut self) {
+        if !discord::app_id_configured() {
+            return;
+        }
+        if self.tick % 25 == 0 && self.config.discord_presence {
+            self.discord_game = crate::game::detect().map(|g| g.name);
+        }
+        let game = self.last_status.game.clone().or_else(|| self.discord_game.clone());
+        let recording = self.last_status.long_recording
+            || matches!(
+                self.last_status.state.as_str(),
+                "Recording" | "Starting" | "Starting ..."
+            );
+        let enabled = self.config.discord_presence;
+        let key = (enabled, game.clone(), recording);
+        if self.discord_last.as_ref() != Some(&key) {
+            self.discord_last = Some(key);
+            if let Some(d) = &self.discord {
+                d.update(enabled, game, recording);
+            }
+        }
+        let text = self.discord_status();
+        if text != self.discord_status_last {
+            self.discord_status_last = text;
+            self.invalidate();
+        }
     }
 
     fn start_update_check(&mut self) {
@@ -4533,6 +4586,7 @@ impl App {
         if self.update_phase != before_update {
             changed = true;
         }
+        self.sync_discord();
         // Live mic level: repaint only while the mic meter is visible or the
         // mic test is on.
         if self.mic_test || self.view == View::Main {
@@ -4584,6 +4638,10 @@ impl App {
         self.player_frame = None;
         self.player_path = None;
         self.toast.take();
+        if let Some(d) = self.discord.take() {
+            log::info("Discord presence stopped.");
+            d.shutdown();
+        }
         if let Some(engine) = self.engine.take() {
             log::info("Exit requested; waiting for capture threads ...");
             engine.shutdown();
@@ -4972,6 +5030,11 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
     gallery::sort_clips(&mut clips, SortOrder::Newest);
     let library = Library::load();
 
+    let discord_presence = if discord::app_id_configured() {
+        Some(discord::DiscordPresence::start())
+    } else {
+        None
+    };
     let mut app = Box::new(App {
         hwnd: HWND::default(),
         engine: Some(engine),
@@ -5050,6 +5113,10 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         next_update_check: update::STARTUP_CHECK_TICKS,
         pending_installer: None,
         install_tray: false,
+        discord: discord_presence,
+        discord_last: None,
+        discord_game: None,
+        discord_status_last: "Discord: off".to_string(),
     });
     app.refresh_shown();
     app.refresh_profiles();

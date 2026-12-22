@@ -152,6 +152,8 @@ pub enum WKind {
     DimText,
     Divider,
     Toggle,
+    /// Toggle drawn dimmed/off and without an action (feature not configured).
+    ToggleDisabled,
     Segs(Vec<(&'static str, &'static str)>),
     Dropdown,
     Slider { frac: f32, enabled: bool },
@@ -836,6 +838,10 @@ impl<'a> Builder<'a> {
         );
     }
 
+    fn toggle_disabled(&mut self, label: &str) {
+        self.push(WKind::ToggleDisabled, label, "off", "off", None, 40.0);
+    }
+
     fn segs(&mut self, label: &str, options: Vec<(&'static str, &'static str)>, active: &str, key: &'static str) {
         let h = if label.is_empty() { 36.0 } else { 56.0 };
         self.push(WKind::Segs(options), label, "", active, Some(Act::SetKey(key, None)), h);
@@ -1284,6 +1290,18 @@ fn build_app(b: &mut Builder, app: &super::App) {
         b.button("Install update", true, Act::Button("install_update"));
     }
     b.text("Updates are installed only when idle (no long recording, player closed).");
+
+    b.sub("Discord", "Shows what you are doing in Discord (local pipe only)");
+    if crate::discord::app_id_configured() {
+        b.toggle(
+            "Show what I'm doing on Discord",
+            c.discord_presence,
+            Act::SetKey("discord_presence", None),
+        );
+    } else {
+        b.toggle_disabled("Show what I'm doing on Discord");
+    }
+    b.text(&app.discord_status());
 
     b.sub("Settings backup", "Save all settings to a file, or load them from one");
     b.text("The file contains profiles, hotkeys, paths, audio and every other setting.");

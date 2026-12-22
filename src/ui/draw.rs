@@ -1806,7 +1806,10 @@ impl Renderer {
         let r = wd.rect;
         let mouse = app.mouse;
         let px = move |v: f32| v * s;
-        let hover = r.contains(mouse.0, mouse.1) && sl_in_view(app, r);
+        let mut hover = r.contains(mouse.0, mouse.1) && sl_in_view(app, r);
+        if matches!(wd.kind, WKind::ToggleDisabled) {
+            hover = false;
+        }
         match &wd.kind {
             WKind::Sub => {
                 self.text(
@@ -1877,6 +1880,24 @@ impl Renderer {
                 let knob_c = if on { t.bg } else { t.secondary };
                 let kx = if on { tr.right() - px(11.0) } else { tr.x + px(11.0) };
                 self.fill_circle(kx, tr.y + tr.h * 0.5, 7.5 * s, knob_c, 1.0)?;
+            }
+            WKind::ToggleDisabled => {
+                self.text(
+                    &wd.label,
+                    Rect::new(r.x, r.y, r.w - px(56.0), r.h),
+                    13.0,
+                    DWRITE_FONT_WEIGHT_MEDIUM,
+                    t.dimmed,
+                    1.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                    true,
+                    s,
+                )?;
+                let tr = Rect::new(r.right() - px(46.0), r.y + (r.h - px(22.0)) * 0.5, px(42.0), px(22.0));
+                self.fill_round(tr, 11.0 * s, t.line, 1.0)?;
+                let kx = tr.x + px(11.0);
+                self.fill_circle(kx, tr.y + tr.h * 0.5, 7.5 * s, t.dimmed, 1.0)?;
             }
             WKind::Segs(options) => {
                 let (label_rect, seg_y) = if wd.label.is_empty() {

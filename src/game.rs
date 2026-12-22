@@ -13,7 +13,8 @@ use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE,
+    WS_EX_TOOLWINDOW,
 };
 
 /// Toolhelp32 directly from kernel32 (saves an extra windows feature).
@@ -310,6 +311,30 @@ pub fn capture_window_for_foreground_process() -> Option<HWND> {
             LPARAM(&mut search as *mut WindowSearch as isize),
         );
         search.best.map(|(hwnd, _)| hwnd)
+    }
+}
+
+/// Process name and window title of the foreground window (for the browser
+/// chess.com tag rule). Returns `None` when there is no foreground window.
+pub fn foreground_browser_window() -> Option<(String, String)> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let exe = exe_of_pid(pid)?;
+        let mut buf = [0u16; 512];
+        let n = GetWindowTextW(hwnd, &mut buf);
+        if n <= 0 {
+            return None;
+        }
+        let title = String::from_utf16_lossy(&buf[..n as usize]);
+        Some((exe, title))
     }
 }
 

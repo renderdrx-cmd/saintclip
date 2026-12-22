@@ -1287,7 +1287,7 @@ fn run_engine(
             EngineEvent::ScreenshotSaved { path } => {
                 log::info(&format!("Screenshot saved: {}", path.display()));
                 storage::enforce_limit(&config);
-                let game_at_save = detect_game_name();
+                let game_at_save = detect_auto_tag();
                 set_status(status, |s| {
                     s.last_clip = Some(path.clone());
                     s.clip_count = s.clip_count.saturating_add(1);
@@ -1350,7 +1350,7 @@ fn run_engine(
                                 marks: Vec::new(),
                                 video_gen: l_vg,
                                 audio_gen_id: l_ag,
-                                game: detect_game_name(),
+                                game: detect_auto_tag(),
                             });
                             long_control.activate();
                             if let Some(l) = long.as_mut() {
@@ -1758,9 +1758,23 @@ struct LongRec {
     game: Option<String>,
 }
 
-/// One cheap game detection at save time; same names as the game detection.
-fn detect_game_name() -> Option<String> {
-    crate::game::detect().map(|g| g.name)
+/// One cheap automatic tag detection at save time: a detected game wins
+/// (same names as the game detection); only when no game is detected and the
+/// foreground window is a browser with chess.com in the title, the tag is
+/// `chess.com`.
+fn detect_auto_tag() -> Option<String> {
+    // A browser in fullscreen is not a game: skip browser processes here so
+    // the chess.com rule below applies.
+    let game = crate::game::detect()
+        .filter(|g| !crate::autotag::is_browser_exe(&g.exe))
+        .map(|g| g.name);
+    if game.is_some() {
+        return crate::autotag::choose_tag(game.as_deref(), None, None);
+    }
+    match crate::game::foreground_browser_window() {
+        Some((exe, title)) => crate::autotag::choose_tag(None, Some(&exe), Some(&title)),
+        None => None,
+    }
 }
 
 impl LongRec {
@@ -1809,7 +1823,7 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
         game,
         ..
     } = long;
-    let game_at_save = detect_game_name().or(game);
+    let game_at_save = detect_auto_tag().or(game);
     let shot = video.shot.clone();
     video.stop();
     audio.stop();
@@ -1943,7 +1957,7 @@ fn handle_save(
     shot: &Arc<ShotControl>,
 ) {
     set_status(status, |s| s.message = "Saving clip ...".to_string());
-    let game_at_save = detect_game_name();
+    let game_at_save = detect_auto_tag();
     let requested_secs = seconds;
 
     let result = (|| -> Result<Option<(

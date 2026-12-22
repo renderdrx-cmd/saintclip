@@ -9,12 +9,14 @@
 
 mod audio;
 mod autostart;
+mod autotag;
 mod autotune;
 mod buffer;
 mod capture;
 mod clip;
 mod config;
 mod crash;
+mod discord;
 mod encoder;
 mod engine;
 mod favorites;

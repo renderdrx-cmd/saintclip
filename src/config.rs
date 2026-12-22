@@ -268,6 +268,8 @@ pub struct Config {
     pub auto_download_updates: bool,
     /// Install downloaded updates automatically when idle (default on).
     pub auto_install_updates: bool,
+    /// Show the activity in Discord via the local Discord IPC pipe.
+    pub discord_presence: bool,
     /// "monitor" (full monitor), "16:9", "16:10" or "4:3".
     pub aspect_ratio: String,
     /// Per-game recorder overrides (empty by default).
@@ -316,6 +318,7 @@ impl Default for Config {
             start_minimized: false,
             auto_download_updates: true,
             auto_install_updates: true,
+            discord_presence: true,
             aspect_ratio: "monitor".to_string(),
             custom_games: Vec::new(),
         }
@@ -986,6 +989,7 @@ mod tests {
         assert!(!c.start_minimized);
         assert!(c.auto_download_updates);
         assert!(c.auto_install_updates);
+        assert!(c.discord_presence);
         assert_eq!(c.aspect_ratio, "monitor");
         assert!(c.custom_games.is_empty());
         assert_eq!(parse_hotkey("F9"), Some(0x78));
