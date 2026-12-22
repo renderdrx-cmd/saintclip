@@ -525,14 +525,18 @@ impl Renderer {
             View::Settings => self.draw_settings(app, l, t, s)?,
             View::Player => {
                 if app.editor.is_some() {
-                    return self.draw_editor(app, l, t, s);
+                    self.draw_editor(app, l, t, s)?;
+                } else {
+                    self.draw_player(app, l, t, s)?;
                 }
-                return self.draw_player(app, l, t, s);
             }
         }
         if let Some(popup) = &app.popup {
             self.draw_popup(popup, t, s, app)?;
         }
+        // Dialogs are window-level overlays: draw them after the active view
+        // and after popups, so they are visible in every layout.
+        self.draw_modals(app, l, t, s)?;
         Ok(())
     }
 
@@ -1263,6 +1267,14 @@ impl Renderer {
                 )?;
             }
         }
+
+        Ok(())
+    }
+
+    fn draw_modals(&self, app: &App, l: &Layout, t: &Theme, s: f32) -> Result<()> {
+        let m = &l.main;
+        let mouse = app.mouse;
+        let px = move |v: f32| v * s;
 
         // Rename dialog
         if let (Some(rm), Some(state)) = (&m.rename, &app.rename) {

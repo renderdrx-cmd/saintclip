@@ -2220,6 +2220,11 @@ impl App {
         }
         // Esc: leave fullscreen, cancel inputs, close popups, leave player.
         if vk == 0x1B {
+            if self.confirm_remove.is_some() {
+                self.confirm_remove = None;
+                self.invalidate();
+                return;
+            }
             if self.tag_edit.is_some() {
                 self.close_tag_edit();
                 return;
@@ -3741,10 +3746,8 @@ impl App {
                         self.set_notice("This folder is already in the library.");
                     } else {
                         self.apply_full(|c| {
+                            // Adding a watched folder does not change the save target.
                             c.watch_dirs.push(text);
-                            if c.save_dir.trim().is_empty() {
-                                c.save_dir = path.to_string_lossy().into_owned();
-                            }
                         });
                         log::info(&format!("Library folder added: {}", path.display()));
                         self.set_notice(format!("Folder added: {}", path.display()));
@@ -6049,18 +6052,26 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             if new_dpi > 0 {
                 app.scale = (new_dpi as f32 / 96.0).max(1.0);
             }
+            let was_maximized = IsZoomed(hwnd).as_bool();
             let suggested = lparam.0 as *const RECT;
-            if !suggested.is_null() && !app.fullscreen {
-                let r = *suggested;
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND::default(),
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+            if !app.fullscreen {
+                if was_maximized {
+                    // A maximized window must be maximized again at the new DPI.
+                    // The suggested rectangle is the restored size and wrong here.
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                } else if !suggested.is_null() {
+                    let r = *suggested;
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND::default(),
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
             }
             app.resize_renderer();
             LRESULT(0)

@@ -1119,7 +1119,6 @@ fn build_library(b: &mut Builder, app: &super::App) {
     b.button("Add folder…", false, Act::Button("add_watch_dir"));
     b.dim_text("One folder level only, maximum 2000 entries per folder. Files stay on disk when a folder is removed.");
     b.gap(8.0);
-    b.sub("Save clips to:", "Target folder for new clips, screenshots and long recordings");
     let target = c.resolved_save_dir().to_string_lossy().into_owned();
     b.dropdown("Save clips to:", &target, Act::Popup(PopupKind::SaveDir));
     b.dim_text("If the target folder is missing or not writable, the clip is saved to the default folder with a message.");
