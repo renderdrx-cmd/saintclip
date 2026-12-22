@@ -15,7 +15,7 @@ use crate::audio::{start_audio, AudioPipeline, AudioSourceState, AudioStats, Vol
 use crate::buffer::{
     keep_switched_bridge, should_release_fallback, BridgeRings, EncodedSample, SampleRing,
 };
-use crate::capture::{monitor_size, spawn_capture_worker, ShotControl};
+use crate::capture::{monitor_size, spawn_capture_worker, CaptureTarget, ShotControl};
 use crate::clip::{assemble_clip, write_clip, write_long_clip, ClipInput};
 use crate::config::Config;
 use crate::encoder::{
@@ -49,6 +49,8 @@ pub struct Status {
     pub audio: String,
     /// Last message (e.g. "Saved · 20.3 s").
     pub message: String,
+    /// Hinweis, wenn Encoder oder Monitor auf eine niedrigere Stufe zurueckfallen.
+    pub video_note: Option<String>,
     pub last_clip: Option<PathBuf>,
     pub clip_count: u32,
     /// Aktuelle Groesse der Ringpuffer (Video + Audio) in Bytes.
@@ -80,6 +82,7 @@ impl Default for Status {
             capture: "-".to_string(),
             audio: "waiting".to_string(),
             message: "Ready.".to_string(),
+            video_note: None,
             last_clip: None,
             clip_count: 0,
             buffer_bytes: 0,
@@ -146,6 +149,7 @@ pub enum EngineEvent {
         source_height: u32,
         width: u32,
         height: u32,
+        fps: u32,
     },
     CaptureError {
         generation: u32,
@@ -273,6 +277,7 @@ struct VideoPipeline {
     raw_tx: Option<SyncSender<RawVideoFrame>>,
     width: u32,
     height: u32,
+    fps: u32,
     source_width: u32,
     source_height: u32,
 }
@@ -288,16 +293,69 @@ impl VideoPipeline {
         let (src_w, src_h) =
             monitor_size(config.monitor).context("monitor size could not be determined")?;
         let target = config.target_dimensions(src_w, src_h);
-        let bitrate = config.bitrate_bps(target.width, target.height);
-        let gop = config.fps.max(1);
+        // Erst die Quelle (Monitor-Wiederholrate), dann der Encoder per
+        // Media-Foundation-Capability-Abfrage. Fallback: FPS zuerst, dann
+        // Aufloesung. Die gewaehlte Stufe gilt fuer Capture, Encoder, Status
+        // und MP4-Metadaten gleichermassen.
+        let requested = crate::video_caps::LadderStep {
+            width: target.width,
+            height: target.height,
+            fps: config.fps.max(1),
+        };
+        let source_hz = crate::capture::monitor_refresh_hz(config).max(1);
+        let source_fps = requested.fps.min(source_hz).max(1);
+        let source_request = crate::video_caps::LadderStep {
+            width: requested.width,
+            height: requested.height,
+            fps: source_fps,
+        };
+        let ladder = crate::video_caps::fallback_ladder(
+            requested.width,
+            requested.height,
+            source_fps,
+        );
+        let mut chosen = source_request;
+        let mut encoder_ok = false;
+        for step in &ladder {
+            if crate::encoder::video_supported(&config.encoder, step.width, step.height, step.fps) {
+                chosen = *step;
+                encoder_ok = true;
+                break;
+            }
+        }
+        if !encoder_ok {
+            // Keine Stufe bestaetigt: Encoder-Worker meldet wie bisher einen
+            // klaren Fehler, statt eine falsche Groesse zu versprechen.
+            chosen = source_request;
+        }
+        let mut notes: Vec<String> = Vec::new();
+        if source_fps < requested.fps {
+            notes.push(format!("Monitor supports up to {source_hz} Hz."));
+        }
+        if encoder_ok && chosen != source_request {
+            if let Some(n) = crate::video_caps::fallback_notice(requested, chosen) {
+                notes.push(n);
+            }
+        }
+        let note = if notes.is_empty() {
+            None
+        } else {
+            Some(notes.join(" "))
+        };
+        if let Some(n) = &note {
+            log::info(&format!("Video fallback: {n}"));
+        }
+        set_status(&status, |s| s.video_note = note.clone());
+        let bitrate = config.bitrate_bps(chosen.width, chosen.height);
+        let gop = chosen.fps.max(1);
         log::info(&format!(
             "Video pipeline starting: monitor {} {}x{} -> {}x{}, {} fps, {} kbit/s, encoder '{}', quality '{}'",
             config.monitor,
             src_w,
             src_h,
-            target.width,
-            target.height,
-            config.fps,
+            chosen.width,
+            chosen.height,
+            chosen.fps,
             bitrate / 1000,
             config.encoder,
             config.quality
@@ -306,14 +364,14 @@ impl VideoPipeline {
         // werden lieber Frames verworfen als unbegrenzt gepuffert.
         let (raw_tx, raw_rx) = sync_channel::<RawVideoFrame>(2);
         let params = VideoParams {
-            width: target.width,
-            height: target.height,
-            fps: config.fps,
+            width: chosen.width,
+            height: chosen.height,
+            fps: chosen.fps,
             bitrate_bps: bitrate,
             gop_frames: gop,
             encoder: config.encoder.clone(),
         };
-        let webcam = crate::webcam::start_overlay(config, target.width, target.height, status);
+        let webcam = crate::webcam::start_overlay(config, chosen.width, chosen.height, status);
         let composite = webcam.as_ref().map(|w| w.composite());
         let input_overlay = if config.input_overlay {
             Some(crate::input::compositor(
@@ -336,6 +394,11 @@ impl VideoPipeline {
         let capture_stop = Arc::new(AtomicBool::new(false));
         let capture_worker = spawn_capture_worker(
             config.clone(),
+            CaptureTarget {
+                width: chosen.width,
+                height: chosen.height,
+                fps: chosen.fps,
+            },
             raw_tx.clone(),
             events,
             capture_stop.clone(),
@@ -349,8 +412,9 @@ impl VideoPipeline {
             shot,
             webcam,
             raw_tx: Some(raw_tx),
-            width: target.width,
-            height: target.height,
+            width: chosen.width,
+            height: chosen.height,
+            fps: chosen.fps,
             source_width: src_w,
             source_height: src_h,
         })
@@ -529,6 +593,7 @@ struct ClipFallback {
     avc: AvcConfig,
     width: u32,
     height: u32,
+    fps: u32,
 }
 
 impl ClipFallback {
@@ -654,7 +719,7 @@ fn run_engine(
                 set_status(status, |s| {
                     s.capture = format!(
                         "{}x{} -> {}x{} @ max. {} fps",
-                        v.source_width, v.source_height, v.width, v.height, config.fps
+                        v.source_width, v.source_height, v.width, v.height, v.fps
                     );
                     s.encoder = format!(
                         "waiting ({} kbit/s)",
@@ -688,7 +753,7 @@ fn run_engine(
         set_status(status, |s| {
             s.capture = format!(
                 "{}x{} -> {}x{} @ max. {} fps",
-                v.source_width, v.source_height, v.width, v.height, config.fps
+                v.source_width, v.source_height, v.width, v.height, v.fps
             );
             s.encoder = format!(
                 "waiting ({} kbit/s)",
@@ -847,6 +912,7 @@ fn run_engine(
                                 Ok(v) => {
                                     let width = v.width;
                                     let height = v.height;
+                                    let fps = v.fps;
                                     let audio_state = start_audio_state(
                                         &eff,
                                         tx.clone(),
@@ -856,7 +922,7 @@ fn run_engine(
                                     );
                                     log::info(&format!(
                                         "Game session recording started: {}x{} @ max. {} fps",
-                                        width, height, eff.fps
+                                        width, height, fps
                                     ));
                                     long = Some(LongRec {
                                         video: v,
@@ -868,6 +934,7 @@ fn run_engine(
                                         end_pts: 0,
                                         width,
                                         height,
+                                        fps,
                                         marks: Vec::new(),
                                         video_gen: l_vg,
                                         audio_gen_id: l_ag,
@@ -991,6 +1058,7 @@ fn run_engine(
                                 Some(&f.avc),
                                 f.width,
                                 f.height,
+                                f.fps,
                                 audio.as_ref(),
                                 status,
                                 secs,
@@ -1011,6 +1079,7 @@ fn run_engine(
                             avc.as_ref(),
                             v.width,
                             v.height,
+                            v.fps,
                             audio.as_ref(),
                             status,
                             secs,
@@ -1032,6 +1101,7 @@ fn run_engine(
                             avc.as_ref(),
                             v.width,
                             v.height,
+                            v.fps,
                             audio.as_ref(),
                             status,
                             secs,
@@ -1191,11 +1261,12 @@ fn run_engine(
                 source_height,
                 width,
                 height,
+                fps,
             } => {
                 if generation != video_gen {
                     continue;
                 }
-                let fps = config.fps;
+                let fps = fps.max(1);
                 let hotkey = config.hotkey.clone();
                 let clip = config.clip_seconds;
                 set_status(status, |s| {
@@ -1205,8 +1276,11 @@ fn run_engine(
                         s.state = "Recording".to_string();
                         s.error = None;
                     }
-                    s.message =
-                        format!("Recording. {hotkey} saves the last {clip} s.");
+                    let base = format!("Recording. {hotkey} saves the last {clip} s.");
+                    s.message = match &s.video_note {
+                        Some(note) => format!("{note} {base}"),
+                        None => base,
+                    };
                 });
             }
             EngineEvent::CaptureError { generation, message } => {
@@ -1241,6 +1315,7 @@ fn run_engine(
                                 avc.as_ref(),
                                 v.width,
                                 v.height,
+                                v.fps,
                                 audio.as_ref(),
                                 status,
                                 secs,
@@ -1258,6 +1333,7 @@ fn run_engine(
                                     Some(&f.avc),
                                     f.width,
                                     f.height,
+                                    f.fps,
                                     audio.as_ref(),
                                     status,
                                     secs,
@@ -1279,6 +1355,7 @@ fn run_engine(
                                 avc.as_ref(),
                                 v.width,
                                 v.height,
+                                v.fps,
                                 audio.as_ref(),
                                 status,
                                 secs,
@@ -1360,6 +1437,7 @@ fn run_engine(
                         Ok(v) => {
                             let width = v.width;
                             let height = v.height;
+                            let fps = v.fps;
                             let audio_state = start_audio_state(
                                 &config,
                                 tx.clone(),
@@ -1369,7 +1447,7 @@ fn run_engine(
                             );
                             log::info(&format!(
                                 "Long recording started (normal file, no ring buffer): {}x{} @ max. {} fps",
-                                width, height, config.fps
+                                width, height, fps
                             ));
                             long = Some(LongRec {
                                 video: v,
@@ -1381,6 +1459,7 @@ fn run_engine(
                                 end_pts: 0,
                                 width,
                                 height,
+                                fps,
                                 marks: Vec::new(),
                                 video_gen: l_vg,
                                 audio_gen_id: l_ag,
@@ -1476,7 +1555,7 @@ fn run_engine(
                                 s.error = None;
                                 s.capture = format!(
                                     "{}x{} -> {}x{} @ max. {} fps",
-                                    v.source_width, v.source_height, v.width, v.height, config.fps
+                                    v.source_width, v.source_height, v.width, v.height, v.fps
                                 );
                                 s.encoder = format!(
                                     "waiting ({} kbit/s)",
@@ -1582,8 +1661,8 @@ fn run_engine(
                     // rings are moved, not copied: no extra buffer and no extra
                     // audio copy.
                     if let Some(old_avc) = avc.take() {
-                        if let Some((w, h)) =
-                            video.as_ref().map(|v| (v.width, v.height))
+                        if let Some((w, h, fps)) =
+                            video.as_ref().map(|v| (v.width, v.height, v.fps))
                         {
                             let fresh_video = SampleRing::new(config.video_retention_100ns());
                             let old_video = std::mem::replace(&mut video_ring, fresh_video);
@@ -1609,6 +1688,7 @@ fn run_engine(
                                     avc: old_avc,
                                     width: w,
                                     height: h,
+                                    fps,
                                 });
                             } else {
                                 // Drop both old rings and the older fallback,
@@ -1654,7 +1734,7 @@ fn run_engine(
                             set_status(status, |s| {
                                 s.capture = format!(
                                     "{}x{} -> {}x{} @ max. {} fps",
-                                    v.source_width, v.source_height, v.width, v.height, config.fps
+                                    v.source_width, v.source_height, v.width, v.height, v.fps
                                 );
                                 s.encoder = format!(
                                     "waiting ({} kbit/s)",
@@ -1729,7 +1809,7 @@ fn run_engine(
                                             s.error = None;
                                             s.capture = format!(
                                                 "{}x{} -> {}x{} @ max. {} fps",
-                                                v.source_width, v.source_height, v.width, v.height, config.fps
+                                                v.source_width, v.source_height, v.width, v.height, v.fps
                                             );
                                             s.encoder = format!(
                                                 "waiting ({} kbit/s)",
@@ -1804,6 +1884,7 @@ struct LongRec {
     end_pts: i64,
     width: u32,
     height: u32,
+    fps: u32,
     marks: Vec<f64>,
     video_gen: u32,
     audio_gen_id: u32,
@@ -1872,6 +1953,7 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
         end_pts,
         width,
         height,
+        fps,
         marks,
         game,
         ..
@@ -1900,7 +1982,7 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
         let bytes = assemble_clip(&ClipInput {
             width,
             height,
-            fps: config.fps,
+            fps,
             sps: &avc.sps,
             pps: &avc.pps,
             video_samples: &video_samples,
@@ -2005,6 +2087,7 @@ fn handle_save(
     avc: Option<&AvcConfig>,
     width: u32,
     height: u32,
+    fps: u32,
     audio: Option<&AudioState>,
     status: &SharedStatus,
     seconds: u32,
@@ -2047,7 +2130,7 @@ fn handle_save(
         let bytes = assemble_clip(&ClipInput {
             width,
             height,
-            fps: config.fps,
+            fps,
             sps: &avc.sps,
             pps: &avc.pps,
             video_samples: &video_samples,

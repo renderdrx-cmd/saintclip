@@ -28,7 +28,26 @@ pub const MIN_BITRATE_KBPS: u32 = 500;
 pub const MAX_BITRATE_KBPS: u32 = 50_000;
 
 pub const MIN_FPS: u32 = 15;
-pub const MAX_FPS: u32 = 120;
+pub const MAX_FPS: u32 = 144;
+
+/// Gewuenschte Zielhoehe einer Aufloesungseinstellung. `src_h` ist die
+/// native Monitorhoehe fuer "Native"/"source". "4K" wird als 2160 behandelt
+/// und spaeter auf die Monitorhoehe begrenzt (nie hochskalieren).
+pub fn resolution_cap_height(resolution: &str, src_h: u32) -> u32 {
+    let res = resolution.trim().to_ascii_lowercase();
+    if matches!(res.as_str(), "source" | "native" | "original") {
+        return src_h.max(2);
+    }
+    if matches!(res.as_str(), "4k" | "2160p" | "uhd") {
+        return 2160;
+    }
+    let digits: String = res.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits
+        .parse::<u32>()
+        .ok()
+        .filter(|h| *h >= 120)
+        .unwrap_or(src_h.max(2))
+}
 
 /// One tuning profile: every value that affects recording load and quality.
 /// `profile` in the config is one of "quality" | "balanced" | "potato" | "custom".
@@ -211,7 +230,7 @@ pub struct Config {
     pub profiles: Profiles,
     /// "source" | "1080p" | "720p" | "480p" | "360p" (oder jede andere Hoehe in p)
     pub resolution: String,
-    /// Target frame rate (15..120). Frames that arrive faster are dropped.
+    /// Target frame rate (15..144). Frames that arrive faster are dropped.
     pub fps: u32,
     /// Globaler Hotkey, z. B. "F9" oder "Ctrl+Shift+F9".
     pub hotkey: String,
@@ -777,6 +796,22 @@ impl Config {
         out
     }
 
+    /// Anzeigename der konfigurierten Aufloesung (z. B. "4K", "Native").
+    pub fn resolution_label(&self, target_h: u32) -> String {
+        match self.resolution.as_str() {
+            "source" | "native" | "original" => format!("Native ({target_h}p)"),
+            "4k" | "2160p" => "4K".to_string(),
+            other => {
+                let digits: String = other.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if digits.is_empty() {
+                    "Native".to_string()
+                } else {
+                    format!("{digits}p")
+                }
+            }
+        }
+    }
+
     /// Video bitrate in bit/s from the configured kbit/s value.
     pub fn bitrate_bps(&self, _width: u32, _height: u32) -> u32 {
         (self.bitrate_kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS) as u64 * 1000) as u32
@@ -787,21 +822,7 @@ impl Config {
     pub fn target_dimensions(&self, src_w: u32, src_h: u32) -> TargetDimensions {
         let src_w = (src_w & !1).max(2);
         let src_h = (src_h & !1).max(2);
-        let cap_h = if matches!(self.resolution.as_str(), "source" | "native" | "original") {
-            src_h
-        } else {
-            let digits: String = self
-                .resolution
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            digits
-                .parse::<u32>()
-                .ok()
-                .filter(|h| *h >= 120)
-                .unwrap_or(src_h)
-                .min(src_h)
-        };
+        let cap_h = resolution_cap_height(&self.resolution, src_h).min(src_h);
         let mut h = cap_h & !1;
         let mut w = ((src_w as u64 * h as u64) / src_h as u64) as u32;
         if let Some((aw, ah)) = self.aspect_ratio_pair() {
@@ -1142,6 +1163,21 @@ mod tests {
         src.resolution = "1080p".into();
         let d = src.target_dimensions(1920, 1080);
         assert_eq!((d.width, d.height), (1440, 1080));
+        src.aspect_ratio = "monitor".into();
+        src.resolution = "4k".into();
+        let d = src.target_dimensions(3840, 2160);
+        assert_eq!((d.width, d.height), (3840, 2160));
+        let d = src.target_dimensions(1920, 1080);
+        assert_eq!((d.width, d.height), (1920, 1080));
+        src.resolution = "native".into();
+        let d = src.target_dimensions(3440, 1440);
+        assert_eq!((d.width, d.height), (3440, 1440));
+        src.resolution = "1440p".into();
+        let d = src.target_dimensions(3840, 2160);
+        assert_eq!((d.width, d.height), (2560, 1440));
+        assert_eq!(resolution_cap_height("4K", 1080), 2160);
+        assert_eq!(resolution_cap_height("native", 1440), 1440);
+        assert_eq!(MAX_FPS, 144);
     }
 
     #[test]

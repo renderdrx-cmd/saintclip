@@ -28,7 +28,8 @@ pub use windows::Win32::Graphics::Direct3D11::*;
 pub use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
 pub use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 pub use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW, ENUM_CURRENT_SETTINGS, HDC,
+    HMONITOR, MONITORINFOEXW,
 };
 pub use windows::Win32::Media::MediaFoundation::{
     IMFMediaBuffer, IMFSample, MFCreateMemoryBuffer, MFCreateSample,

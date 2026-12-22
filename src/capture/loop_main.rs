@@ -9,6 +9,7 @@ use super::Capturer;
 
 pub(crate) fn capture_main(
     config: Config,
+    target: CaptureTarget,
     tx: SyncSender<RawVideoFrame>,
     events: &Sender<EngineEvent>,
     stop: &AtomicBool,
@@ -17,16 +18,16 @@ pub(crate) fn capture_main(
 ) -> Result<()> {
     let mut capturer = Capturer::new(config.capture_cursor, config.monitor)?;
     capturer.aspect = config.aspect_ratio_pair();
-    let target = config.target_dimensions(capturer.source_width, capturer.source_height);
-    capturer.configure_output(target.width, target.height)?;
-    let out_w = target.width;
-    let out_h = target.height;
+    let out_w = (target.width & !1).max(2);
+    let out_h = (target.height & !1).max(2);
+    let fps = target.fps.max(1);
+    capturer.configure_output(out_w, out_h)?;
     log::info(&format!(
         "Capture started: {} -> NV12 {}x{} @ max. {} fps, mouse cursor {}",
         capturer.label,
         out_w,
         out_h,
-        config.fps,
+        fps,
         if config.capture_cursor { "on" } else { "off" }
     ));
     let _ = events.send(EngineEvent::CaptureStarted {
@@ -35,9 +36,10 @@ pub(crate) fn capture_main(
         source_height: capturer.source_height,
         width: out_w,
         height: out_h,
+        fps,
     });
 
-    let fps = config.fps.max(1) as i64;
+    let fps = fps as i64;
     let frame_dur = 10_000_000 / fps;
     let start = qpc_now_100ns();
     // Sollzeit fuer den naechsten Frame: feste Schritte ab QPC-Start, damit die

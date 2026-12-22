@@ -1932,12 +1932,17 @@ impl Renderer {
                 let n = options.len().max(1) as f32;
                 let gap = px(5.0);
                 let seg_w = ((r.w - gap * (n - 1.0)) / n).max(px(20.0));
-                for (i, (value, label)) in options.iter().enumerate() {
+                for (i, opt) in options.iter().enumerate() {
+                    let value = opt.value;
+                    let label = opt.label;
+                    let enabled = opt.enabled;
                     let sr = Rect::new(r.x + i as f32 * (seg_w + gap), seg_y, seg_w, seg_h);
-                    let active = wd.active == *value;
-                    let sh = hover && sr.contains(mouse.0, mouse.1);
+                    let active = enabled && wd.active == value;
+                    let sh = enabled && hover && sr.contains(mouse.0, mouse.1);
                     if active {
                         self.fill_round(sr, 6.0 * s, t.text, 1.0)?;
+                    } else if !enabled {
+                        self.fill_round(sr, 6.0 * s, t.line, 0.35)?;
                     } else {
                         let bg = if sh { mix(t.line, t.text, 0.14) } else { t.line };
                         self.fill_round(sr, 6.0 * s, bg, 1.0)?;
@@ -1947,8 +1952,16 @@ impl Renderer {
                         Rect::new(sr.x + px(3.0), sr.y, sr.w - px(6.0), sr.h),
                         11.5,
                         if active { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_MEDIUM },
-                        if active { t.bg } else if sh { t.text } else { t.secondary },
-                        1.0,
+                        if active {
+                            t.bg
+                        } else if !enabled {
+                            t.dimmed
+                        } else if sh {
+                            t.text
+                        } else {
+                            t.secondary
+                        },
+                        if enabled { 1.0 } else { 0.55 },
                         DWRITE_TEXT_ALIGNMENT_CENTER,
                         false,
                         true,

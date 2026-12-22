@@ -164,31 +164,19 @@ fn encoder_for(sys: &SystemInfo) -> &'static str {
 /// Bitrate in kbit/s from resolution, quality and FPS. Values are rounded to
 /// 500 kbit/s so they are easy to read and edit.
 fn bitrate_kbps(resolution: &str, quality: &str, fps: u32, monitor_w: u32, monitor_h: u32) -> u32 {
-    let cap_h = if resolution == "source" {
-        monitor_h.max(120)
-    } else {
-        resolution
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect::<String>()
-            .parse::<u32>()
-            .ok()
-            .filter(|h| *h >= 120)
-            .unwrap_or(1080)
-    };
-    // 16:9 width, capped to the monitor width for "source".
+    let res = resolution.trim().to_ascii_lowercase();
+    let cap_h = crate::config::resolution_cap_height(&res, monitor_h.max(120));
+    // 16:9 width, capped to the monitor so the estimate never upscales.
+    let mw = monitor_w.max(2);
+    let mh = monitor_h.max(2);
     let mut w = ((cap_h as u64 * 16 + 8) / 9) as u32;
     let mut h = cap_h;
-    if resolution == "source" {
-        let mw = monitor_w.max(2);
-        let mh = monitor_h.max(2);
-        if w > mw {
-            w = mw;
-            h = ((mw as u64 * 9 + 8) / 16) as u32;
-        } else if h > mh {
-            h = mh;
-            w = mw;
-        }
+    if w > mw {
+        w = mw;
+        h = ((mw as u64 * 9 + 8) / 16) as u32;
+    } else if h > mh {
+        h = mh;
+        w = mw;
     }
     let bpp = match quality {
         "low" => 0.055,

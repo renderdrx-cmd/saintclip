@@ -39,6 +39,7 @@ mod tray;
 mod ui;
 mod update;
 mod util;
+mod video_caps;
 mod input;
 mod voice;
 mod webcam;

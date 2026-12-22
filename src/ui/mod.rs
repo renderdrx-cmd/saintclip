@@ -17,8 +17,8 @@ use crate::input;
 use crate::config::{
     hotkey_from_parts, parse_hotkey_combo, Config, ExtraHotkey, GameSetting, Hotkey,
     HK_MOD_ALT, HK_MOD_CONTROL, HK_MOD_SHIFT, HK_MOD_WIN, MAX_AUDIO_BITRATE_KBPS,
-    MAX_BITRATE_KBPS, MAX_BUFFER_MB, MAX_FPS, MIN_AUDIO_BITRATE_KBPS, MIN_BITRATE_KBPS,
-    MIN_BUFFER_MB, MIN_FPS,
+    MAX_BITRATE_KBPS, MAX_BUFFER_MB, MIN_AUDIO_BITRATE_KBPS, MIN_BITRATE_KBPS,
+    MIN_BUFFER_MB,
 };
 use crate::engine::{start_engine, EngineHandle, SharedStatus, Status};
 use crate::favorites::Favorites;
@@ -37,7 +37,7 @@ use crate::tray::{
 use anyhow::{anyhow, Context, Result};
 use draw::Renderer;
 use layout::{compute, slider_fraction, Layout, Rect};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 use std::fs;
@@ -126,7 +126,6 @@ pub enum SliderId {
     MainClip,
     ExtraClip(usize),
     Bitrate,
-    Fps,
     AudioBitrate,
     Buffer,
     StorageLimit,
@@ -337,6 +336,9 @@ pub struct App {
     rename: Option<RenameState>,
     auto_status: Option<String>,
     sys: autotune::SystemInfo,
+    /// Gecachte Media-Foundation-Capability-Abfragen: (encoder, w, h, fps) -> ok.
+    /// Wird nur bei Bedarf gefuellt, nie pro Frame neu abgefragt.
+    cap_cache: Mutex<HashMap<(String, u32, u32, u32), bool>>,
     notice: Option<String>,
     hotkeys: Vec<(i32, Hotkey)>,
     hotkey_target: Option<HotkeyTarget>,
@@ -651,12 +653,16 @@ impl App {
 
     /// Recording size of the current monitor choice.
     pub(crate) fn selected_monitor_size(&self) -> (u32, u32) {
+        self.monitor_size_for_config(&self.config)
+    }
+
+    fn monitor_size_for_config(&self, cfg: &Config) -> (u32, u32) {
         if self.monitors.is_empty() {
             return (1920, 1080);
         }
         let even = |v: u32| (v & !1).max(2);
         let primary_idx = self.monitors.iter().position(|m| m.primary).unwrap_or(0);
-        if self.config.monitor == capture::MONITOR_ALL {
+        if cfg.monitor == capture::MONITOR_ALL {
             let h = even(self.monitors[primary_idx].height);
             let mut total: u64 = 0;
             for m in &self.monitors {
@@ -666,9 +672,42 @@ impl App {
             }
             return (even(total.min(u32::MAX as u64) as u32), h);
         }
-        let i = self.effective_monitor_index();
+        let i = if cfg.monitor >= 0 {
+            (cfg.monitor as usize).min(self.monitors.len() - 1)
+        } else {
+            self.monitors.iter().position(|m| m.primary).unwrap_or(0)
+        };
         let m = &self.monitors[i];
         (even(m.width), even(m.height))
+    }
+
+    /// Refresh rate of the selected capture source in Hz (cap for FPS options).
+    pub(crate) fn selected_monitor_refresh_hz(&self) -> u32 {
+        if self.monitors.is_empty() {
+            return 60;
+        }
+        let hz = |m: &MonitorInfo| if m.refresh_hz > 1 { m.refresh_hz } else { 60 };
+        if self.config.monitor == capture::MONITOR_ALL {
+            self.monitors.iter().map(hz).min().unwrap_or(60)
+        } else {
+            let i = self.effective_monitor_index();
+            hz(&self.monitors[i])
+        }
+    }
+
+    /// Cached Media-Foundation capability query for the settings page.
+    pub(crate) fn encoder_supports(&self, width: u32, height: u32, fps: u32) -> bool {
+        let key = (self.config.encoder.clone(), width, height, fps);
+        if let Ok(cache) = self.cap_cache.lock() {
+            if let Some(ok) = cache.get(&key) {
+                return *ok;
+            }
+        }
+        let ok = crate::encoder::video_supported(&key.0, width, height, fps);
+        if let Ok(mut cache) = self.cap_cache.lock() {
+            cache.insert(key, ok);
+        }
+        ok
     }
 
     fn effective_monitor_index(&self) -> usize {
@@ -764,8 +803,10 @@ impl App {
         if cfg == self.config {
             return;
         }
+        let old_cfg = self.config.clone();
         let old_dir = self.config.resolved_save_dir();
         self.config = cfg;
+        self.check_buffer_warning(&old_cfg);
         self.save_config();
         self.sync_engine_config();
         if self.config.resolved_save_dir() != old_dir {
@@ -783,11 +824,39 @@ impl App {
         if cfg == self.config {
             return;
         }
+        let old_cfg = self.config.clone();
         self.config = cfg;
+        self.check_buffer_warning(&old_cfg);
         if live_to_engine {
             self.sync_engine_config();
         }
         self.invalidate();
+    }
+
+    fn buffer_estimate_for(&self, cfg: &Config) -> crate::video_caps::BufferEstimate {
+        let (mw, mh) = self.monitor_size_for_config(cfg);
+        let d = cfg.target_dimensions(mw.max(2), mh.max(2));
+        crate::video_caps::estimate_buffer_ram(cfg.buffer_mb, d.width, d.height, cfg.fps)
+    }
+
+    /// Warns in the settings/main hint when a switch pushes the estimated RAM
+    /// use over ~1 GB; clears the warning when it drops back below the limit.
+    fn check_buffer_warning(&mut self, old: &Config) {
+        let old_over = self.buffer_estimate_for(old).over_limit;
+        let new_est = self.buffer_estimate_for(&self.config);
+        if new_est.over_limit && !old_over {
+            self.notice = Some(format!(
+                "High RAM use: about {} MB estimated. Lower buffer size, resolution or frame rate.",
+                new_est.ram_mb
+            ));
+        } else if !new_est.over_limit
+            && self
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.starts_with("High RAM use:"))
+        {
+            self.notice = None;
+        }
     }
 
     fn finish_drag(&mut self) {
@@ -1341,6 +1410,7 @@ impl App {
         new_cfg.sanitize();
         let old_dir = old.resolved_save_dir();
         self.config = new_cfg;
+        self.check_buffer_warning(&old);
         self.save_config();
         self.sync_engine_config();
         if self.config.resolved_save_dir() != old_dir {
@@ -1382,7 +1452,9 @@ impl App {
         let failed_hotkeys = self.register_tolerant(&desired);
         let old_dir = self.config.resolved_save_dir();
         let old_toast = self.config.toast;
+        let old_cfg = self.config.clone();
         self.config = loaded;
+        self.check_buffer_warning(&old_cfg);
         self.save_config();
         self.sync_engine_config();
         if self.config.resolved_save_dir() != old_dir {
@@ -1515,18 +1587,29 @@ impl App {
             }
             PopupKind::Resolution => {
                 let cur = self.config.resolution.as_str();
-                let options: Vec<(String, String, bool)> = [
-                    ("source", "Source"),
+                let mut options: Vec<(String, String, bool)> = [
+                    ("native", "Native"),
+                    ("4k", "4K"),
                     ("1440p", "1440p"),
                     ("1080p", "1080p"),
                     ("720p", "720p"),
-                    ("540p", "540p"),
-                    ("480p", "480p"),
-                    ("360p", "360p"),
                 ]
                 .iter()
-                .map(|(v, l)| (l.to_string(), v.to_string(), cur == *v))
+                .map(|(v, l)| {
+                    let selected = match *v {
+                        "native" => matches!(cur, "source" | "native" | "original"),
+                        "4k" => cur == "4k" || cur == "2160p",
+                        _ => cur == *v,
+                    };
+                    (l.to_string(), v.to_string(), selected)
+                })
                 .collect();
+                if !options.iter().any(|(_, _, selected)| *selected) {
+                    let (mw, mh) = self.selected_monitor_size();
+                    let target = self.config.target_dimensions(mw.max(2), mh.max(2));
+                    let label = self.config.resolution_label(target.height);
+                    options.push((label, cur.to_string(), true));
+                }
                 self.build_popup(PopupKind::Resolution, anchor, options);
             }
             PopupKind::WebcamDevice => {
@@ -2490,13 +2573,6 @@ impl App {
                     c.active_profile = "custom".to_string();
                 });
             }
-            SliderId::Fps => {
-                let v = (MIN_FPS as f32 + frac * (MAX_FPS - MIN_FPS) as f32).round() as u32;
-                self.apply_local(false, |c| {
-                    c.fps = v.clamp(MIN_FPS, MAX_FPS);
-                    c.active_profile = "custom".to_string();
-                });
-            }
             SliderId::AudioBitrate => {
                 let v = (MIN_AUDIO_BITRATE_KBPS as f32
                     + frac * (MAX_AUDIO_BITRATE_KBPS - MIN_AUDIO_BITRATE_KBPS) as f32)
@@ -3245,8 +3321,10 @@ impl App {
                     let gap = 5.0 * self.scale;
                     let seg_w = ((wd.rect.w - gap * (n - 1.0)) / n).max(1.0);
                     let idx = (((x - wd.rect.x) / (seg_w + gap)).floor() as isize).max(0) as usize;
-                    if let Some((value, _)) = options.get(idx.min(options.len().saturating_sub(1))) {
-                        return Some((*value).to_string());
+                    if let Some(opt) = options.get(idx.min(options.len().saturating_sub(1))) {
+                        if opt.enabled {
+                            return Some(opt.value.to_string());
+                        }
                     }
                 }
             }
@@ -5208,6 +5286,7 @@ impl App {
         let mut changed = st.state != self.last_status.state
             || st.encoder != self.last_status.encoder
             || st.message != self.last_status.message
+            || st.video_note != self.last_status.video_note
             || st.error != self.last_status.error
             || st.last_clip != self.last_status.last_clip
             || st.game != self.last_status.game
@@ -5852,6 +5931,7 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         rename: None,
         auto_status: None,
         sys,
+        cap_cache: Mutex::new(HashMap::new()),
         notice: startup_warning.clone(),
         hotkeys: Vec::new(),
         hotkey_target: None,

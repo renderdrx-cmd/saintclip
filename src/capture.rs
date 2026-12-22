@@ -26,7 +26,7 @@ mod readback;
 mod source;
 
 use prelude::*;
-pub use helpers::{enumerate_monitors, monitor_size};
+pub use helpers::{enumerate_monitors, monitor_refresh_hz, monitor_size};
 pub(crate) use loop_main::capture_main;
 use capturer::Capturer;
 
@@ -104,12 +104,25 @@ pub struct MonitorInfo {
     pub width: u32,
     pub height: u32,
     pub primary: bool,
+    /// Aktuelle Bildwiederholrate des Monitors in Hz (Quellenlimit fuer FPS).
+    pub refresh_hz: u32,
+}
+
+/// Vom Encoder bestaetigte Zielgroesse und Bildrate fuer den Capture-Thread.
+/// Engine und Capture nutzen exakt dieselben Werte, damit Datei, Encoder und
+/// Statuszeile nie auseinanderlaufen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureTarget {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
 }
 
 /// Startet den Capture-Thread. Frames gehen an `tx` (begrenzt, damit der
 /// Speicher nicht unbegrenzt waechst).
 pub fn spawn_capture_worker(
     config: Config,
+    target: CaptureTarget,
     tx: SyncSender<RawVideoFrame>,
     events: Sender<EngineEvent>,
     stop: Arc<AtomicBool>,
@@ -136,7 +149,7 @@ pub fn spawn_capture_worker(
                             windows::Win32::System::Com::COINIT_MULTITHREADED,
                         );
                     }
-                    if let Err(e) = capture_main(config, tx, &events, &stop, generation, shot) {
+                    if let Err(e) = capture_main(config, target, tx, &events, &stop, generation, shot) {
                         log::error(&format!("Capture error: {e:#}"));
                         let _ = events.send(EngineEvent::CaptureError {
                             generation,

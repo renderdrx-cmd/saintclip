@@ -177,6 +177,67 @@ pub fn available_video_encoders(pref: &str) -> Vec<(String, bool)> {
         .collect()
 }
 
+/// Media-Foundation-Capability-Abfrage: aktiviert einen Encoder-MFT und laesst
+/// ihn den H.264-Ausgangstyp (Codec, Groesse, Bildrate) und den NV12-Eingangstyp
+/// aushandeln, ohne einen Stream zu starten. Kein Raten.
+fn probe_video_candidate(cand: &MftCandidate, width: u32, height: u32, fps: u32) -> Result<()> {
+    let width = (width & !1).max(2);
+    let height = (height & !1).max(2);
+    let fps = fps.max(1);
+    let transform: IMFTransform = unsafe { cand.activate.ActivateObject()? };
+    let _guard = ActivateGuard::new(&cand.activate);
+    let attrs = unsafe { transform.GetAttributes()? };
+    let is_async = unsafe { attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) } != 0;
+    if is_async {
+        unsafe { attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)? };
+    }
+
+    let out_type = unsafe { MFCreateMediaType()? };
+    unsafe {
+        out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+        out_type.SetUINT32(&MF_MT_AVG_BITRATE, 100_000)?;
+        out_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))?;
+        out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))?;
+        out_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        out_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))?;
+    }
+    unsafe { transform.SetOutputType(0, &out_type, 0) }
+        .with_context(|| format!("{}: H.264 output type not accepted", cand.name))?;
+
+    let in_type = unsafe { MFCreateMediaType()? };
+    unsafe {
+        in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        in_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+        in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))?;
+        in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))?;
+        in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))?;
+        in_type.SetUINT32(&MF_MT_DEFAULT_STRIDE, width)?;
+        in_type.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
+    }
+    unsafe { transform.SetInputType(0, &in_type, 0) }
+        .with_context(|| format!("{}: NV12 input type not accepted", cand.name))?;
+    // `_guard` ruft ShutdownObject auf, bevor der Transform freigegeben wird.
+    Ok(())
+}
+
+/// True, wenn mindestens ein Encoder fuer die Encoder-Praeferenz die
+/// Kombination Aufloesung + FPS + Codec (H.264) laut Media Foundation kann.
+pub fn video_supported(pref: &str, width: u32, height: u32, fps: u32) -> bool {
+    // Idempotent wie in autotune; die UI ruft die Abfrage nur gecacht auf.
+    unsafe {
+        let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+    }
+    let candidates = enumerate_video_candidates(pref);
+    if candidates.is_empty() {
+        return false;
+    }
+    candidates
+        .iter()
+        .any(|cand| probe_video_candidate(cand, width, height, fps).is_ok())
+}
+
 fn vendor_matches(name: &str, vendor: &str) -> bool {
     let n = name.to_ascii_lowercase();
     match vendor {

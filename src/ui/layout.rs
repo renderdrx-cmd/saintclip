@@ -173,12 +173,20 @@ pub enum WKind {
     Toggle,
     /// Toggle drawn dimmed/off and without an action (feature not configured).
     ToggleDisabled,
-    Segs(Vec<(&'static str, &'static str)>),
+    Segs(Vec<SegOption>),
     Dropdown,
     Slider { frac: f32, enabled: bool },
     Hotkey { key: String, capturing: bool },
     Button { primary: bool },
     Meter { level: f32 },
+}
+
+/// One option inside a segmented control.
+#[derive(Debug, Clone)]
+pub struct SegOption {
+    pub value: &'static str,
+    pub label: &'static str,
+    pub enabled: bool,
 }
 
 /// One generic settings widget (drawn and clicked via its action).
@@ -954,19 +962,51 @@ impl<'a> Builder<'a> {
     }
 
     fn segs(&mut self, label: &str, options: Vec<(&'static str, &'static str)>, active: &str, key: &'static str) {
+        let opts: Vec<SegOption> = options
+            .into_iter()
+            .map(|(value, label)| SegOption {
+                value,
+                label,
+                enabled: true,
+            })
+            .collect();
         let h = if label.is_empty() { 36.0 } else { 56.0 };
-        self.push(WKind::Segs(options), label, "", active, Some(Act::SetKey(key, None)), h);
+        self.push(WKind::Segs(opts), label, "", active, Some(Act::SetKey(key, None)), h);
+        self.gap(4.0);
+    }
+
+    /// Segmented control where single options can be greyed out (e.g. FPS
+    /// above monitor refresh rate or not supported by the encoder).
+    fn segs_choices(&mut self, label: &str, options: Vec<(&'static str, &'static str, bool)>, active: &str, key: &'static str) {
+        let opts: Vec<SegOption> = options
+            .into_iter()
+            .map(|(value, label, enabled)| SegOption {
+                value,
+                label,
+                enabled,
+            })
+            .collect();
+        let h = if label.is_empty() { 36.0 } else { 56.0 };
+        self.push(WKind::Segs(opts), label, "", active, Some(Act::SetKey(key, None)), h);
         self.gap(4.0);
     }
 
     fn segs_row(&mut self, label: &str, options: Vec<(&'static str, &'static str)>, active: &str, key: &'static str, row: usize) {
+        let opts: Vec<SegOption> = options
+            .into_iter()
+            .map(|(value, label)| SegOption {
+                value,
+                label,
+                enabled: true,
+            })
+            .collect();
         let h = if label.is_empty() { 36.0 } else { 56.0 };
         let rect = Rect::new(self.x, self.y, self.w, px(h, self.s));
         self.y += px(h, self.s);
         self.push_row(
             Widget {
                 rect,
-                kind: WKind::Segs(options),
+                kind: WKind::Segs(opts),
                 label: label.to_string(),
                 value: String::new(),
                 active: active.to_string(),
@@ -1163,19 +1203,55 @@ fn build_recording(b: &mut Builder, app: &super::App) {
         "Current: {}×{} · {} fps · {} kbit/s · buffer {} MB",
         target.width, target.height, c.fps, c.bitrate_kbps, c.buffer_mb
     ));
-    let res_label = if c.resolution == "source" {
-        format!("Source ({}×{})", target.width, target.height)
+    let est = crate::video_caps::estimate_buffer_ram(c.buffer_mb, target.width, target.height, c.fps);
+    b.text(&crate::video_caps::buffer_status_text(est));
+    if est.over_limit {
+        b.dim_text("Warning: estimated RAM use is above 1 GB. Lower buffer size, resolution or frame rate.");
+    }
+    if let Some(note) = &app.last_status.video_note {
+        b.dim_text(note);
+    }
+    let requested_h = crate::config::resolution_cap_height(&c.resolution, mh.max(2));
+    let res_base = c.resolution_label(target.height);
+    let res_label = if matches!(c.resolution.as_str(), "source" | "native" | "original") {
+        format!("Native ({}×{})", target.width, target.height)
+    } else if requested_h > mh.max(2) || target.height < requested_h {
+        format!("{} ({}×{} on this monitor)", res_base, target.width, target.height)
     } else {
-        c.resolution.clone()
+        res_base
     };
     b.dropdown("Resolution", &res_label, Act::Popup(PopupKind::Resolution));
-    b.slider(
-        "Frame rate",
-        &format!("{} fps", c.fps),
-        frac_u32(c.fps, crate::config::MIN_FPS, crate::config::MAX_FPS),
-        true,
-        SliderId::Fps,
-    );
+    let monitor_hz = app.selected_monitor_refresh_hz();
+    let mut fps_opts: Vec<(&'static str, &'static str, bool)> = Vec::new();
+    let mut unavailable: Vec<String> = Vec::new();
+    for fps in crate::video_caps::FPS_PRESETS {
+        let value = match fps {
+            30 => "30",
+            60 => "60",
+            120 => "120",
+            _ => "144",
+        };
+        let reason = if fps > monitor_hz {
+            Some(format!("{} fps: monitor supports {} Hz", fps, monitor_hz))
+        } else if !app.encoder_supports(target.width, target.height, fps) {
+            Some(format!(
+                "{} fps: encoder cannot encode {}×{}",
+                fps, target.width, target.height
+            ))
+        } else {
+            None
+        };
+        let enabled = reason.is_none();
+        if let Some(r) = reason {
+            unavailable.push(r);
+        }
+        fps_opts.push((value, value, enabled));
+    }
+    let active_fps = c.fps.to_string();
+    b.segs_choices("Frame rate", fps_opts, &active_fps, "fps");
+    if !unavailable.is_empty() {
+        b.dim_text(&format!("Unavailable: {}", unavailable.join(" · ")));
+    }
     b.slider(
         "Bitrate",
         &format!("{} kbit/s", c.bitrate_kbps),
@@ -1602,6 +1678,13 @@ fn build_app(b: &mut Builder, app: &super::App) {
         true,
         SliderId::Buffer,
     );
+    let (emw, emh) = app.selected_monitor_size();
+    let etarget = c.target_dimensions(emw.max(2), emh.max(2));
+    let eest = crate::video_caps::estimate_buffer_ram(c.buffer_mb, etarget.width, etarget.height, c.fps);
+    b.text(&crate::video_caps::buffer_status_text(eest));
+    if eest.over_limit {
+        b.dim_text("Warning: estimated RAM use is above 1 GB. Lower buffer size, resolution or frame rate.");
+    }
     b.button("Open logs folder", false, Act::Button("open_logs"));
     b.button("Copy log", false, Act::Button("copy_log"));
 

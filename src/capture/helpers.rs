@@ -79,6 +79,7 @@ unsafe extern "system" fn enum_monitor_proc(
         let end = mi.szDevice.iter().position(|c| *c == 0).unwrap_or(32);
         let device = String::from_utf16_lossy(&mi.szDevice[..end]);
         let r = mi.monitorInfo.rcMonitor;
+        let refresh_hz = monitor_refresh_for_device(&device);
         list.push((
             hmon,
             MonitorInfo {
@@ -86,10 +87,37 @@ unsafe extern "system" fn enum_monitor_proc(
                 width: (r.right - r.left).max(2) as u32,
                 height: (r.bottom - r.top).max(2) as u32,
                 primary: (mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0,
+                refresh_hz,
             },
         ));
     }
     BOOL(1)
+}
+
+/// Aktuelle Bildwiederholrate eines Monitors (EnumDisplaySettingsW,
+/// ENUM_CURRENT_SETTINGS). 60 Hz als sicherer Fallback, falls Windows keinen
+/// gueltigen Wert liefert (z. B. bei virtuellen Displays).
+fn monitor_refresh_for_device(device: &str) -> u32 {
+    use windows::core::PCWSTR;
+    let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+    dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+    let wide: Vec<u16> = device.encode_utf16().chain(std::iter::once(0)).collect();
+    let ok = unsafe { EnumDisplaySettingsW(PCWSTR(wide.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) }
+        .as_bool();
+    let hz = if ok && dm.dmDisplayFrequency > 1 {
+        dm.dmDisplayFrequency
+    } else {
+        60
+    };
+    // 59/143 Hz sind meist gerundete 59.94/143.98-Modi: auf die naechste
+    // uebliche Bildrate (60/144) anheben, damit 60 fps nicht faelschlich als
+    // "zu schnell" gilt.
+    for preset in [30u32, 60, 120, 144] {
+        if preset >= hz && preset - hz <= 1 {
+            return preset;
+        }
+    }
+    hz
 }
 
 pub(super) fn monitors_with_handles() -> Vec<(HMONITOR, MonitorInfo)> {
@@ -117,4 +145,20 @@ pub fn monitor_size(index: i32) -> Result<(u32, u32)> {
     cfg.monitor = index;
     let layout = capture_layout(&cfg)?;
     Ok((layout.source_width, layout.source_height))
+}
+
+/// Bildwiederholrate der aktuell gewaehlten Quelle. Bei "alle Monitore" gilt
+/// der langsamste Monitor. Fallback 60 Hz, wenn kein Wert verfuegbar ist.
+pub fn monitor_refresh_hz(config: &Config) -> u32 {
+    let list = enumerate_monitors();
+    if list.is_empty() {
+        return 60;
+    }
+    let hz = |m: &MonitorInfo| if m.refresh_hz > 1 { m.refresh_hz } else { 60 };
+    if config.monitor == crate::capture::MONITOR_ALL {
+        list.iter().map(hz).min().unwrap_or(60)
+    } else {
+        let idx = single_index(config.monitor, &list);
+        hz(&list[idx.min(list.len() - 1)])
+    }
 }
