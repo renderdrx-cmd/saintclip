@@ -1264,6 +1264,27 @@ fn build_app(b: &mut Builder, app: &super::App) {
         "toast_pos",
     );
 
+    b.sub("Updates", "Checks GitHub Releases only: no telemetry, no account, no upload");
+    b.toggle(
+        "Download updates automatically",
+        c.auto_download_updates,
+        Act::SetKey("auto_download_updates", None),
+    );
+    b.toggle(
+        "Install updates automatically",
+        c.auto_install_updates,
+        Act::SetKey("auto_install_updates", None),
+    );
+    b.button("Check for updates", false, Act::Button("check_updates"));
+    b.text(&app.update_status());
+    if app.update_show_download() {
+        b.button("Download update", false, Act::Button("download_update"));
+    }
+    if app.update_show_install() {
+        b.button("Install update", true, Act::Button("install_update"));
+    }
+    b.text("Updates are installed only when idle (no long recording, player closed).");
+
     b.sub("Settings backup", "Save all settings to a file, or load them from one");
     b.text("The file contains profiles, hotkeys, paths, audio and every other setting.");
     b.button("Save settings…", false, Act::Button("save_settings"));

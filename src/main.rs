@@ -32,6 +32,7 @@ mod thumbs;
 mod toast;
 mod tray;
 mod ui;
+mod update;
 mod util;
 
 use config::Config;
@@ -100,6 +101,15 @@ fn main() {
 
     // Autostart starts with `--tray`: no window, only tray + hotkeys.
     let tray_only = std::env::args().any(|a| a.eq_ignore_ascii_case("--tray"));
+
+    // The installer calls `saintclip.exe --exit` before it replaces the exe:
+    // close the running instance through the normal tray exit path and wait
+    // until its process has ended.
+    if std::env::args().any(|a| a.eq_ignore_ascii_case("--exit")) {
+        let closed = update::close_running_instance();
+        log::info(&format!("Exit helper: running instance closed = {closed}."));
+        return;
+    }
 
     if another_instance_running(tray_only) {
         log::info(if tray_only {
@@ -174,25 +184,44 @@ fn main() {
         if config.start_minimized { "on" } else { "off" }
     ));
 
-    if let Err(e) = ui::run_ui(config, warning, tray_only) {
-        log::error(&format!("Fatal error: {e:#}"));
-        // Show a dialog if the UI cannot start at all.
-        unsafe {
-            let text = format!(
-                "saintclip could not start:\n{e:#}\n\nDetails: {}",
-                Config::log_path().display()
-            );
-            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-            let _ = windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
-                None,
-                windows::core::PCWSTR(wide.as_ptr()),
-                windows::core::w!("saintclip – Error"),
-                windows::Win32::UI::WindowsAndMessaging::MB_OK
-                    | windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
-            );
+    let result = ui::run_ui(config.clone(), warning, tray_only);
+    match result {
+        Ok(exit) => {
+            if let Some(installer) = exit.installer {
+                let mut cmd = std::process::Command::new(&installer);
+                cmd.arg("/VERYSILENT")
+                    .arg("/SUPPRESSMSGBOXES")
+                    .arg("/NORESTART")
+                    .arg("/AUTOUPDATE=1");
+                if exit.tray {
+                    cmd.arg("/TRAY=1");
+                }
+                match cmd.spawn() {
+                    Ok(child) => log::info(&format!("Installer started (pid {}).", child.id())),
+                    Err(e) => log::error(&format!("Could not start the installer: {e}")),
+                }
+            }
         }
-        log::error("saintclip main exits with code 1 (fatal start error).");
-        std::process::exit(1);
+        Err(e) => {
+            log::error(&format!("Fatal error: {e:#}"));
+            // Show a dialog if the UI cannot start at all.
+            unsafe {
+                let text = format!(
+                    "saintclip could not start:\n{e:#}\n\nDetails: {}",
+                    Config::log_path().display()
+                );
+                let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                let _ = windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                    None,
+                    windows::core::PCWSTR(wide.as_ptr()),
+                    windows::core::w!("saintclip – Error"),
+                    windows::Win32::UI::WindowsAndMessaging::MB_OK
+                        | windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+                );
+            }
+            log::error("saintclip main exits with code 1 (fatal start error).");
+            std::process::exit(1);
+        }
     }
     log::info("saintclip main exits normally (exit code 0).");
 }

@@ -264,6 +264,10 @@ pub struct Config {
     pub sound_alerts: bool,
     /// Start minimized to the tray.
     pub start_minimized: bool,
+    /// Download newer releases from GitHub automatically (default on).
+    pub auto_download_updates: bool,
+    /// Install downloaded updates automatically when idle (default on).
+    pub auto_install_updates: bool,
     /// "monitor" (full monitor), "16:9", "16:10" or "4:3".
     pub aspect_ratio: String,
     /// Per-game recorder overrides (empty by default).
@@ -310,6 +314,8 @@ impl Default for Config {
             use_recycle_bin: true,
             sound_alerts: false,
             start_minimized: false,
+            auto_download_updates: true,
+            auto_install_updates: true,
             aspect_ratio: "monitor".to_string(),
             custom_games: Vec::new(),
         }
@@ -978,6 +984,8 @@ mod tests {
         assert!(c.use_recycle_bin);
         assert!(!c.sound_alerts);
         assert!(!c.start_minimized);
+        assert!(c.auto_download_updates);
+        assert!(c.auto_install_updates);
         assert_eq!(c.aspect_ratio, "monitor");
         assert!(c.custom_games.is_empty());
         assert_eq!(parse_hotkey("F9"), Some(0x78));

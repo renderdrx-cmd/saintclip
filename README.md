@@ -1,8 +1,9 @@
 # saintclip
 
 Lightweight clipping software for Windows: a Medal-style layout for weak PCs.
-A single EXE, no Electron, no webview, no login, no cloud, no server, no telemetry, no network features.
-Everything stays local.
+A single EXE, no Electron, no webview, no login, no cloud, no server, no telemetry.
+The only network connection is the update check and the installer download from GitHub Releases (no account, no upload, no other server).
+Everything else stays local.
 
 **Status:** v0.1.0. The UI follows the structure of the Medal app (sidebar, recorder panel, gallery, player, settings page) but keeps our monochrome palette. The code targets Windows and is cross-checked on Linux with `cargo-xwin` for `x86_64-pc-windows-msvc`. The Windows runtime (Direct2D UI, WGC, encoder, audio, tray, hotkeys, toast, player, thumbnails) must be tested on the target PC - see the checklist below.
 
@@ -84,6 +85,7 @@ The gear in the sidebar opens a full settings page with its own left sidebar: **
 
 - **Sound alerts:** short quiet sound on clip, bookmark and screenshot (default off).
 - **Overlay:** Toast on/off and corner (top left, top right, bottom left, bottom right). The toast is a topmost window and stays visible above fullscreen games.
+- **Updates:** Download updates automatically (default on), Install updates automatically (default on), Check for updates. Shows the status line (`Up to date`, `Update 0.2.0 available`, `Downloading update…`, `Update ready · installs when idle`, `Update ready`, `Update failed`). With Install off, the downloaded update waits and an `Install update` button appears. The app checks GitHub Releases a few seconds after start and then every 6 hours; the only network contact is GitHub (no telemetry, no account, no upload, no other server). An update installs only when no long recording runs and the player is closed; the installer runs silently, keeps config, favorites, albums, tags, clips and autostart, and starts saintclip again (in the tray when it ran hidden there).
 - **Windows:** Start with Windows (same registry entry as the installer) and Start minimized to tray.
 - **Advanced:** Capture mouse cursor, Aspect ratio Monitor / 16:9 / 16:10 / 4:3 (center crop), Audio bitrate (64-320 kbit/s), Buffer size (64-1024 MB), Open logs folder, Copy log.
 - **Help:** Report a bug (mailto to renderdrx@gmail.com), Open logs.
@@ -334,7 +336,7 @@ Not executed (Windows runtime): Direct2D drawing, theme switch, mouse/keyboard h
 ## Known limits (v0.1)
 
 - No window/screen picker, only whole monitors; a monitor resolution change at runtime is not detected automatically (the video pipeline restarts on a settings change, auto setup or game scene change).
-- No cloud, no upload, no login, no telemetry.
+- No cloud, no upload, no login, no telemetry. The only network connection is the update check and the installer download from GitHub Releases (`renderdrx-cmd/saintclip`); no other server is contacted.
 - Hardware encoders run via Media Foundation; if a vendor MFT rejects system memory input, the software fallback is used (check the log).
 - Old clips without a cached thumbnail use the Windows shell thumbnail; without a codec/provider the card shows an "MP4" placeholder.
 - Game detection is a heuristic (known process names or a fullscreen window of another process); borderless windowed games are recognized by process name.

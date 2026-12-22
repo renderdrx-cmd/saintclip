@@ -38,6 +38,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
+RestartApplications=no
 MinVersion=10.0
 LanguageDetectionMethod=uilanguage
 
@@ -57,6 +58,8 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{a
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Start {#AppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppExe}"; Parameters: "--tray"; Flags: nowait; Check: RestartInTray
+Filename: "{app}\{#AppExe}"; Flags: nowait; Check: RestartNormal
 
 [Code]
 const
@@ -66,6 +69,35 @@ const
 var
   PrevAutostart: Boolean;
 
+// Update started by the app itself (`/AUTOUPDATE=1`): start the app again
+// after the silent install. `/TRAY=1` restarts it hidden in the tray.
+function IsAutoUpdate(): Boolean;
+begin
+  Result := ExpandConstant('{param:AUTOUPDATE|0}') = '1';
+end;
+
+function RestartInTray(): Boolean;
+begin
+  Result := IsAutoUpdate() and (ExpandConstant('{param:TRAY|0}') = '1');
+end;
+
+function RestartNormal(): Boolean;
+begin
+  Result := IsAutoUpdate() and (ExpandConstant('{param:TRAY|0}') <> '1');
+end;
+
+// Ask the running saintclip to exit through its normal tray exit path and
+// wait until the process is gone. Works for silent and normal installs.
+procedure CloseRunningSaintclip();
+var
+  Exe: String;
+  ResultCode: Integer;
+begin
+  Exe := ExpandConstant('{localappdata}\Programs\{#AppName}\{#AppExe}');
+  if FileExists(Exe) then
+    Exec(Exe, '--exit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
 // Remember the previous autostart state at the very beginning (before an old
 // version is uninstalled). The old uninstaller removes the Run entry.
 function InitializeSetup(): Boolean;
@@ -74,7 +106,14 @@ var
 begin
   PrevAutostart := RegQueryStringValue(HKEY_CURRENT_USER, RunKey, RunValue, Existing)
     and (Existing <> '');
+  CloseRunningSaintclip();
   Result := True;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  CloseRunningSaintclip();
+  Result := '';
 end;
 
 // Set or delete the autostart entry (HKCU, no admin) according to the task.

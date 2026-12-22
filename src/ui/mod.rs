@@ -25,6 +25,7 @@ use crate::storage;
 use crate::theme::Theme;
 use crate::thumbs;
 use crate::toast::Toast;
+use crate::update;
 use crate::tray::{
     create_app_icon, Tray, CMD_EXIT, CMD_OPEN_CONFIG, CMD_OPEN_FOLDER, CMD_SAVE, CMD_SHOW, WM_TRAYICON,
 };
@@ -33,6 +34,7 @@ use draw::Renderer;
 use layout::{compute, slider_fraction, Layout, Rect};
 use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
+use std::sync::{Arc, Mutex};
 use std::fs;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -70,6 +72,10 @@ const TIMER_ID: usize = 1;
 pub const WM_SHOW_FROM_SECOND: u32 = WM_APP + 2;
 /// Internal message: process one import file, then post again.
 const WM_IMPORT_STEP: u32 = WM_APP + 4;
+/// Internal message: an update worker has news (see update_inbox).
+const WM_UPDATE_EVENT: u32 = WM_APP + 5;
+/// Posted by `saintclip.exe --exit` (called by the installer).
+const WM_EXIT_FOR_UPDATE: u32 = WM_APP + 6;
 const WINDOW_CLASS_NAME: PCWSTR = w!("SaintclipMainWindow");
 const WINDOW_TITLE: PCWSTR = w!("saintclip");
 /// Minimum logical client size (the layout stays clean at and above this).
@@ -162,6 +168,19 @@ pub enum CtxAct {
     AddToAlbum,
     RemoveFromAlbum,
     EditTags,
+}
+
+enum UpdateMsg {
+    CheckDone(Result<Option<update::AvailableUpdate>, String>),
+    DownloadDone(Result<(String, PathBuf), String>),
+}
+
+/// Returned by `run_ui` when the app exits normally.
+pub struct UiExit {
+    /// Installer to run after the app has exited (automatic update).
+    pub installer: Option<PathBuf>,
+    /// Start the app hidden in the tray after the installer.
+    pub tray: bool,
 }
 
 /// Decoded photo shown in the big in-app view (pixels in memory, no open file).
@@ -325,6 +344,17 @@ pub struct App {
     icon: HICON,
     tick: u32,
     last_tip: String,
+    window_hidden: bool,
+    update_phase: update::UpdatePhase,
+    update_available: Option<update::AvailableUpdate>,
+    update_downloaded: Option<PathBuf>,
+    update_inbox: Arc<Mutex<Vec<UpdateMsg>>>,
+    update_job: bool,
+    update_manual_download: bool,
+    update_install_requested: bool,
+    next_update_check: u32,
+    pending_installer: Option<PathBuf>,
+    install_tray: bool,
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -1111,6 +1141,7 @@ impl App {
             }
             let _ = SetForegroundWindow(self.hwnd);
         }
+        self.window_hidden = false;
     }
 
     fn choose_folder(&mut self) -> Option<PathBuf> {
@@ -3152,6 +3183,21 @@ impl App {
             "auto_tune" => self.run_auto_setup(),
             "save_settings" => self.save_settings_file(),
             "load_settings" => self.load_settings_file(),
+            "check_updates" => self.start_update_check(),
+            "download_update" => {
+                if matches!(self.update_phase, update::UpdatePhase::Available { .. }) {
+                    self.update_manual_download = true;
+                    self.run_update_actions();
+                    self.invalidate();
+                }
+            }
+            "install_update" => {
+                if self.update_downloaded.is_some() {
+                    self.update_install_requested = true;
+                    self.run_update_actions();
+                    self.invalidate();
+                }
+            }
             "add_game" => {
                 if let Some(path) = self.choose_game_exe() {
                     let name = path
@@ -3198,6 +3244,14 @@ impl App {
                 }
             }
             "start_minimized" => self.apply_full(|c| c.start_minimized = on),
+            "auto_download_updates" => {
+                self.apply_full(|c| c.auto_download_updates = on);
+                self.run_update_actions();
+            }
+            "auto_install_updates" => {
+                self.apply_full(|c| c.auto_install_updates = on);
+                self.run_update_actions();
+            }
             "capture_cursor" => self.apply_full(|c| c.capture_cursor = on),
             "mic_test" => self.mic_test = on,
             "autostart" => {
@@ -4071,6 +4125,256 @@ impl App {
         self.start_import(paths);
     }
 
+    // ------------------------------------------------------------------
+    // Automatic updates (GitHub releases only)
+    // ------------------------------------------------------------------
+
+    pub(crate) fn update_status(&self) -> String {
+        update::status_text(
+            &self.update_phase,
+            self.config.auto_install_updates,
+            self.update_install_requested,
+        )
+    }
+
+    pub(crate) fn update_show_download(&self) -> bool {
+        matches!(self.update_phase, update::UpdatePhase::Available { .. })
+            && !self.config.auto_download_updates
+            && !self.update_manual_download
+            && !self.update_job
+    }
+
+    pub(crate) fn update_show_install(&self) -> bool {
+        self.update_downloaded.is_some()
+            && matches!(self.update_phase, update::UpdatePhase::Ready { .. })
+            && !self.update_job
+    }
+
+    fn start_update_check(&mut self) {
+        if self.update_job
+            || self.update_downloaded.is_some()
+            || matches!(
+                self.update_phase,
+                update::UpdatePhase::Checking
+                    | update::UpdatePhase::Downloading
+                    | update::UpdatePhase::Ready { .. }
+            )
+        {
+            return;
+        }
+        self.update_phase = update::UpdatePhase::Checking;
+        self.update_job = true;
+        self.invalidate();
+        let inbox = self.update_inbox.clone();
+        let hwnd_addr = self.hwnd.0 as usize;
+        let spawned = std::thread::Builder::new()
+            .name("saintclip-update-check".into())
+            .spawn(move || {
+                let res = update::fetch_latest_release().and_then(|body| {
+                    let rel = update::parse_release(&body)?;
+                    if update::is_newer(&rel.version, env!("CARGO_PKG_VERSION")) {
+                        match rel.asset {
+                            Some(a) => Ok(Some(update::AvailableUpdate {
+                                version: rel.version,
+                                url: a.url,
+                                size: a.size,
+                                digest: a.digest,
+                            })),
+                            None => Err(format!(
+                                "release {} has no installer asset {}",
+                                rel.version,
+                                update::asset_name(&rel.version)
+                            )),
+                        }
+                    } else {
+                        Ok(None)
+                    }
+                });
+                if let Ok(mut q) = inbox.lock() {
+                    q.push(UpdateMsg::CheckDone(res));
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(hwnd_addr as *mut c_void),
+                        WM_UPDATE_EVENT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
+        if spawned.is_err() {
+            self.update_job = false;
+            self.update_phase = update::UpdatePhase::Failed;
+            log::warn("Update check: could not start worker thread.");
+        }
+    }
+
+    fn start_download(&mut self) {
+        let Some(avail) = self.update_available.clone() else {
+            return;
+        };
+        if self.update_job {
+            return;
+        }
+        self.update_phase = update::UpdatePhase::Downloading;
+        self.update_job = true;
+        self.invalidate();
+        let inbox = self.update_inbox.clone();
+        let hwnd_addr = self.hwnd.0 as usize;
+        let version = avail.version.clone();
+        let spawned = std::thread::Builder::new()
+            .name("saintclip-update-download".into())
+            .spawn(move || {
+                let dir = update::updates_dir();
+                let res = update::download_installer(&avail, &dir).map(|p| (version, p));
+                if let Ok(mut q) = inbox.lock() {
+                    q.push(UpdateMsg::DownloadDone(res));
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(hwnd_addr as *mut c_void),
+                        WM_UPDATE_EVENT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
+        if spawned.is_err() {
+            self.update_job = false;
+            self.update_phase = update::UpdatePhase::Failed;
+            log::warn("Update download: could not start worker thread.");
+        }
+    }
+
+    fn poll_update(&mut self) {
+        let msgs: Vec<UpdateMsg> = match self.update_inbox.lock() {
+            Ok(mut q) => q.drain(..).collect(),
+            Err(_) => return,
+        };
+        if msgs.is_empty() {
+            return;
+        }
+        for msg in msgs {
+            self.update_job = false;
+            match msg {
+                UpdateMsg::CheckDone(Ok(Some(avail))) => {
+                    log::info(&format!(
+                        "Update check: update {} available ({} bytes).",
+                        avail.version, avail.size
+                    ));
+                    self.update_phase = update::UpdatePhase::Available {
+                        version: avail.version.clone(),
+                    };
+                    self.update_available = Some(avail);
+                    self.update_downloaded = None;
+                    self.update_manual_download = false;
+                    self.update_install_requested = false;
+                }
+                UpdateMsg::CheckDone(Ok(None)) => {
+                    log::info(&format!(
+                        "Update check: up to date (v{}).",
+                        env!("CARGO_PKG_VERSION")
+                    ));
+                    self.update_phase = update::UpdatePhase::UpToDate;
+                    self.update_available = None;
+                }
+                UpdateMsg::CheckDone(Err(e)) => {
+                    log::warn(&format!("Update check failed: {e}"));
+                    self.update_phase = update::UpdatePhase::Failed;
+                }
+                UpdateMsg::DownloadDone(Ok((version, path))) => {
+                    let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    log::info(&format!(
+                        "Update downloaded: {} ({bytes} bytes).",
+                        path.display()
+                    ));
+                    self.update_phase = update::UpdatePhase::Ready { version };
+                    self.update_downloaded = Some(path);
+                    self.update_available = None;
+                    self.update_manual_download = false;
+                }
+                UpdateMsg::DownloadDone(Err(e)) => {
+                    log::warn(&format!("Update download failed: {e}"));
+                    self.update_phase = update::UpdatePhase::Failed;
+                    self.update_available = None;
+                    self.update_manual_download = false;
+                }
+            }
+        }
+        self.invalidate();
+    }
+
+    fn run_update_actions(&mut self) {
+        if self.pending_installer.is_some() {
+            return;
+        }
+        let busy = update::update_busy(
+            self.last_status.long_recording,
+            self.view == View::Player || self.player.is_some() || self.photo.is_some(),
+        );
+        if !self.update_job {
+            let available = self.update_available.is_some()
+                && self.update_downloaded.is_none()
+                && matches!(self.update_phase, update::UpdatePhase::Available { .. });
+            if update::should_download(
+                self.config.auto_download_updates,
+                self.update_manual_download,
+                available,
+                busy,
+            ) {
+                self.start_download();
+                return;
+            }
+            let ready = self.update_downloaded.is_some()
+                && matches!(self.update_phase, update::UpdatePhase::Ready { .. });
+            if update::should_install(
+                self.config.auto_install_updates,
+                self.update_install_requested,
+                ready,
+                busy,
+            ) {
+                self.begin_install();
+            }
+        }
+    }
+
+    fn begin_install(&mut self) {
+        let Some(path) = self.update_downloaded.clone() else {
+            return;
+        };
+        self.update_job = true;
+        log::info(&format!("Starting installer … ({})", path.display()));
+        let _ = self.library.save();
+        if let Err(e) = self.favorites.save() {
+            log::warn(&format!("Could not save favorites before update: {e}"));
+        }
+        self.save_config();
+        self.pending_installer = Some(path);
+        self.install_tray = self.window_hidden;
+        // Same clean exit as the tray Exit: WM_DESTROY -> cleanup -> WM_QUIT.
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+
+    fn update_tick(&mut self) {
+        if self.tick == self.next_update_check {
+            self.next_update_check = self.tick.wrapping_add(update::CHECK_INTERVAL_TICKS);
+            let can_check = !self.update_job
+                && self.update_downloaded.is_none()
+                && !matches!(
+                    self.update_phase,
+                    update::UpdatePhase::Checking
+                        | update::UpdatePhase::Downloading
+                        | update::UpdatePhase::Ready { .. }
+                );
+            if can_check {
+                self.start_update_check();
+            }
+        }
+        self.run_update_actions();
+    }
+
     fn tick(&mut self) {
         // Thumbnails of imported clips: one per tick, sequential and cheap.
         if let Some(path) = self.thumb_queue.pop_front() {
@@ -4204,6 +4508,13 @@ impl App {
             self.update_tray_tip();
         }
         if self.view == View::Player && self.player.is_some() {
+            changed = true;
+        }
+        // Automatic update checks (startup delay, then every 6 hours) and
+        // pending download/install steps. No extra timer, no idle work.
+        let before_update = self.update_phase.clone();
+        self.update_tick();
+        if self.update_phase != before_update {
             changed = true;
         }
         // Live mic level: repaint only while the mic meter is visible or the
@@ -4577,7 +4888,17 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 app.view = View::Main;
                 log::info("Window hidden to tray; player closed, decoder released.");
             }
+            app.window_hidden = true;
             let _ = ShowWindow(hwnd, SW_HIDE);
+            LRESULT(0)
+        }
+        WM_UPDATE_EVENT => {
+            app.poll_update();
+            LRESULT(0)
+        }
+        WM_EXIT_FOR_UPDATE => {
+            log::info("Exit requested for update (window will be destroyed).");
+            let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_QUERYENDSESSION => {
@@ -4612,7 +4933,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
 /// Starts the engine and UI and runs until exit. `tray_only` (autostart with
 /// `--tray`) and the "Start minimized to tray" option keep the window hidden;
 /// tray and hotkeys stay active.
-pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) -> Result<()> {
+pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) -> Result<UiExit> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
@@ -4702,6 +5023,17 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         icon: window_icon,
         tick: 0,
         last_tip: String::new(),
+        window_hidden: hide_on_start,
+        update_phase: update::UpdatePhase::Idle,
+        update_available: None,
+        update_downloaded: None,
+        update_inbox: Arc::new(Mutex::new(Vec::new())),
+        update_job: false,
+        update_manual_download: false,
+        update_install_requested: false,
+        next_update_check: update::STARTUP_CHECK_TICKS,
+        pending_installer: None,
+        install_tray: false,
     });
     app.refresh_shown();
     app.refresh_profiles();
@@ -4849,9 +5181,13 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         "UI message loop ended: {exit_reason} (exit code {exit_code})."
     ));
 
+    let exit = UiExit {
+        installer: app.pending_installer.take(),
+        tray: app.install_tray,
+    };
     drop(app);
     log::info("saintclip stopped.");
-    Ok(())
+    Ok(exit)
 }
 
 #[cfg(test)]
