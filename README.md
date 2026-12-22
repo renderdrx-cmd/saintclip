@@ -5,7 +5,7 @@ A single EXE, no Electron, no webview, no login, no cloud, no server, no telemet
 The only network connection is the update check and the installer download from GitHub Releases (no account, no upload, no other server).
 Everything else stays local.
 
-**Status:** v0.1.0. The UI follows the structure of the Medal app (sidebar, recorder panel, gallery, player, settings page) but keeps our monochrome palette. The code targets Windows and is cross-checked on Linux with `cargo-xwin` for `x86_64-pc-windows-msvc`. The Windows runtime (Direct2D UI, WGC, encoder, audio, tray, hotkeys, toast, player, thumbnails) must be tested on the target PC - see the checklist below.
+**Status:** v0.1.1. The UI follows the structure of the Medal app (sidebar, recorder panel, gallery, player, settings page) but keeps our monochrome palette. The code targets Windows and is cross-checked on Linux with `cargo-xwin` for `x86_64-pc-windows-msvc`. The Windows runtime (Direct2D UI, WGC, encoder, audio, tray, hotkeys, toast, player, thumbnails) must be tested on the target PC - see the checklist below.
 
 ## Look and theme
 
@@ -166,7 +166,7 @@ Build the installer (builds `saintclip.exe` in release mode first, version from 
 powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 ```
 
-Result: `dist\saintclip-0.1.0-setup.exe`. With `-SkipBuild` the existing `target\release\saintclip.exe` is packaged.
+Result: `dist\saintclip-0.1.1-setup.exe`. With `-SkipBuild` the existing `target\release\saintclip.exe` is packaged.
 
 - **Location:** per-user installation without admin rights into `%LOCALAPPDATA%\Programs\saintclip`. Installer language: English.
 - **Shortcuts:** Start menu entry `saintclip` (with icon, so it appears in Windows search); desktop shortcut optional.
