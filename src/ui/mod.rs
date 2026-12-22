@@ -864,6 +864,7 @@ impl App {
         // folder stay visible. Entries whose file is gone disappear completely:
         // from the library file, albums, tags, favorites and the thumbnail cache.
         let mut lib_changed = false;
+        let mut fav_removed = false;
         let meta_entries: Vec<(PathBuf, u64)> = self
             .library
             .clips
@@ -884,7 +885,9 @@ impl App {
                 self.library.remove_clip(&path);
                 thumbs::remove_thumb(&path);
                 if let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
-                    self.favorites.set(&name, false);
+                    if self.favorites.set(&name, false) {
+                        fav_removed = true;
+                    }
                 }
                 log::info(&format!("Removed missing file from library: {}", path.display()));
                 lib_changed = true;
@@ -938,7 +941,7 @@ impl App {
             .iter()
             .map(|c| c.file_name.to_lowercase())
             .collect();
-        let fav_changed = self.favorites.retain_names(|n| names.contains(n));
+        let fav_changed = fav_removed || self.favorites.retain_names(|n| names.contains(n));
         if fav_changed {
             if let Err(e) = self.favorites.save() {
                 log::warn(&format!("Could not save favorites: {e}"));
@@ -4995,7 +4998,7 @@ impl App {
                             None => Err(format!(
                                 "release {} has no installer asset {}",
                                 rel.version,
-                                update::asset_name(&rel.version)
+                                update::asset_hint(&rel.version)
                             )),
                         }
                     } else {
@@ -5287,23 +5290,33 @@ impl App {
 
         // Refresh stored drive space about every 5 s (cheap Win32 call).
         self.tick = self.tick.wrapping_add(1);
-        // Once per second check only the visible cards: a file that disappeared
-        // is removed from library, albums, favorites and thumbnails at once.
-        if self.tick % 5 == 0 && self.view == View::Main && !self.clips.is_empty() {
-            let l = compute(self);
-            let area = l.main.cards_area;
-            let mut any_missing = false;
-            for card in &l.main.cards {
-                if card.rect.bottom() < area.y || card.rect.y > area.bottom() {
-                    continue;
-                }
-                if let Some(clip) = self.clips.get(card.index) {
-                    let exists = fs::metadata(&clip.path)
-                        .map(|m| m.is_file())
-                        .unwrap_or(false);
-                    if !exists {
-                        any_missing = true;
-                        break;
+        // Once per second check visible cards and the open player/photo file:
+        // a file that disappeared is removed from library, albums, favorites
+        // and thumbnails at once, also while the player or photo view is open.
+        if self.tick % 5 == 0 && !self.clips.is_empty() {
+            let mut any_missing = self
+                .player_path
+                .as_ref()
+                .is_some_and(|p| !p.is_file())
+                || self
+                    .photo
+                    .as_ref()
+                    .is_some_and(|p| !p.path.is_file());
+            if !any_missing {
+                let l = compute(self);
+                let area = l.main.cards_area;
+                for card in &l.main.cards {
+                    if card.rect.bottom() < area.y || card.rect.y > area.bottom() {
+                        continue;
+                    }
+                    if let Some(clip) = self.clips.get(card.index) {
+                        let exists = fs::metadata(&clip.path)
+                            .map(|m| m.is_file())
+                            .unwrap_or(false);
+                        if !exists {
+                            any_missing = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -5311,16 +5324,6 @@ impl App {
                 self.reload_gallery();
                 changed = true;
             }
-        }
-        // A photo in the big view that disappears closes the view.
-        if self.photo.is_some()
-            && self
-                .photo
-                .as_ref()
-                .is_some_and(|p| !p.path.is_file())
-        {
-            self.reload_gallery();
-            changed = true;
         }
         if self.tick % 25 == 0 {
             self.drive = storage::drive_space(&self.config.resolved_save_dir());

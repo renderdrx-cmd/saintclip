@@ -48,7 +48,7 @@ use std::fs;
 use std::time::Duration;
 
 /// Mutex name of the single instance (current session only).
-const INSTANCE_MUTEX: windows::core::PCWSTR = windows::core::w!("Local\\saintclip-single-instance");
+const INSTANCE_MUTEX: windows::core::PCWSTR = windows::core::w!("saintclip-single");
 
 /// Single instance: returns true when an instance is already running.
 /// A second start brings the existing window to the front (except with

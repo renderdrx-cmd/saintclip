@@ -131,6 +131,27 @@ pub fn asset_name(version: &str) -> String {
     format!("saintclip-{version}-setup.exe")
 }
 
+/// Core version without prerelease/build suffix, e.g. `9.9.9-test` -> `9.9.9`.
+fn release_base_version(version: &str) -> &str {
+    version.split(['-', '+']).next().unwrap_or(version)
+}
+
+/// Human-readable installer pattern shown when no asset matches.
+pub fn asset_hint(version: &str) -> String {
+    format!(
+        "saintclip-{}-setup*.exe",
+        release_base_version(version)
+    )
+}
+
+/// Tolerant installer asset match: `saintclip-<x.y.z>-setup*.exe` for the
+/// core version from the tag (prerelease suffixes such as `-test` are cut).
+fn matches_installer_asset(name: &str, base_version: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let prefix = format!("saintclip-{}-setup", base_version.to_ascii_lowercase());
+    lower.starts_with(&prefix) && lower.ends_with(".exe") && lower.len() >= prefix.len() + 4
+}
+
 /// Parses the GitHub "latest release" JSON and picks the installer asset.
 pub fn parse_release(json: &str) -> Result<ReleaseInfo, String> {
     let raw: RawRelease = serde_json::from_str(json).map_err(|e| format!("invalid release JSON: {e}"))?;
@@ -143,11 +164,11 @@ pub fn parse_release(json: &str) -> Result<ReleaseInfo, String> {
     if parse_version(&version).is_none() {
         return Err(format!("invalid release tag '{}'", raw.tag_name));
     }
-    let want = asset_name(&version);
+    let base_version = release_base_version(&version);
     let asset = raw
         .assets
         .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(&want))
+        .find(|a| matches_installer_asset(&a.name, base_version))
         .and_then(|a| {
             let url = a.browser_download_url.trim();
             if !url.starts_with("https://") || a.size == 0 {
@@ -549,7 +570,7 @@ pub fn close_running_instance() -> bool {
         OpenMutexW, WaitForSingleObject, SYNCHRONIZATION_ACCESS_RIGHTS,
     };
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
-    const MUTEX: PCWSTR = w!("Local\\saintclip-single-instance");
+    const MUTEX: PCWSTR = w!("saintclip-single");
     const WM_EXIT_FOR_UPDATE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 6;
     unsafe {
         if let Ok(hwnd) = FindWindowW(w!("SaintclipMainWindow"), PCWSTR::null()) {
@@ -612,6 +633,34 @@ mod tests {
                 prerelease: true
             })
         );
+    }
+
+    #[test]
+    fn asset_selection_accepts_prerelease_tags_and_setup_suffix() {
+        let json = r#"{
+            "tag_name": "v9.9.9-test",
+            "assets": [
+                {"name": "saintclip-9.9.9-setup.zip", "browser_download_url": "https://example.invalid/x.zip", "size": 10},
+                {"name": "saintclip-9.9.8-setup.exe", "browser_download_url": "https://example.invalid/old.exe", "size": 10},
+                {"name": "saintclip-9.9.9-setup.exe", "browser_download_url": "https://github.com/a/b/releases/download/v9.9.9-test/saintclip-9.9.9-setup.exe", "size": 4321, "digest": "sha256:abcd"}
+            ]
+        }"#;
+        let rel = parse_release(json).unwrap();
+        assert_eq!(rel.version, "9.9.9-test");
+        let asset = rel.asset.unwrap();
+        assert_eq!(asset.name, "saintclip-9.9.9-setup.exe");
+        assert_eq!(asset.size, 4321);
+        assert_eq!(asset.digest.as_deref(), Some("sha256:abcd"));
+        assert_eq!(asset_hint("9.9.9-test"), "saintclip-9.9.9-setup*.exe");
+
+        let suffix = r#"{"tag_name":"v1.2.3-beta","assets":[{"name":"saintclip-1.2.3-setup-test.exe","browser_download_url":"https://example.invalid/x.exe","size":7}]}"#;
+        let rel = parse_release(suffix).unwrap();
+        assert_eq!(rel.asset.unwrap().name, "saintclip-1.2.3-setup-test.exe");
+
+        let only_zip = r#"{"tag_name":"v9.9.9-test","assets":[{"name":"saintclip-9.9.9-setup.zip","browser_download_url":"https://example.invalid/x.zip","size":10}]}"#;
+        assert!(parse_release(only_zip).unwrap().asset.is_none());
+        let empty_size = r#"{"tag_name":"v9.9.9-test","assets":[{"name":"saintclip-9.9.9-setup.exe","browser_download_url":"https://example.invalid/x.exe","size":0}]}"#;
+        assert!(parse_release(empty_size).unwrap().asset.is_none());
     }
 
     #[test]

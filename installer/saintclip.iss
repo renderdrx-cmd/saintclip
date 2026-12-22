@@ -37,7 +37,9 @@ UninstallDisplayName={#AppName}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+AppMutex=saintclip-single
 CloseApplications=yes
+CloseApplicationsFilter=saintclip.exe
 RestartApplications=no
 MinVersion=10.0
 LanguageDetectionMethod=uilanguage
@@ -86,16 +88,29 @@ begin
   Result := IsAutoUpdate() and (ExpandConstant('{param:TRAY|0}') <> '1');
 end;
 
-// Ask the running saintclip to exit through its normal tray exit path and
-// wait until the process is gone. Works for silent and normal installs.
+// Ask the running saintclip to exit through its normal tray exit path.
+// Never wait for that helper process: old versions do not know --exit and
+// would start the app instead. After a short wait, fall back to taskkill if
+// the app is still running. Works for silent and normal installs.
 procedure CloseRunningSaintclip();
 var
   Exe: String;
+  Taskkill: String;
   ResultCode: Integer;
 begin
   Exe := ExpandConstant('{localappdata}\Programs\{#AppName}\{#AppExe}');
   if FileExists(Exe) then
-    Exec(Exe, '--exit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  begin
+    Exec(Exe, '--exit', '', SW_HIDE, ewNoWait, ResultCode);
+    Sleep(2000);
+    // Current session mutex plus the old 0.1.0 mutex name.
+    if CheckForMutexes('saintclip-single,Local\saintclip-single-instance') then
+    begin
+      Taskkill := ExpandConstant('{sys}\taskkill.exe');
+      Exec(Taskkill, '/IM saintclip.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Sleep(750);
+    end;
+  end;
 end;
 
 // Remember the previous autostart state at the very beginning (before an old

@@ -12,7 +12,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    EnumWindows, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE,
     WS_EX_TOOLWINDOW,
 };
@@ -109,6 +109,32 @@ fn pretty_name(exe: &str) -> String {
     stem.to_string()
 }
 
+/// True for our own executable name (never a game).
+fn is_own_exe(name: &str) -> bool {
+    let name = name.trim();
+    name.eq_ignore_ascii_case("saintclip.exe") || name.eq_ignore_ascii_case("saintclip")
+}
+
+/// True when `hwnd` is our main window or belongs to this process.
+fn is_own_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        let own = FindWindowW(
+            windows::core::w!("SaintclipMainWindow"),
+            windows::core::PCWSTR::null(),
+        )
+        .unwrap_or_default();
+        if !own.0.is_null() && own == hwnd {
+            return true;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid != 0 && pid == std::process::id()
+    }
+}
+
 fn exe_of_pid(pid: u32) -> Option<String> {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -169,13 +195,16 @@ pub fn foreground_fullscreen_window() -> Option<HWND> {
         if !covers {
             return None;
         }
+        if is_own_window(hwnd) {
+            return None;
+        }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 {
+        if pid == 0 || pid == std::process::id() {
             return None;
         }
         let exe = exe_of_pid(pid)?;
-        if exe.eq_ignore_ascii_case("explorer.exe") {
+        if exe.eq_ignore_ascii_case("explorer.exe") || is_own_exe(&exe) {
             return None;
         }
         Some(hwnd)
@@ -322,9 +351,12 @@ pub fn foreground_browser_window() -> Option<(String, String)> {
         if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() {
             return None;
         }
+        if is_own_window(hwnd) {
+            return None;
+        }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 {
+        if pid == 0 || pid == std::process::id() {
             return None;
         }
         let exe = exe_of_pid(pid)?;
@@ -340,13 +372,20 @@ pub fn foreground_browser_window() -> Option<(String, String)> {
 
 fn foreground_fullscreen() -> Option<String> {
     let hwnd = foreground_fullscreen_window()?;
+    if is_own_window(hwnd) {
+        return None;
+    }
     unsafe {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 {
+        if pid == 0 || pid == std::process::id() {
             return None;
         }
-        exe_of_pid(pid)
+        let exe = exe_of_pid(pid)?;
+        if is_own_exe(&exe) {
+            return None;
+        }
+        Some(exe)
     }
 }
 
@@ -361,6 +400,7 @@ pub fn detect() -> Option<GameInfo> {
         let mut entry: ProcessEntry32W = std::mem::zeroed();
         entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
         let mut found_known: Option<String> = None;
+        let my_pid = std::process::id();
         if Process32FirstW(snap, &mut entry).as_bool() {
             loop {
                 let name = &entry.sz_exe_file[..entry
@@ -369,7 +409,7 @@ pub fn detect() -> Option<GameInfo> {
                     .position(|c| *c == 0)
                     .unwrap_or(entry.sz_exe_file.len())];
                 let exe = String::from_utf16_lossy(name);
-                if is_known_game(&exe) {
+                if entry.th32_process_id != my_pid && !is_own_exe(&exe) && is_known_game(&exe) {
                     found_known = Some(exe);
                     break;
                 }
@@ -405,6 +445,9 @@ mod tests {
         assert!(is_known_game("  Dota2.EXE "));
         assert!(!is_known_game("explorer.exe"));
         assert!(!is_known_game("notepad.exe"));
+        assert!(is_own_exe("saintclip.exe"));
+        assert!(is_own_exe("SAINTCLIP.EXE"));
+        assert!(!is_own_exe("cs2.exe"));
     }
 
     #[test]
