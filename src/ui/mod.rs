@@ -10,6 +10,7 @@ use crate::autostart;
 use crate::autotune;
 use crate::capture::{self, MonitorInfo};
 use crate::discord;
+use crate::editor;
 use crate::config::{
     hotkey_from_parts, parse_hotkey_combo, Config, ExtraHotkey, GameSetting, Hotkey,
     HK_MOD_ALT, HK_MOD_CONTROL, HK_MOD_SHIFT, HK_MOD_WIN, MAX_AUDIO_BITRATE_KBPS,
@@ -169,6 +170,7 @@ pub enum CtxAct {
     AddToAlbum,
     RemoveFromAlbum,
     EditTags,
+    Edit,
 }
 
 enum UpdateMsg {
@@ -247,6 +249,25 @@ pub struct RenameState {
 pub struct TagEditState {
     path: PathBuf,
     buffer: String,
+}
+
+pub struct EditorState {
+    pub(crate) path: PathBuf,
+    pub(crate) duration: f64,
+    pub(crate) in_pos: f64,
+    pub(crate) out_pos: f64,
+    pub(crate) options: editor::EditOptions,
+    pub(crate) keyframes: Vec<f64>,
+    /// 0 = In handle, 1 = Out handle.
+    pub(crate) handle: u8,
+    /// 1 = dragging In, 2 = dragging Out, 3 = dragging text/sticker.
+    pub(crate) dragging: Option<u8>,
+    /// Arrow keys move the text/sticker instead of the trim handle.
+    pub(crate) focus_text: bool,
+    /// Text field receives typed characters.
+    pub(crate) text_active: bool,
+    pub(crate) saving: bool,
+    pub(crate) notice: Option<String>,
 }
 
 pub struct AlbumModalState {
@@ -337,6 +358,8 @@ pub struct App {
     player_path: Option<PathBuf>,
     player_frame: Option<PlayerFrame>,
     player_muted: bool,
+    editor: Option<EditorState>,
+    editor_rx: Option<std::sync::mpsc::Receiver<Result<editor::SaveDone, String>>>,
     used_bytes: u64,
     drive: Option<(u64, u64)>,
     fullscreen: bool,
@@ -1846,6 +1869,15 @@ impl App {
                 return;
             }
             if self.view == View::Player {
+                if let Some(ed) = self.editor.as_mut() {
+                    if ed.text_active {
+                        ed.text_active = false;
+                        self.invalidate();
+                        return;
+                    }
+                    self.close_editor();
+                    return;
+                }
                 self.close_player();
             }
             return;
@@ -2019,6 +2051,38 @@ impl App {
                 _ => {}
             }
         }
+        if self.view == View::Player && self.editor.is_some() {
+            let shift = key_down(VK_SHIFT.0);
+            if vk == 0x20 && self.editor.as_ref().is_some_and(|e| e.text_active) {
+                // Space types a space in the text field.
+                return;
+            }
+            match vk {
+                0x20 => self.editor_toggle_play(),
+                0x25 => self.editor_arrow(-1.0, 0.0, shift),
+                0x27 => self.editor_arrow(1.0, 0.0, shift),
+                0x26 => self.editor_arrow(0.0, -1.0, shift),
+                0x28 => self.editor_arrow(0.0, 1.0, shift),
+                0x08 => {
+                    if let Some(ed) = self.editor.as_mut() {
+                        if ed.text_active {
+                            ed.options.text.pop();
+                            self.invalidate();
+                        }
+                    }
+                    return;
+                }
+                0x0D => {
+                    if let Some(ed) = self.editor.as_mut() {
+                        ed.text_active = false;
+                        self.invalidate();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.view == View::Player {
             if self.photo.is_some() {
                 match vk {
@@ -2045,6 +2109,15 @@ impl App {
 
     fn on_char(&mut self, ch: char) {
         if ch.is_control() {
+            return;
+        }
+        if let Some(ed) = self.editor.as_mut() {
+            if ed.text_active && ch.is_ascii() {
+                if ed.options.text.chars().count() < 40 {
+                    ed.options.text.push(ch);
+                }
+                self.invalidate();
+            }
             return;
         }
         if self.tag_edit.is_some() {
@@ -2443,6 +2516,15 @@ impl App {
                     vec![clip.path.clone()]
                 };
                 self.remove_paths_from_active_album(&paths);
+            }
+            Some(CtxAct::Edit) => {
+                if clip.kind == MediaKind::Photo {
+                    return;
+                }
+                self.open_player(&clip.path);
+                if self.player.is_some() {
+                    self.open_editor(&clip.path);
+                }
             }
             Some(CtxAct::EditTags) => self.open_tag_edit(index),
             None => {}
@@ -3349,10 +3431,18 @@ impl App {
     }
 
     fn mouse_down_player(&mut self, l: &Layout, x: f32, y: f32) {
+        if self.editor.is_some() {
+            self.mouse_down_editor(l, x, y);
+            return;
+        }
         let p = &l.player;
         let photo_mode = self.photo.is_some();
         if p.back.contains(x, y) {
             self.close_player();
+        } else if !photo_mode && p.edit.contains(x, y) {
+            if let Some(path) = self.player_path.clone() {
+                self.open_editor(&path);
+            }
         } else if photo_mode && p.prev.contains(x, y) {
             self.photo_step(-1);
         } else if photo_mode && p.next.contains(x, y) {
@@ -3412,6 +3502,9 @@ impl App {
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
         self.mouse = (x, y);
+        if self.editor.as_ref().is_some_and(|e| e.dragging.is_some()) {
+            self.editor_drag_to(x, y);
+        }
         if let Some(kind) = self.drag {
             self.drag_slider_to(kind, x);
         }
@@ -3419,6 +3512,9 @@ impl App {
     }
 
     fn on_mouse_up(&mut self) {
+        if let Some(ed) = self.editor.as_mut() {
+            ed.dragging = None;
+        }
         if self.drag.is_some() {
             self.finish_drag();
         }
@@ -3557,6 +3653,8 @@ impl App {
     }
 
     fn close_player(&mut self) {
+        self.editor = None;
+        self.editor_rx = None;
         if self.player.take().is_some() {
             log::info("Player closed; decoder and audio released.");
         }
@@ -3609,6 +3707,424 @@ impl App {
         }
         self.invalidate();
     }
+
+    // ------------------------------------------------------------------
+    // Clip editor
+    // ------------------------------------------------------------------
+
+    fn open_editor(&mut self, path: &Path) {
+        let Some(player) = &self.player else {
+            return;
+        };
+        if self.photo.is_some() {
+            return;
+        }
+        let snap = player.snapshot();
+        let meta = editor::read_clip_meta(path);
+        let duration = if snap.duration_secs > 0.0 {
+            snap.duration_secs
+        } else {
+            meta.as_ref().map(|m| m.duration_secs).unwrap_or(0.0)
+        };
+        if duration <= 0.0 {
+            self.set_notice("Cannot edit this clip.");
+            return;
+        }
+        let mut keyframes = meta.map(|m| m.keyframes_secs).unwrap_or_default();
+        if keyframes.first().copied().unwrap_or(1.0) > editor::KEYFRAME_TOLERANCE_US as f64 / 1e6 {
+            keyframes.insert(0, 0.0);
+        }
+        self.editor = Some(EditorState {
+            path: path.to_path_buf(),
+            duration,
+            in_pos: 0.0,
+            out_pos: duration,
+            options: editor::EditOptions::default(),
+            keyframes,
+            handle: 1,
+            dragging: None,
+            focus_text: false,
+            text_active: false,
+            saving: false,
+            notice: None,
+        });
+        log::info(&format!("Editor opened: {}", path.display()));
+        self.invalidate();
+    }
+
+    fn close_editor(&mut self) {
+        if self.editor.as_ref().is_some_and(|e| e.saving) {
+            if let Some(ed) = self.editor.as_mut() {
+                ed.notice = Some("Saving…".into());
+            }
+            self.invalidate();
+            return;
+        }
+        if self.editor.take().is_some() {
+            log::info("Editor closed.");
+        }
+        self.editor_rx = None;
+        self.invalidate();
+    }
+
+    fn editor_seek(&mut self, secs: f64) {
+        let Some(ed) = self.editor.as_ref() else {
+            return;
+        };
+        let dur = ed.duration.max(0.001);
+        let target = secs.clamp(0.0, dur);
+        if let Some(p) = &self.player {
+            p.seek((target / dur) as f32);
+        }
+        self.invalidate();
+    }
+
+    fn editor_toggle_play(&mut self) {
+        let Some(ed) = self.editor.as_ref() else {
+            return;
+        };
+        let (in_pos, out_pos) = (ed.in_pos, ed.out_pos);
+        if let Some(p) = &self.player {
+            let snap = p.snapshot();
+            if snap.playing {
+                p.pause();
+            } else {
+                if snap.position_secs < in_pos - 0.02 || snap.position_secs >= out_pos - 0.02 {
+                    let dur = ed.duration.max(0.001);
+                    p.seek((in_pos / dur) as f32);
+                }
+                p.play();
+            }
+        }
+        self.invalidate();
+    }
+
+    fn editor_arrow(&mut self, dx: f32, dy: f32, shift: bool) {
+        let Some(ed) = self.editor.as_mut() else {
+            return;
+        };
+        if ed.focus_text {
+            let step = if shift { 0.05 } else { 0.01 };
+            ed.options.pos.0 = (ed.options.pos.0 + dx * step).clamp(0.02, 0.98);
+            ed.options.pos.1 = (ed.options.pos.1 + dy * step).clamp(0.02, 0.98);
+            self.invalidate();
+            return;
+        }
+        if dx == 0.0 {
+            return;
+        }
+        let step = if shift { 1.0 } else { 0.05 };
+        let dur = ed.duration;
+        if ed.handle == 0 {
+            let v = (ed.in_pos + dx as f64 * step).clamp(0.0, (ed.out_pos - 0.05).max(0.0));
+            ed.in_pos = v;
+            self.editor_seek(v);
+        } else {
+            let v = (ed.out_pos + dx as f64 * step).clamp((ed.in_pos + 0.05).min(dur), dur);
+            ed.out_pos = v;
+            self.editor_seek(v);
+        }
+        self.invalidate();
+    }
+
+    fn editor_snap_in(&self, value: f64) -> f64 {
+        let Some(ed) = self.editor.as_ref() else {
+            return value;
+        };
+        let mut best = value;
+        let mut best_d = 0.75f64;
+        for k in &ed.keyframes {
+            let d = (*k - value).abs();
+            if d < best_d {
+                best_d = d;
+                best = *k;
+            }
+        }
+        best
+    }
+
+    fn editor_start_save(&mut self) {
+        let Some(ed) = self.editor.as_mut() else {
+            return;
+        };
+        if ed.saving {
+            return;
+        }
+        if ed.out_pos <= ed.in_pos + 0.02 {
+            ed.notice = Some("Trim range is empty.".into());
+            self.invalidate();
+            return;
+        }
+        ed.saving = true;
+        ed.text_active = false;
+        ed.notice = Some("Saving…".into());
+        let req = editor::SaveRequest {
+            source: ed.path.clone(),
+            save_dir: self.config.resolved_save_dir(),
+            in_secs: ed.in_pos,
+            out_secs: ed.out_pos,
+            duration_secs: ed.duration,
+            options: ed.options.clone(),
+            bitrate_bps: self.config.bitrate_bps(0, 0),
+            audio_bitrate_bps: self.config.audio_bitrate_bps(),
+            encoder: self.config.encoder.clone(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<Result<editor::SaveDone, String>>();
+        let spawned = std::thread::Builder::new()
+            .name("saintclip-editor".into())
+            .spawn(move || {
+                let res = editor::save_edit(&req).map_err(|e| format!("{e:#}"));
+                let _ = tx.send(res);
+            });
+        match spawned {
+            Ok(_) => self.editor_rx = Some(rx),
+            Err(e) => {
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.saving = false;
+                    ed.notice = Some(format!("Save failed: {e}"));
+                }
+            }
+        }
+        self.invalidate();
+    }
+
+    fn editor_tick(&mut self) {
+        if self.editor.is_none() {
+            self.editor_rx = None;
+            return;
+        }
+        if let Some(rx) = &self.editor_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.editor_rx = None;
+                    let mut reload = false;
+                    let notice = match res {
+                        Ok(done) => {
+                            reload = true;
+                            let name = done
+                                .path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("clip")
+                                .to_string();
+                            log::info(&format!(
+                                "Editor: saved '{}' ({})",
+                                name,
+                                if done.method.starts_with("reencode") {
+                                    "re-encoded"
+                                } else {
+                                    "remux"
+                                }
+                            ));
+                            format!("Saved: {name}")
+                        }
+                        Err(e) => format!("Save failed: {e}"),
+                    };
+                    if let Some(ed) = self.editor.as_mut() {
+                        ed.saving = false;
+                        ed.notice = Some(notice);
+                    }
+                    if reload {
+                        self.reload_gallery();
+                    }
+                    self.invalidate();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.editor_rx = None;
+                    if let Some(ed) = self.editor.as_mut() {
+                        if ed.saving {
+                            ed.saving = false;
+                            ed.notice = Some("Save failed.".into());
+                        }
+                    }
+                }
+            }
+        }
+        // Preview plays only the trim range (loops back to In at Out).
+        let Some(ed) = self.editor.as_ref() else {
+            return;
+        };
+        let (in_pos, out_pos, dur) = (ed.in_pos, ed.out_pos, ed.duration.max(0.001));
+        if let Some(p) = &self.player {
+            let snap = p.snapshot();
+            if snap.playing {
+                if snap.position_secs >= out_pos - 0.02 {
+                    p.seek((in_pos / dur) as f32);
+                } else if snap.position_secs < in_pos - 0.15 {
+                    p.seek((in_pos / dur) as f32);
+                }
+            }
+        }
+    }
+
+    fn editor_timeline_secs(&self, l: &Layout, x: f32) -> f64 {
+        let Some(ed) = self.editor.as_ref() else {
+            return 0.0;
+        };
+        let tl = l.editor.timeline;
+        let frac = ((x - tl.x) / tl.w.max(1.0)).clamp(0.0, 1.0) as f64;
+        frac * ed.duration
+    }
+
+    fn mouse_down_editor(&mut self, l: &Layout, x: f32, y: f32) {
+        let e = &l.editor;
+        if e.back.contains(x, y) {
+            self.close_editor();
+            return;
+        }
+        if e.save.contains(x, y) {
+            self.editor_start_save();
+            return;
+        }
+        if e.play.contains(x, y) {
+            self.editor_toggle_play();
+            return;
+        }
+        if e.text_field.contains(x, y) {
+            if let Some(ed) = self.editor.as_mut() {
+                ed.text_active = true;
+                ed.focus_text = false;
+            }
+            self.invalidate();
+            return;
+        }
+        if e.text_clear.contains(x, y) {
+            if let Some(ed) = self.editor.as_mut() {
+                ed.options.text.clear();
+                ed.text_active = true;
+            }
+            self.invalidate();
+            return;
+        }
+        for (sp, r) in &e.speed_btns {
+            if r.contains(x, y) {
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.options.speed = *sp;
+                }
+                self.invalidate();
+                return;
+            }
+        }
+        for (st, r) in &e.sticker_btns {
+            if r.contains(x, y) {
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.options.sticker = *st;
+                    if *st != editor::Sticker::None {
+                        ed.focus_text = true;
+                    }
+                }
+                self.invalidate();
+                return;
+            }
+        }
+        for (sz, r) in &e.size_btns {
+            if r.contains(x, y) {
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.options.size = *sz;
+                }
+                self.invalidate();
+                return;
+            }
+        }
+        for (col, r) in &e.color_btns {
+            if r.contains(x, y) {
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.options.color = *col;
+                }
+                self.invalidate();
+                return;
+            }
+        }
+        if e.timeline.contains(x, y) {
+            let scale = l.scale;
+            let (in_pos, out_pos, dur) = match self.editor.as_ref() {
+                Some(ed) => (ed.in_pos, ed.out_pos, ed.duration.max(0.001)),
+                None => return,
+            };
+            let tl = e.timeline;
+            let in_x = tl.x + (in_pos / dur) as f32 * tl.w;
+            let out_x = tl.x + (out_pos / dur) as f32 * tl.w;
+            let near_in = (x - in_x).abs() <= 12.0 * scale;
+            let near_out = (x - out_x).abs() <= 12.0 * scale;
+            let secs = self.editor_timeline_secs(l, x);
+            if near_in || near_out {
+                let kind = if near_in { 0u8 } else { 1u8 };
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.handle = kind;
+                    ed.dragging = Some(kind + 1);
+                    ed.focus_text = false;
+                    ed.text_active = false;
+                }
+                self.editor_drag_to(x, y);
+            } else {
+                let kind = if (secs - in_pos).abs() <= (secs - out_pos).abs() {
+                    0u8
+                } else {
+                    1u8
+                };
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.handle = kind;
+                    ed.focus_text = false;
+                }
+                self.editor_seek(secs);
+            }
+            return;
+        }
+        if e.video.contains(x, y) {
+            if let Some(ed) = self.editor.as_mut() {
+                ed.dragging = Some(3);
+                ed.focus_text = true;
+                ed.text_active = false;
+            }
+            self.editor_drag_to(x, y);
+            return;
+        }
+        if let Some(ed) = self.editor.as_mut() {
+            ed.text_active = false;
+        }
+        self.invalidate();
+    }
+
+    fn editor_drag_to(&mut self, x: f32, y: f32) {
+        let Some(ed) = self.editor.as_ref() else {
+            return;
+        };
+        let drag = ed.dragging;
+        let dur = ed.duration.max(0.001);
+        match drag {
+            Some(1) | Some(2) => {
+                let l = compute(self);
+                let secs = self.editor_timeline_secs(&l, x);
+                if drag == Some(1) {
+                    let snapped = self.editor_snap_in(secs);
+                    if let Some(ed) = self.editor.as_mut() {
+                        ed.in_pos = snapped.clamp(0.0, (ed.out_pos - 0.05).max(0.0));
+                        ed.handle = 0;
+                    }
+                    let pos = self.editor.as_ref().map(|e| e.in_pos).unwrap_or(0.0);
+                    self.editor_seek(pos);
+                } else if let Some(ed) = self.editor.as_mut() {
+                    let out = secs.clamp((ed.in_pos + 0.05).min(dur), dur);
+                    ed.out_pos = out;
+                    ed.handle = 1;
+                    self.editor_seek(out);
+                }
+            }
+            Some(3) => {
+                let l = compute(self);
+                let v = l.editor.video;
+                let nx = ((x - v.x) / v.w.max(1.0)).clamp(0.02, 0.98);
+                let ny = ((y - v.y) / v.h.max(1.0)).clamp(0.02, 0.98);
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.options.pos = (nx, ny);
+                }
+                self.invalidate();
+            }
+            _ => {}
+        }
+    }
+
 
     // ------------------------------------------------------------------
     // Tray / timer / paint
@@ -4576,6 +5092,7 @@ impl App {
         if self.tick % 7 == 0 || long_changed {
             self.update_tray_tip();
         }
+        self.editor_tick();
         if self.view == View::Player && self.player.is_some() {
             changed = true;
         }
@@ -5094,6 +5611,8 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         player_path: None,
         player_frame: None,
         player_muted: false,
+        editor: None,
+        editor_rx: None,
         used_bytes: storage::dir_size(&save_dir),
         drive: storage::drive_space(&save_dir),
         fullscreen: false,

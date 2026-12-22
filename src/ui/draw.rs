@@ -4,6 +4,7 @@ use super::layout::{
     compute, filter_label, frac_u32, slider_knob_x, Card, Layout, Rect, SettingsLayout, Widget, WKind,
 };
 use super::{App, Filter, Tab, View};
+use crate::editor;
 use crate::gallery::{format_date_time, format_duration, MediaKind};
 use crate::theme::Theme;
 use crate::thumbs;
@@ -522,7 +523,12 @@ impl Renderer {
         match app.view {
             View::Main => self.draw_main(app, l, t, s)?,
             View::Settings => self.draw_settings(app, l, t, s)?,
-            View::Player => return self.draw_player(app, l, t, s),
+            View::Player => {
+                if app.editor.is_some() {
+                    return self.draw_editor(app, l, t, s);
+                }
+                return self.draw_player(app, l, t, s);
+            }
         }
         if let Some(popup) = &app.popup {
             self.draw_popup(popup, t, s, app)?;
@@ -2153,6 +2159,497 @@ impl Renderer {
     // Player
     // ------------------------------------------------------------------
 
+    fn draw_editor(&self, app: &App, l: &Layout, t: &Theme, s: f32) -> Result<()> {
+        let e = &l.editor;
+        let mouse = app.mouse;
+        let Some(ed) = app.editor.as_ref() else {
+            return Ok(());
+        };
+        let snap = match &app.player {
+            Some(player) => player.snapshot(),
+            None => crate::player::PlayerSnapshot {
+                duration_secs: ed.duration,
+                position_secs: 0.0,
+                playing: false,
+                muted: app.player_muted,
+                has_audio: false,
+                hw_decode: false,
+                finished: false,
+                error: None,
+            },
+        };
+        let fmt_time = |secs: f64| -> String {
+            let total = secs.max(0.0);
+            let m = (total / 60.0).floor() as i64;
+            let rem = total - m as f64 * 60.0;
+            format!("{m}:{rem:04.1}")
+        };
+        // --- Header ---
+        let back_hover = e.back.contains(mouse.0, mouse.1);
+        if back_hover {
+            self.fill_round(e.back, 6.0 * s, t.text, 0.07)?;
+        }
+        self.text(
+            "‹  Back",
+            e.back,
+            12.5,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            if back_hover { t.text } else { t.secondary },
+            1.0,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+            false,
+            s,
+        )?;
+        let fname = ed
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Clip".into());
+        self.text(
+            &format!("Edit clip  ·  {fname}"),
+            e.title,
+            12.5,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            t.secondary,
+            1.0,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+            true,
+            s,
+        )?;
+        let save_hover = e.save.contains(mouse.0, mouse.1) && !ed.saving;
+        let save_fill = if ed.saving {
+            0.04
+        } else if save_hover {
+            0.16
+        } else {
+            0.10
+        };
+        self.fill_round(e.save, 6.0 * s, t.text, save_fill)?;
+        self.text(
+            if ed.saving { "Saving…" } else { "Save clip" },
+            e.save,
+            12.5,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            if ed.saving { t.secondary } else { t.text },
+            1.0,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+            true,
+            s,
+        )?;
+        self.text(
+            "Space play/pause  ·  Arrows move In/Out handle (Shift = 1 s)  ·  Click preview, then arrows move text/sticker",
+            e.hint,
+            10.5,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            t.secondary,
+            1.0,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+            true,
+            s,
+        )?;
+
+        // --- Video preview ---
+        self.fill_round(e.video, 8.0 * s, 0x000000, 1.0)?;
+        if let Some((_, bmp)) = self.player_bitmap.as_ref() {
+            let size = unsafe { bmp.GetPixelSize() };
+            let (bw, bh) = (size.width.max(1) as f32, size.height.max(1) as f32);
+            let v = e.video;
+            let scale = (v.w / bw).min(v.h / bh);
+            let dw = bw * scale;
+            let dh = bh * scale;
+            let dest = Rect::new(v.x + (v.w - dw) * 0.5, v.y + (v.h - dh) * 0.5, dw, dh);
+            let d = d2d_rect(dest);
+            unsafe {
+                self.rt().DrawBitmap(
+                    bmp,
+                    Some(&d),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            }
+            // Preview of burned-in text/sticker at its position.
+            let cx = dest.x + ed.options.pos.0.clamp(0.0, 1.0) * dest.w;
+            let cy = dest.y + ed.options.pos.1.clamp(0.0, 1.0) * dest.h;
+            let text_upper = ed.options.text.trim().to_ascii_uppercase();
+            let has_text = !text_upper.is_empty();
+            let col_hex = match ed.options.color {
+                editor::TextColor::White => 0xFFFFFF,
+                editor::TextColor::Black => 0x000000,
+            };
+            let inv_hex = match ed.options.color {
+                editor::TextColor::White => 0x000000,
+                editor::TextColor::Black => 0xFFFFFF,
+            };
+            let factor = ed.options.size.factor();
+            let mut text_cy = cy;
+            if ed.options.sticker != editor::Sticker::None {
+                let symbol = match ed.options.sticker {
+                    editor::Sticker::Circle => "○",
+                    editor::Sticker::Square => "□",
+                    editor::Sticker::Cross => "✚",
+                    editor::Sticker::Star => "★",
+                    editor::Sticker::None => "",
+                };
+                let sy = if has_text {
+                    cy - dest.h * (7.0 * factor / 180.0) * 2.0
+                } else {
+                    cy
+                };
+                let sym_px = (dest.h * 0.16).max(10.0);
+                let sym_w = sym_px * 1.6;
+                let sym_rect = Rect::new(cx - sym_w * 0.5, sy - sym_px * 0.5, sym_w, sym_px);
+                self.text(
+                    symbol,
+                    sym_rect,
+                    sym_px / s,
+                    DWRITE_FONT_WEIGHT_BOLD,
+                    col_hex,
+                    1.0,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    false,
+                    false,
+                    s,
+                )?;
+                text_cy = sy + dest.h * 0.10 + (7.0 * factor / 180.0) * dest.h;
+            }
+            if has_text {
+                let font_px = (dest.h * 7.0 * factor / 180.0).clamp(8.0, 120.0);
+                let rect = Rect::new(cx - dest.w * 0.45, text_cy - font_px, dest.w * 0.9, font_px * 2.0);
+                for (dx, dy) in [(-1.5, 0.0), (1.5, 0.0), (0.0, -1.5), (0.0, 1.5)] {
+                    let r2 = Rect::new(rect.x + dx * s, rect.y + dy * s, rect.w, rect.h);
+                    self.text(
+                        &text_upper,
+                        r2,
+                        font_px / s,
+                        DWRITE_FONT_WEIGHT_BOLD,
+                        inv_hex,
+                        1.0,
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                        false,
+                        true,
+                        s,
+                    )?;
+                }
+                self.text(
+                    &text_upper,
+                    rect,
+                    font_px / s,
+                    DWRITE_FONT_WEIGHT_BOLD,
+                    col_hex,
+                    1.0,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    false,
+                    true,
+                    s,
+                )?;
+            }
+            // Position marker for text/sticker when focused.
+            if ed.focus_text {
+                let r = Rect::new(cx - 7.0 * s, cy - 7.0 * s, 14.0 * s, 14.0 * s);
+                self.stroke_round(r, 3.0 * s, t.text, 0.85, 1.5 * s)?;
+            }
+        } else {
+            self.text(
+                "Loading …",
+                e.video,
+                13.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                t.secondary,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+                false,
+                s,
+            )?;
+        }
+
+        // --- Timeline with In/Out handles ---
+        let tl = e.timeline;
+        self.fill_round(tl, 8.0 * s, t.line, 0.85)?;
+        let dur = ed.duration.max(0.001);
+        let in_x = tl.x + (ed.in_pos / dur).clamp(0.0, 1.0) as f32 * tl.w;
+        let out_x = tl.x + (ed.out_pos / dur).clamp(0.0, 1.0) as f32 * tl.w;
+        self.fill_round(
+            Rect::new(in_x, tl.y, (out_x - in_x).max(1.0), tl.h),
+            4.0 * s,
+            t.text,
+            0.16,
+        )?;
+        for k in &ed.keyframes {
+            let kx = tl.x + (*k / dur).clamp(0.0, 1.0) as f32 * tl.w;
+            if kx >= tl.x && kx <= tl.right() {
+                self.line(kx, tl.y + 5.0 * s, kx, tl.bottom() - 5.0 * s, t.text, 0.22, 1.0 * s)?;
+            }
+        }
+        let play_x = tl.x + (snap.position_secs / dur).clamp(0.0, 1.0) as f32 * tl.w;
+        self.line(play_x, tl.y - 3.0 * s, play_x, tl.bottom() + 3.0 * s, t.text, 0.95, 2.0 * s)?;
+        for (hx, label, active) in [
+            (in_x, "In", ed.handle == 0),
+            (out_x, "Out", ed.handle == 1),
+        ] {
+            let hr = Rect::new(hx - 3.0 * s, tl.y - 3.0 * s, 6.0 * s, tl.h + 6.0 * s);
+            self.fill_round(hr, 3.0 * s, t.text, if active { 1.0 } else { 0.7 })?;
+            let kr = 5.5 * s;
+            self.fill_circle(hx, tl.y - 3.0 * s, kr, t.text, 1.0)?;
+            if active {
+                self.fill_circle(hx, tl.y - 3.0 * s, kr * 0.45, t.bg, 1.0)?;
+            }
+            let lr = Rect::new(
+                if label == "In" { hx + 7.0 * s } else { hx - 39.0 * s },
+                tl.bottom() + 4.0 * s,
+                32.0 * s,
+                14.0 * s,
+            );
+            self.text(
+                label,
+                lr,
+                9.5,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                t.secondary,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+                false,
+                s,
+            )?;
+        }
+
+        // --- Text row ---
+        self.text(
+            "Text",
+            Rect::new(tl.x, e.text_field.y, 40.0 * s, e.text_field.h),
+            11.5,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            t.secondary,
+            1.0,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+            false,
+            s,
+        )?;
+        let field_hover = e.text_field.contains(mouse.0, mouse.1);
+        self.stroke_round(
+            e.text_field,
+            6.0 * s,
+            if ed.text_active {
+                t.text
+            } else if field_hover {
+                t.secondary
+            } else {
+                t.line
+            },
+            if ed.text_active { 0.8 } else { 0.9 },
+            1.0 * s,
+        )?;
+        let field_text = if ed.text_active {
+            format!("{}|", ed.options.text)
+        } else {
+            ed.options.text.clone()
+        };
+        if field_text.is_empty() {
+            self.text(
+                "Enter text",
+                Rect::new(e.text_field.x + 8.0 * s, e.text_field.y, e.text_field.w - 16.0 * s, e.text_field.h),
+                11.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                t.secondary,
+                0.7,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+                true,
+                s,
+            )?;
+        } else {
+            self.text(
+                &field_text,
+                Rect::new(e.text_field.x + 8.0 * s, e.text_field.y, e.text_field.w - 16.0 * s, e.text_field.h),
+                11.0,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                t.text,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+                true,
+                s,
+            )?;
+        }
+        self.draw_editor_btn("Clear", e.text_clear, false, t, s, mouse)?;
+        for (sz, r) in &e.size_btns {
+            self.draw_editor_btn(
+                sz.label(),
+                *r,
+                ed.options.size == *sz,
+                t,
+                s,
+                mouse,
+            )?;
+        }
+        for (c, r) in &e.color_btns {
+            self.draw_editor_btn(
+                c.label(),
+                *r,
+                ed.options.color == *c,
+                t,
+                s,
+                mouse,
+            )?;
+        }
+
+        // --- Sticker row ---
+        self.text(
+            "Sticker",
+            Rect::new(tl.x, e.sticker_btns[0].1.y, 60.0 * s, e.sticker_btns[0].1.h),
+            11.5,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            t.secondary,
+            1.0,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+            false,
+            s,
+        )?;
+        for (st, r) in &e.sticker_btns {
+            self.draw_editor_btn(
+                st.label(),
+                *r,
+                ed.options.sticker == *st,
+                t,
+                s,
+                mouse,
+            )?;
+        }
+
+        // --- Play / speed row ---
+        self.draw_editor_btn(
+            if snap.playing { "Pause" } else { "Play" },
+            e.play,
+            false,
+            t,
+            s,
+            mouse,
+        )?;
+        for (sp, r) in &e.speed_btns {
+            self.draw_editor_btn(sp.label(), *r, ed.options.speed == *sp, t, s, mouse)?;
+        }
+        let trim_label = format!(
+            "{}  –  {}  ({:.1} s)",
+            fmt_time(ed.in_pos),
+            fmt_time(ed.out_pos),
+            (ed.out_pos - ed.in_pos).max(0.0)
+        );
+        let speed_label = if ed.options.speed == editor::Speed::Normal {
+            String::new()
+        } else {
+            format!("  ·  Slow-Mo {} (re-encode + audio)", ed.options.speed.label())
+        };
+        self.text(
+            &format!("Trim {trim_label}{speed_label}"),
+            Rect::new(
+                e.speed_btns.last().map(|x| x.1.right()).unwrap_or(e.play.right()) + 12.0 * s,
+                e.play.y,
+                (tl.right() - (e.speed_btns.last().map(|x| x.1.right()).unwrap_or(e.play.right()) + 12.0 * s)).max(10.0),
+                e.play.h,
+            ),
+            11.5,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            t.secondary,
+            1.0,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+            false,
+            true,
+            s,
+        )?;
+
+        // --- Info line: what Save clip will do ---
+        let plan = editor::plan_trim(
+            ed.in_pos,
+            ed.out_pos,
+            ed.duration,
+            &ed.keyframes,
+            ed.options.needs_reencode(),
+        );
+        let method = match plan {
+            editor::TrimPlan::Remux { .. } => {
+                "Stream copy (remux, no re-encode)".to_string()
+            }
+            editor::TrimPlan::Reencode { reason } => format!("Re-encode (hardware encoder): {reason}"),
+        };
+        self.text(
+            &format!(
+                "Save clip: {method}  ·  Original stays unchanged, new file gets _trim"
+            ),
+            e.info,
+            11.0,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            t.secondary,
+            0.95,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+            true,
+            s,
+        )?;
+        if let Some(notice) = &ed.notice {
+            self.text(
+                notice,
+                e.status,
+                11.5,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                if notice.starts_with("Save failed") || notice.contains("empty") {
+                    t.text
+                } else {
+                    t.secondary
+                },
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+                true,
+                s,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn draw_editor_btn(
+        &self,
+        label: &str,
+        r: Rect,
+        active: bool,
+        t: &Theme,
+        s: f32,
+        mouse: (f32, f32),
+    ) -> Result<()> {
+        let hover = r.contains(mouse.0, mouse.1);
+        if active {
+            self.fill_round(r, 6.0 * s, t.text, 0.16)?;
+            self.stroke_round(r, 6.0 * s, t.text, 0.35, 1.0 * s)?;
+        } else if hover {
+            self.fill_round(r, 6.0 * s, t.text, 0.08)?;
+        } else {
+            self.stroke_round(r, 6.0 * s, t.line, 0.8, 1.0 * s)?;
+        }
+        self.text(
+            label,
+            r,
+            11.0,
+            if active {
+                DWRITE_FONT_WEIGHT_SEMI_BOLD
+            } else {
+                DWRITE_FONT_WEIGHT_MEDIUM
+            },
+            if active || hover { t.text } else { t.secondary },
+            1.0,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+            true,
+            s,
+        )
+    }
+
     fn draw_player(&self, app: &App, l: &Layout, t: &Theme, s: f32) -> Result<()> {
         let p = &l.player;
         let mouse = app.mouse;
@@ -2271,6 +2768,12 @@ impl Renderer {
             }
         }
         for (r, label, hover_on, active) in [
+            (
+                p.edit,
+                if is_photo { String::new() } else { "Edit".to_string() },
+                true,
+                false,
+            ),
             (p.star, if fav { "★" } else { "☆" }.to_string(), true, fav),
             (p.folder, "Open folder".to_string(), true, false),
             (p.delete, "Delete".to_string(), true, false),

@@ -339,6 +339,7 @@ pub struct VideoEncoder {
     config: Option<AvcConfig>,
     config_dirty: bool,
     frame_duration: i64,
+    drain_done: bool,
 }
 
 impl VideoEncoder {
@@ -436,6 +437,7 @@ impl VideoEncoder {
             config: None,
             config_dirty: false,
             frame_duration,
+            drain_done: false,
         };
         enc.refresh_sequence_header();
         guard.disarm();
@@ -631,6 +633,8 @@ impl VideoEncoder {
                         self.renegotiate_output()?;
                     }
                 }
+            } else if ev_type == METransformDrainComplete.0 as u32 {
+                self.drain_done = true;
             } else if ev_type == MEError.0 as u32 {
                 return Err(anyhow!("MFT reports MEError"));
             }
@@ -689,6 +693,74 @@ impl VideoEncoder {
         Ok(())
     }
 
+    /// Feeds one NV12 frame synchronously (used by the clip editor's
+    /// hardware re-encode) and appends any finished H.264 packets.
+    pub fn encode_frame(
+        &mut self,
+        frame: RawVideoFrame,
+        outputs: &mut Vec<RawEncodedVideo>,
+    ) -> Result<()> {
+        if !self.is_async {
+            return self.feed_sync(frame, outputs);
+        }
+        let mut pending: VecDeque<RawVideoFrame> = VecDeque::new();
+        pending.push_back(frame);
+        let start = std::time::Instant::now();
+        loop {
+            self.poll_events(outputs)?;
+            while self.need_input > 0 {
+                match pending.pop_front() {
+                    Some(f) => {
+                        self.submit(f)?;
+                        self.need_input -= 1;
+                    }
+                    None => break,
+                }
+            }
+            if pending.is_empty() {
+                self.poll_events(outputs)?;
+                return Ok(());
+            }
+            if start.elapsed() > Duration::from_secs(5) {
+                return Err(anyhow!("encoder did not accept the frame in time"));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Drains remaining packets at the end of a file encode.
+    pub fn finish_encoding(&mut self, outputs: &mut Vec<RawEncodedVideo>) -> Result<()> {
+        unsafe {
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
+        }
+        if !self.is_async {
+            loop {
+                match self.process_one_output()? {
+                    OutputStep::Sample { data, pts, duration } => {
+                        self.handle_output_data(data, pts, duration, outputs)?;
+                    }
+                    OutputStep::NeedMoreInput => break,
+                    OutputStep::StreamChanged => self.renegotiate_output()?,
+                }
+            }
+            return Ok(());
+        }
+        self.drain_done = false;
+        let start = std::time::Instant::now();
+        while !self.drain_done {
+            self.poll_events(outputs)?;
+            if start.elapsed() > Duration::from_secs(5) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.poll_events(outputs)?;
+        Ok(())
+    }
+
     /// Stops the transform and releases the hardware session. Idempotent;
     /// also runs on drop so no error path can leak an encoder session.
     fn shutdown(&mut self) {
@@ -725,6 +797,29 @@ impl Drop for VideoEncoder {
 // ---------------------------------------------------------------------------
 // Video worker
 // ---------------------------------------------------------------------------
+
+/// Opens the first usable encoder (hardware first, software fallback) for a
+/// one-shot file encode in the clip editor. The caller must call
+/// `CoInitializeEx` and `MFStartup` on this thread.
+pub fn open_best_encoder(params: &VideoParams) -> Result<VideoEncoder> {
+    let candidates = enumerate_video_candidates(&params.encoder);
+    if candidates.is_empty() {
+        return Err(anyhow!("No H.264 encoder (Media Foundation) found."));
+    }
+    let mut last_error = String::new();
+    for cand in &candidates {
+        match VideoEncoder::open(&cand.activate, &cand.name, cand.hardware, params) {
+            Ok(enc) => return Ok(enc),
+            Err(e) => {
+                last_error = format!("{}: {e:#}", cand.name);
+                log::warn(&format!("Editor: video encoder not usable: {last_error}"));
+            }
+        }
+    }
+    Err(anyhow!(
+        "No video encoder can be started. Last error: {last_error}"
+    ))
+}
 
 /// Starts the video encoder thread. `rx` delivers raw frames from the capture thread.
 pub fn spawn_video_worker(

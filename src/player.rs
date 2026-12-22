@@ -10,7 +10,7 @@
 
 pub(crate) mod prelude;
 
-mod audio;
+pub(crate) mod audio;
 mod cmd_run;
 mod frame;
 mod mf_reader;
@@ -182,3 +182,37 @@ impl Drop for Player {
     }
 }
 
+/// Decoded video frames for the clip editor.
+pub(crate) struct DecodedVideo {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) frames: Vec<(i64, Vec<u8>)>,
+}
+
+/// Decodes all video frames of a file to BGRA (upper first) for the clip
+/// editor. Runs synchronously on the calling thread and starts/stops Media
+/// Foundation for the duration of the call.
+pub(crate) fn decode_video_all(path: &Path) -> Result<DecodedVideo> {
+    unsafe {
+        use windows::Win32::Media::MediaFoundation::{
+            MFShutdown, MFStartup, MFSTARTUP_FULL, MF_VERSION,
+        };
+        MFStartup(MF_VERSION, MFSTARTUP_FULL)
+            .map_err(|e| anyhow!("Media Foundation could not be started: {e}"))?;
+        let res = (|| -> Result<DecodedVideo> {
+            let (reader, _hw, _keep) = mf_reader::create_video_reader(path, false)?;
+            let (w, h) = mf_reader::video_dimensions(&reader)?;
+            let mut frames = Vec::new();
+            while let Some((ts, bgra)) = frame::read_video_frame(&reader, w, h)? {
+                frames.push((ts, bgra));
+            }
+            Ok(DecodedVideo {
+                width: w,
+                height: h,
+                frames,
+            })
+        })();
+        let _ = MFShutdown();
+        res
+    }
+}

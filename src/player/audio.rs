@@ -16,7 +16,7 @@ pub(crate) struct PcmInfo {
 
 /// Dekodiert die Audiospur einmalig nach PCM 16 Bit. Fehler ergeben `None`
 /// (Wiedergabe laeuft dann ohne Ton weiter).
-pub(super) unsafe fn load_audio(path: &Path) -> Option<PcmInfo> {
+pub(crate) unsafe fn load_audio(path: &Path) -> Option<PcmInfo> {
     let url = wide(&path.to_string_lossy());
     let reader = MFCreateSourceReaderFromURL(PCWSTR(url.as_ptr()), None).ok()?;
     if reader.GetNativeMediaType(AUDIO_STREAM, 0).is_err() {

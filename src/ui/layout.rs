@@ -124,8 +124,27 @@ pub struct MainLayout {
     pub album_modal: Option<ModalLayout>,
 }
 
+pub struct EditorLayout {
+    pub back: Rect,
+    pub title: Rect,
+    pub save: Rect,
+    pub video: Rect,
+    pub timeline: Rect,
+    pub text_field: Rect,
+    pub text_clear: Rect,
+    pub size_btns: Vec<(crate::editor::TextSize, Rect)>,
+    pub color_btns: Vec<(crate::editor::TextColor, Rect)>,
+    pub sticker_btns: Vec<(crate::editor::Sticker, Rect)>,
+    pub play: Rect,
+    pub speed_btns: Vec<(crate::editor::Speed, Rect)>,
+    pub info: Rect,
+    pub status: Rect,
+    pub hint: Rect,
+}
+
 pub struct PlayerLayout {
     pub back: Rect,
+    pub edit: Rect,
     pub title: Rect,
     pub tags: Rect,
     pub star: Rect,
@@ -193,6 +212,7 @@ pub struct Layout {
     pub scale: f32,
     pub main: MainLayout,
     pub player: PlayerLayout,
+    pub editor: EditorLayout,
     pub settings: SettingsLayout,
 }
 
@@ -233,11 +253,13 @@ pub fn compute(app: &super::App) -> Layout {
     let h = app.client_h.max(1.0);
     let main = compute_main(app, s, w, h);
     let player = compute_player(s, w, h);
+    let editor = compute_editor(s, w, h);
     let settings = compute_settings(app, s, w, h);
     Layout {
         scale: s,
         main,
         player,
+        editor,
         settings,
     }
 }
@@ -479,6 +501,9 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         let mut entries: Vec<(&'static str, CtxAct)> = Vec::new();
         if let Some(clip) = app.clips.get(m.index) {
             entries.push(("Open", CtxAct::Play));
+            if clip.kind != crate::gallery::MediaKind::Photo {
+                entries.push(("Edit", CtxAct::Edit));
+            }
             entries.push(("Open folder", CtxAct::Folder));
             entries.push(("Rename", CtxAct::Rename));
             entries.push(("Add to album", CtxAct::AddToAlbum));
@@ -648,7 +673,8 @@ fn compute_player(s: f32, w: f32, h: f32) -> PlayerLayout {
     let delete = Rect::new(w - pad - px(76.0, s), top, px(76.0, s), px(30.0, s));
     let folder = Rect::new(delete.x - px(8.0, s) - px(104.0, s), top, px(104.0, s), px(30.0, s));
     let star = Rect::new(folder.x - px(6.0, s) - px(34.0, s), top, px(34.0, s), px(30.0, s));
-    let title = Rect::new(back.right() + px(12.0, s), top, (star.x - px(10.0, s) - (back.right() + px(12.0, s))).max(10.0), px(30.0, s));
+    let edit = Rect::new(star.x - px(6.0, s) - px(64.0, s), top, px(64.0, s), px(30.0, s));
+    let title = Rect::new(back.right() + px(12.0, s), top, (edit.x - px(10.0, s) - (back.right() + px(12.0, s))).max(10.0), px(30.0, s));
 
     let ctrl_h = px(38.0, s);
     let ctrl_y = h - pad - ctrl_h;
@@ -677,6 +703,7 @@ fn compute_player(s: f32, w: f32, h: f32) -> PlayerLayout {
     let photo_info = Rect::new(pad, ctrl_y, px(180.0, s), ctrl_h);
     PlayerLayout {
         back,
+        edit,
         title,
         tags,
         star,
@@ -692,6 +719,90 @@ fn compute_player(s: f32, w: f32, h: f32) -> PlayerLayout {
         prev,
         next,
         photo_info,
+    }
+}
+
+fn compute_editor(s: f32, w: f32, h: f32) -> EditorLayout {
+    let pad = px(20.0, s);
+    let top = px(14.0, s);
+    let back = Rect::new(pad, top, px(92.0, s), px(30.0, s));
+    let save = Rect::new(w - pad - px(110.0, s), top, px(110.0, s), px(30.0, s));
+    let title = Rect::new(
+        back.right() + px(12.0, s),
+        top,
+        (save.x - px(10.0, s) - (back.right() + px(12.0, s))).max(10.0),
+        px(30.0, s),
+    );
+    let status = Rect::new(pad, h - pad - px(24.0, s), w - 2.0 * pad, px(20.0, s));
+    let info = Rect::new(pad, h - pad - px(48.0, s), w - 2.0 * pad, px(20.0, s));
+    let row_play_y = h - pad - px(88.0, s);
+    let play = Rect::new(pad, row_play_y, px(76.0, s), px(30.0, s));
+    let mut speed_btns = Vec::new();
+    let mut sx = play.right() + px(12.0, s);
+    for sp in [crate::editor::Speed::Normal, crate::editor::Speed::Half, crate::editor::Speed::Quarter] {
+        let r = Rect::new(sx, row_play_y, px(62.0, s), px(30.0, s));
+        speed_btns.push((sp, r));
+        sx += px(68.0, s);
+    }
+    let row_stick_y = h - pad - px(130.0, s);
+    let mut sticker_btns = Vec::new();
+    let mut sx = pad + px(64.0, s);
+    for st in [
+        crate::editor::Sticker::None,
+        crate::editor::Sticker::Circle,
+        crate::editor::Sticker::Square,
+        crate::editor::Sticker::Cross,
+        crate::editor::Sticker::Star,
+    ] {
+        let r = Rect::new(sx, row_stick_y, px(64.0, s), px(28.0, s));
+        sticker_btns.push((st, r));
+        sx += px(70.0, s);
+    }
+    let row_text_y = h - pad - px(170.0, s);
+    let text_field = Rect::new(pad + px(44.0, s), row_text_y, px(180.0, s), px(28.0, s));
+    let text_clear = Rect::new(text_field.right() + px(6.0, s), row_text_y, px(48.0, s), px(28.0, s));
+    let mut size_btns = Vec::new();
+    let mut bx = text_clear.right() + px(14.0, s);
+    for sz in [
+        crate::editor::TextSize::Small,
+        crate::editor::TextSize::Medium,
+        crate::editor::TextSize::Large,
+    ] {
+        let r = Rect::new(bx, row_text_y, px(62.0, s), px(28.0, s));
+        size_btns.push((sz, r));
+        bx += px(68.0, s);
+    }
+    let mut color_btns = Vec::new();
+    bx += px(8.0, s);
+    for c in [crate::editor::TextColor::White, crate::editor::TextColor::Black] {
+        let r = Rect::new(bx, row_text_y, px(62.0, s), px(28.0, s));
+        color_btns.push((c, r));
+        bx += px(68.0, s);
+    }
+    let timeline = Rect::new(pad, h - pad - px(224.0, s), w - 2.0 * pad, px(30.0, s));
+    let video = Rect::new(
+        pad,
+        px(82.0, s),
+        (w - 2.0 * pad).max(10.0),
+        (timeline.y - px(12.0, s) - px(82.0, s)).max(10.0),
+    );
+    let hint = Rect::new(pad, px(50.0, s), w - 2.0 * pad, px(22.0, s));
+    EditorLayout {
+        back,
+        title,
+        save,
+        video,
+        timeline,
+        text_field,
+        text_clear,
+        size_btns,
+        color_btns,
+        sticker_btns,
+        play,
+        speed_btns,
+        info,
+        status,
+        hint,
     }
 }
 

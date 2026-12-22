@@ -17,6 +17,7 @@ mod clip;
 mod config;
 mod crash;
 mod discord;
+mod editor;
 mod encoder;
 mod engine;
 mod favorites;
