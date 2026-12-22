@@ -2627,6 +2627,8 @@ impl Renderer {
                 playing: false,
                 muted: app.player_muted,
                 has_audio: false,
+                audio_tracks: 0,
+                audio_track: 0,
                 hw_decode: false,
                 finished: false,
                 error: None,
@@ -3116,6 +3118,8 @@ impl Renderer {
                 playing: false,
                 muted: app.player_muted,
                 has_audio: false,
+                audio_tracks: 0,
+                audio_track: 0,
                 hw_decode: false,
                 finished: false,
                 error: Some("No clip open".to_string()),
@@ -3407,6 +3411,33 @@ impl Renderer {
             false,
             s,
         )?;
+
+        if snap.audio_tracks > 1 && !is_photo {
+            let trk_hover = p.audio_track.contains(mouse.0, mouse.1);
+            if trk_hover {
+                self.fill_round(p.audio_track, 8.0 * s, t.text, 0.10)?;
+            }
+            self.stroke_round(
+                p.audio_track,
+                8.0 * s,
+                if trk_hover { t.text } else { t.line },
+                1.0,
+                s,
+            )?;
+            let label = crate::player::audio_track_label(snap.audio_track);
+            self.text(
+                label,
+                p.audio_track,
+                11.5,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                if trk_hover { t.text } else { t.secondary },
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+                true,
+                s,
+            )?;
+        }
 
         let mute_hover = p.mute.contains(mouse.0, mouse.1);
         if mute_hover {

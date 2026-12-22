@@ -45,6 +45,11 @@ pub struct RawVideoFrame {
     pub black: bool,
 }
 
+/// Audio track index in a clip: 0 = PC/game sound (or the mixed track),
+/// 1 = microphone (only when separate audio tracks are on).
+pub const AUDIO_TRACK_GAME: u8 = 0;
+pub const AUDIO_TRACK_MIC: u8 = 1;
+
 /// Raw audio from the mixer: PCM 16 bit, 48 kHz, mono or stereo.
 pub struct RawAudioBlock {
     pub pts: i64,
@@ -53,6 +58,8 @@ pub struct RawAudioBlock {
     /// "no audio" check without any extra buffer.
     pub system_peak: f32,
     pub mic_peak: f32,
+    /// 0 = PC/game (or mixed), 1 = microphone.
+    pub track: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -1560,6 +1567,7 @@ pub fn spawn_audio_worker(
     generation: u32,
     bitrate_bps: u32,
     channels: u16,
+    separate: bool,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("saintclip-audio-enc".into())
@@ -1573,7 +1581,7 @@ pub fn spawn_audio_worker(
                         message: format!("Audio encoder thread panicked: {msg}"),
                     });
                 },
-                || audio_worker_main(rx, events, generation, bitrate_bps, channels),
+                || audio_worker_main(rx, events, generation, bitrate_bps, channels, separate),
             );
         })
         .expect("audio encoder thread could not be started")
@@ -1585,25 +1593,36 @@ fn audio_worker_main(
     generation: u32,
     bitrate_bps: u32,
     channels: u16,
+    separate: bool,
 ) {
             let channels = if channels == 1 { 1u16 } else { 2u16 };
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
-            let mut enc = match AacEncoder::open(bitrate_bps, channels) {
-                Ok(e) => e,
-                Err(e) => {
-                    let _ = events.send(EngineEvent::AudioUnavailable {
-                        generation,
-                        message: format!("AAC encoder not available: {e:#}"),
-                    });
-                    unsafe { CoUninitialize() }
-                    return;
+            let track_count = if separate { 2usize } else { 1usize };
+            let mut encs: Vec<AacEncoder> = Vec::with_capacity(track_count);
+            for _ in 0..track_count {
+                match AacEncoder::open(bitrate_bps, channels) {
+                    Ok(e) => encs.push(e),
+                    Err(e) => {
+                        let _ = events.send(EngineEvent::AudioUnavailable {
+                            generation,
+                            message: format!("AAC encoder not available: {e:#}"),
+                        });
+                        for mut old in encs {
+                            old.shutdown();
+                        }
+                        unsafe { CoUninitialize() }
+                        return;
+                    }
                 }
-            };
-            let mut pcm_bytes =
-                Vec::with_capacity(AAC_FRAME_SAMPLES * channels as usize * 2);
-            let mut peaks: VecDeque<(f32, f32)> = VecDeque::new();
+            }
+            let mut pcm_bytes: Vec<Vec<u8>> = (0..track_count)
+                .map(|_| Vec::with_capacity(AAC_FRAME_SAMPLES * channels as usize * 2))
+                .collect();
+            let mut peaks: Vec<VecDeque<(f32, f32)>> = (0..track_count)
+                .map(|_| VecDeque::new())
+                .collect();
             let mut encoded_frames: u64 = 0;
             let mut logged_first = false;
             'audio: while let Ok(block) = rx.recv() {
@@ -1611,18 +1630,24 @@ fn audio_worker_main(
                 if block.pcm.len() != expected {
                     continue; // Mixer always delivers exactly 1024 frames.
                 }
-                pcm_bytes.clear();
+                let idx = if separate {
+                    (block.track as usize).min(track_count - 1)
+                } else {
+                    0
+                };
+                pcm_bytes[idx].clear();
                 for s in &block.pcm {
-                    pcm_bytes.extend_from_slice(&s.to_le_bytes());
+                    pcm_bytes[idx].extend_from_slice(&s.to_le_bytes());
                 }
-                peaks.push_back((block.system_peak, block.mic_peak));
-                while peaks.len() > 64 {
-                    let _ = peaks.pop_front();
+                peaks[idx].push_back((block.system_peak, block.mic_peak));
+                while peaks[idx].len() > 64 {
+                    let _ = peaks[idx].pop_front();
                 }
-                match enc.encode(block.pts, &pcm_bytes) {
+                let enc = &mut encs[idx];
+                match enc.encode(block.pts, &pcm_bytes[idx]) {
                     Ok(frames) => {
                         for (pts, data) in frames {
-                            let (system_peak, mic_peak) = peaks.pop_front().unwrap_or((0.0, 0.0));
+                            let (system_peak, mic_peak) = peaks[idx].pop_front().unwrap_or((0.0, 0.0));
                             encoded_frames += 1;
                             if !logged_first {
                                 logged_first = true;
@@ -1641,7 +1666,11 @@ fn audio_worker_main(
                                 black: false,
                             };
                             if events
-                                .send(EngineEvent::AudioPacket { generation, sample })
+                                .send(EngineEvent::AudioPacket {
+                                    generation,
+                                    sample,
+                                    track: idx as u8,
+                                })
                                 .is_err()
                             {
                                 break 'audio;
@@ -1659,10 +1688,29 @@ fn audio_worker_main(
             }
             log::info(&format!(
                 "Audio encoder {} stopped ({encoded_frames} AAC frames encoded).",
-                enc.label
+                encs.iter().map(|e| e.label.as_str()).collect::<Vec<_>>().join(" + ")
             ));
             // Release the MFT before CoUninitialize (see video worker).
-            enc.shutdown();
-            drop(enc);
+            for mut enc in encs {
+                enc.shutdown();
+            }
             unsafe { CoUninitialize() }
+}
+
+/// Encodes one silent AAC frame for the configured bitrate and channel count.
+/// Used to fill missing audio frames so every audio track has the video length.
+pub fn silence_aac_frame(bitrate_bps: u32, channels: u16) -> Option<Vec<u8>> {
+    let channels = if channels == 1 { 1u16 } else { 2u16 };
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let result = (|| {
+        let mut enc = AacEncoder::open(bitrate_bps, channels).ok()?;
+        let pcm = vec![0u8; AAC_FRAME_SAMPLES * channels as usize * 2];
+        let frames = enc.encode(0, &pcm).ok()?;
+        enc.shutdown();
+        frames.into_iter().next().map(|(_, data)| data)
+    })();
+    unsafe { CoUninitialize() }
+    result
 }

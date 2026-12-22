@@ -39,6 +39,18 @@ pub fn mix_sample(
     }
 }
 
+/// Builds one stereo frame pair for a single separated audio track (game or
+/// microphone). Mono averages the stereo source to the center; stereo keeps
+/// both channels. `volume` scales the whole frame.
+pub fn track_sample(source: [f32; 2], volume: f32, mono: bool) -> [f32; 2] {
+    if mono {
+        let v = (source[0] + source[1]) * 0.5 * volume;
+        [v, v]
+    } else {
+        [source[0] * volume, source[1] * volume]
+    }
+}
+
 /// Smooth push-to-talk gain: ramps to 1 while the key is held and back to 0
 /// after release. The ramp avoids clicks at the edges of a spoken word.
 pub struct PttGate {
@@ -196,6 +208,32 @@ mod tests {
         let out = mix_sample([0.8, 0.4], [0.2, 0.1], 1.0, 1.0, false);
         assert!((out[0] - 1.0).abs() < 1e-6);
         assert!((out[1] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn separate_track_mono_and_ptt_apply_to_microphone_only() {
+        // Stereo track keeps left and right separately, mono averages them.
+        let stereo = track_sample([0.8, 0.4], 1.0, false);
+        assert!((stereo[0] - 0.8).abs() < 1e-6 && (stereo[1] - 0.4).abs() < 1e-6);
+        let mono = track_sample([0.8, 0.4], 1.0, true);
+        assert!((mono[0] - 0.6).abs() < 1e-6);
+        assert_eq!(mono[0], mono[1]);
+        // Push-to-talk gate closed: the microphone frame is zero, while the
+        // game track frame keeps the PC sound.
+        let mut gate = PttGate::new(48_000);
+        let gain = gate.process(false);
+        let mic = track_sample([0.9 * gain, 0.9 * gain], 1.0, true);
+        let game = track_sample([0.9, 0.9], 1.0, true);
+        assert_eq!(mic, [0.0, 0.0]);
+        assert!((game[0] - 0.9).abs() < 1e-6);
+        // Gate held open: microphone signal passes again.
+        for _ in 0..600 {
+            gate.process(true);
+        }
+        let gain = gate.process(true);
+        assert_eq!(gain, 1.0);
+        let mic = track_sample([0.5 * gain, 0.5 * gain], 1.0, true);
+        assert!((mic[0] - 0.5).abs() < 1e-6);
     }
 
     #[test]

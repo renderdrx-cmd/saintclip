@@ -53,18 +53,26 @@ impl Worker {
                 self.muted = muted;
                 let pos_now = self.current_pos();
                 let was_playing = self.playing && !self.finished;
+                let bytes = self
+                    .pcms
+                    .get(self.active_track())
+                    .filter(|p| p.has_signal)
+                    .map(|p| p.bytes.clone());
                 if let Some(w) = self.wave.as_mut() {
                     unsafe {
                         if muted {
                             w.stop();
                         } else if was_playing {
-                            if let Some(pcm) = &self.pcm {
-                                w.play_from(&pcm.bytes, (pos_now - self.session_offset).max(0.0));
+                            if let Some(pcm) = &bytes {
+                                w.play_from(pcm, (pos_now - self.session_offset).max(0.0));
                             }
                         }
                     }
                 }
                 self.sync_shared();
+            }
+            Cmd::SetAudioTrack(track) => {
+                self.switch_audio_track(track);
             }
         }
         Flow::Continue

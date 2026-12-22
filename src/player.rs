@@ -22,7 +22,7 @@ mod worker;
 
 use prelude::*;
 use types::{Cmd, Shared};
-pub use types::{PlayerFrame, PlayerSnapshot};
+pub use types::{audio_track_label, next_audio_track, PlayerFrame, PlayerSnapshot};
 pub use session::worker_main;
 
 /// Nachricht an das Hauptfenster: neues Videobild liegt in `Player::take_frame`.
@@ -42,7 +42,7 @@ impl Player {
     pub fn open_parts(paths: &[PathBuf], notify_hwnd: HWND, muted: bool) -> Result<Player> {
         let (tx, rx) = channel::<Cmd>();
         let (init_tx, init_rx) =
-            channel::<Result<(f64, bool, bool, u32, u32, Option<PlayerFrame>)>>();
+            channel::<Result<(f64, bool, bool, u32, u32, Option<PlayerFrame>, u8)>>();
         let shared = Arc::new(Mutex::new(Shared {
             duration: 0.0,
             pos_at_clock: 0.0,
@@ -50,6 +50,8 @@ impl Player {
             playing: false,
             muted,
             has_audio: false,
+            audio_tracks: 0,
+            audio_track: 0,
             hw_decode: false,
             finished: false,
             error: None,
@@ -81,10 +83,11 @@ impl Player {
             })
             .context("Player thread could not be started")?;
         match init_rx.recv() {
-            Ok(Ok((duration, has_audio, hw_decode, w, h, first))) => {
+            Ok(Ok((duration, has_audio, hw_decode, w, h, first, audio_tracks))) => {
                 if let Ok(mut s) = shared.lock() {
                     s.duration = duration;
                     s.has_audio = has_audio;
+                    s.audio_tracks = audio_tracks;
                     s.hw_decode = hw_decode;
                     if let Some(f) = first {
                         s.frame = Some(f);
@@ -140,6 +143,11 @@ impl Player {
         let _ = self.tx.send(Cmd::SetMuted(muted));
     }
 
+    /// Switches the active audio track (0 = game sound, 1 = microphone).
+    pub fn set_audio_track(&self, track: u8) {
+        let _ = self.tx.send(Cmd::SetAudioTrack(track as usize));
+    }
+
     pub fn snapshot(&self) -> PlayerSnapshot {
         let s = match self.shared.lock() {
             Ok(s) => s,
@@ -150,6 +158,8 @@ impl Player {
                     playing: false,
                     muted: false,
                     has_audio: false,
+                    audio_tracks: 0,
+                    audio_track: 0,
                     hw_decode: false,
                     finished: true,
                     error: Some("Player-Zustand nicht lesbar".into()),
@@ -162,6 +172,8 @@ impl Player {
             playing: s.playing,
             muted: s.muted,
             has_audio: s.has_audio,
+            audio_tracks: s.audio_tracks,
+            audio_track: s.audio_track,
             hw_decode: s.hw_decode,
             finished: s.finished,
             error: s.error.clone(),
@@ -180,6 +192,23 @@ impl Drop for Player {
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_track_switch_defaults_to_game_and_cycles() {
+        // Default track is game sound (0); label describes both tracks.
+        assert_eq!(audio_track_label(0), "Audio: Game");
+        assert_eq!(audio_track_label(1), "Audio: Microphone");
+        // One track: no switch (stays 0).
+        assert_eq!(next_audio_track(0, 1), 0);
+        // Two tracks: game -> microphone -> game.
+        assert_eq!(next_audio_track(0, 2), 1);
+        assert_eq!(next_audio_track(1, 2), 0);
     }
 }
 

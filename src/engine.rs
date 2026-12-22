@@ -141,6 +141,8 @@ pub enum EngineEvent {
     AudioPacket {
         generation: u32,
         sample: EncodedSample,
+        /// 0 = PC/game (or mixed), 1 = microphone.
+        track: u8,
     },
     AudioUnavailable {
         generation: u32,
@@ -470,6 +472,7 @@ fn start_audio_state(
         generation,
         config.audio_bitrate_bps(),
         config.audio_channels(),
+        config.separate_audio_tracks,
     );
     let system_state;
     let microphone_state;
@@ -536,12 +539,24 @@ fn start_audio_state(
     }
 }
 
-fn apply_buffer_limits(video: &mut SampleRing, audio: &mut SampleRing, config: &Config) {
+fn apply_buffer_limits(
+    video: &mut SampleRing,
+    audio: &mut SampleRing,
+    audio_mic: &mut SampleRing,
+    config: &Config,
+) {
     let total = config.buffer_limit_bytes();
     let video_limit = (total * 4 / 5).max(1);
     let audio_limit = (total - video_limit).max(1);
     video.set_max_bytes(Some(video_limit));
-    audio.set_max_bytes(Some(audio_limit));
+    if config.separate_audio_tracks {
+        let each = (audio_limit / 2).max(1);
+        audio.set_max_bytes(Some(each));
+        audio_mic.set_max_bytes(Some(each));
+    } else {
+        audio.set_max_bytes(Some(audio_limit));
+        audio_mic.set_max_bytes(None);
+    }
 }
 
 /// Minimum per-block peaks that count as audible signal (same thresholds as
@@ -673,7 +688,8 @@ fn run_engine(
     );
     let mut video_ring = SampleRing::new(config.video_retention_100ns());
     let mut audio_ring = SampleRing::new(config.audio_retention_100ns());
-    apply_buffer_limits(&mut video_ring, &mut audio_ring, &config);
+    let mut audio_mic_ring = SampleRing::new(config.audio_retention_100ns());
+    apply_buffer_limits(&mut video_ring, &mut audio_ring, &mut audio_mic_ring, &config);
 
     let mut video_gen: u32 = 1;
     let mut audio_gen: u32 = 1;
@@ -874,6 +890,7 @@ fn run_engine(
                             }
                             video_ring.clear();
                             audio_ring.clear();
+                            audio_mic_ring.clear();
                             avc = None;
                             release_bridge(
                                 &mut fallback,
@@ -909,6 +926,7 @@ fn run_engine(
                             }
                             video_ring.clear();
                             audio_ring.clear();
+                            audio_mic_ring.clear();
                             avc = None;
                             release_bridge(
                                 &mut fallback,
@@ -946,6 +964,7 @@ fn run_engine(
                                         audio: audio_state,
                                         video_samples: Vec::new(),
                                         audio_samples: Vec::new(),
+                                        audio_mic_samples: Vec::new(),
                                         avc: None,
                                         start_pts: None,
                                         end_pts: 0,
@@ -1000,6 +1019,7 @@ fn run_engine(
                             }
                             video_ring.clear();
                             audio_ring.clear();
+                            audio_mic_ring.clear();
                             avc = None;
                             release_bridge(
                                 &mut fallback,
@@ -1074,6 +1094,7 @@ fn run_engine(
                                 &config,
                                 ring,
                                 audio_ring,
+                                f.rings.audio_mic(),
                                 Some(&f.avc),
                                 f.width,
                                 f.height,
@@ -1095,6 +1116,7 @@ fn run_engine(
                             &config,
                             &video_ring,
                             &audio_ring,
+                            Some(&audio_mic_ring),
                             avc.as_ref(),
                             v.width,
                             v.height,
@@ -1117,6 +1139,7 @@ fn run_engine(
                             &config,
                             &video_ring,
                             &audio_ring,
+                            Some(&audio_mic_ring),
                             avc.as_ref(),
                             v.width,
                             v.height,
@@ -1222,19 +1245,31 @@ fn run_engine(
                 video_ring.push(sample);
                 // The bridge rings are released at the top of the event loop
                 // by the one owner action (release_bridge), never here.
-                update_buffer_status(status, &video_ring, &audio_ring);
+                update_buffer_status(status, &video_ring, &audio_ring, &audio_mic_ring);
             }
-            EngineEvent::AudioPacket { generation, sample } => {
+            EngineEvent::AudioPacket {
+                generation,
+                sample,
+                track,
+            } => {
                 if generation != audio_gen {
                     if let Some(l) = long.as_mut() {
                         if generation == l.audio_gen_id {
-                            l.audio_samples.push(sample);
+                            if track == crate::encoder::AUDIO_TRACK_MIC {
+                                l.audio_mic_samples.push(sample);
+                            } else {
+                                l.audio_samples.push(sample);
+                            }
                         }
                     }
                     continue;
                 }
-                audio_ring.push(sample);
-                update_buffer_status(status, &video_ring, &audio_ring);
+                if track == crate::encoder::AUDIO_TRACK_MIC {
+                    audio_mic_ring.push(sample);
+                } else {
+                    audio_ring.push(sample);
+                }
+                update_buffer_status(status, &video_ring, &audio_ring, &audio_mic_ring);
             }
             EngineEvent::VideoFatal { generation, message } => {
                 if generation != video_gen {
@@ -1265,6 +1300,7 @@ fn run_engine(
                     "Audio: {message} -> audio track missing in the clip (no PC audio and no microphone)."
                 ));
                 audio_ring.clear();
+                audio_mic_ring.clear();
                 set_status(status, |s| {
                     s.audio = "Audio unavailable. Check the microphone and audio settings.".to_string();
                 });
@@ -1335,6 +1371,7 @@ fn run_engine(
                                 &config,
                                 &video_ring,
                                 &audio_ring,
+                                Some(&audio_mic_ring),
                                 avc.as_ref(),
                                 v.width,
                                 v.height,
@@ -1353,6 +1390,7 @@ fn run_engine(
                                     &config,
                                     ring,
                                     audio_ring,
+                                    f.rings.audio_mic(),
                                     Some(&f.avc),
                                     f.width,
                                     f.height,
@@ -1375,6 +1413,7 @@ fn run_engine(
                                 &config,
                                 &video_ring,
                                 &audio_ring,
+                                Some(&audio_mic_ring),
                                 avc.as_ref(),
                                 v.width,
                                 v.height,
@@ -1484,6 +1523,7 @@ fn run_engine(
                                 audio: audio_state,
                                 video_samples: Vec::new(),
                                 audio_samples: Vec::new(),
+                                audio_mic_samples: Vec::new(),
                                 avc: None,
                                 start_pts: None,
                                 end_pts: 0,
@@ -1555,6 +1595,7 @@ fn run_engine(
                     }
                     video_ring.clear();
                     audio_ring.clear();
+                    audio_mic_ring.clear();
                     avc = None;
                     release_bridge(
                         &mut fallback,
@@ -1572,6 +1613,7 @@ fn run_engine(
                     log::info("Recording resumed by hotkey.");
                     video_ring.clear();
                     audio_ring.clear();
+                    audio_mic_ring.clear();
                     avc = None;
                     release_bridge(
                         &mut fallback,
@@ -1651,9 +1693,11 @@ fn run_engine(
                     || wants_app_mode(&new) != wants_app_mode(&config)
                     || new.audio_bitrate_kbps != config.audio_bitrate_kbps
                     || new.audio_mono != config.audio_mono
+                    || new.separate_audio_tracks != config.separate_audio_tracks
                     || new.ptt_enabled != config.ptt_enabled
                     || new.noise_suppression != config.noise_suppression;
-                let channels_changed = new.audio_mono != config.audio_mono;
+                let channels_changed = new.audio_mono != config.audio_mono
+                    || new.separate_audio_tracks != config.separate_audio_tracks;
                 let mode_changed = new.game_mode != config.game_mode
                     || new.game_detection != config.game_detection
                     || new.custom_games != config.custom_games;
@@ -1692,8 +1736,9 @@ fn run_engine(
                 volumes.set_app_volumes(&config.app_volumes);
                 video_ring.set_retention(config.video_retention_100ns());
                 audio_ring.set_retention(config.audio_retention_100ns());
-                apply_buffer_limits(&mut video_ring, &mut audio_ring, &config);
-                update_buffer_status(status, &video_ring, &audio_ring);
+                audio_mic_ring.set_retention(config.audio_retention_100ns());
+                apply_buffer_limits(&mut video_ring, &mut audio_ring, &mut audio_mic_ring, &config);
+                update_buffer_status(status, &video_ring, &audio_ring, &audio_mic_ring);
 
                 if video_changed && !paused {
                     // Keep the old rings as a short bridge: a clip saved right
@@ -1723,8 +1768,16 @@ fn run_engine(
                                     SampleRing::new(config.audio_retention_100ns());
                                 let old_audio =
                                     std::mem::replace(&mut audio_ring, fresh_audio);
+                                let fresh_mic =
+                                    SampleRing::new(config.audio_retention_100ns());
+                                let old_mic =
+                                    std::mem::replace(&mut audio_mic_ring, fresh_mic);
                                 let mut rings = BridgeRings::new();
-                                let _ = rings.install(old_video, old_audio);
+                                let _ = rings.install_tracks(
+                                    old_video,
+                                    old_audio,
+                                    config.separate_audio_tracks.then_some(old_mic),
+                                );
                                 fallback = Some(ClipFallback {
                                     rings,
                                     avc: old_avc,
@@ -1743,8 +1796,16 @@ fn run_engine(
                                 let fresh_audio =
                                     SampleRing::new(config.audio_retention_100ns());
                                 drop(std::mem::replace(&mut audio_ring, fresh_audio));
+                                let fresh_mic =
+                                    SampleRing::new(config.audio_retention_100ns());
+                                drop(std::mem::replace(&mut audio_mic_ring, fresh_mic));
                             }
-                            apply_buffer_limits(&mut video_ring, &mut audio_ring, &config);
+                            apply_buffer_limits(
+                                &mut video_ring,
+                                &mut audio_ring,
+                                &mut audio_mic_ring,
+                                &config,
+                            );
                         } else {
                             video_ring.clear();
                             release_bridge(
@@ -1809,6 +1870,7 @@ fn run_engine(
                         a.stop();
                     }
                     audio_ring.clear();
+                    audio_mic_ring.clear();
                     audio_gen = audio_gen.wrapping_add(1).max(1);
                     audio = Some(start_audio_state(
                         &config,
@@ -1839,6 +1901,7 @@ fn run_engine(
                                 last_game = None;
                                 video_ring.clear();
                                 audio_ring.clear();
+                                audio_mic_ring.clear();
                                 avc = None;
                                 release_bridge(
                                     &mut fallback,
@@ -1922,6 +1985,7 @@ struct LongRec {
     audio: AudioState,
     video_samples: Vec<EncodedSample>,
     audio_samples: Vec<EncodedSample>,
+    audio_mic_samples: Vec<EncodedSample>,
     avc: Option<AvcConfig>,
     start_pts: Option<i64>,
     end_pts: i64,
@@ -2004,6 +2068,7 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
         audio,
         video_samples,
         audio_samples,
+        audio_mic_samples,
         avc,
         start_pts,
         end_pts,
@@ -2019,8 +2084,23 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
     let shot = video.shot.clone();
     video.stop();
     audio.stop();
-    let audio_measure = ClipAudioMeasure::from_samples(&audio_samples);
-    let no_audio = audio_samples.is_empty() || !audio_measure.has_signal();
+    let separate = config.separate_audio_tracks;
+    let game_measure = ClipAudioMeasure::from_samples(&audio_samples);
+    let mic_measure = ClipAudioMeasure::from_samples(&audio_mic_samples);
+    let audio_measure = if separate {
+        ClipAudioMeasure {
+            blocks: game_measure.blocks.max(mic_measure.blocks),
+            system_hits: game_measure.system_hits,
+            microphone_hits: mic_measure.microphone_hits,
+            system_peak: game_measure.system_peak,
+            microphone_peak: mic_measure.microphone_peak,
+        }
+    } else {
+        game_measure
+    };
+    let mic_silent = separate && mic_measure.microphone_peak <= MIC_SIGNAL_PEAK;
+    let no_audio = (audio_samples.is_empty() && audio_mic_samples.is_empty())
+        || !audio_measure.has_signal();
     let result = (|| -> Result<Option<(PathBuf, f64, Option<String>)>> {
         let avc = avc.ok_or_else(|| anyhow!("no video data yet (SPS/PPS missing)"))?;
         if video_samples.is_empty() {
@@ -2036,6 +2116,16 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
         } else {
             Some(audio_samples.as_slice())
         };
+        let mic_opt = if separate {
+            Some(audio_mic_samples.as_slice())
+        } else {
+            None
+        };
+        let silent_aac = if separate {
+            crate::encoder::silence_aac_frame(config.audio_bitrate_bps(), config.audio_channels())
+        } else {
+            None
+        };
         let bytes = assemble_clip(&ClipInput {
             width,
             height,
@@ -2044,8 +2134,10 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
             pps: &avc.pps,
             video_samples: &video_samples,
             audio_samples: audio_opt,
+            audio_samples_mic: mic_opt,
             audio_bitrate_bps: config.audio_bitrate_bps(),
             audio_channels: config.audio_channels(),
+            silent_aac: silent_aac.as_deref(),
         })?;
         let (save_dir, dir_note) = config.resolve_target_dir_for(game_at_save.as_deref());
         let path = write_long_clip(&save_dir, &bytes, SystemTime::now())?;
@@ -2100,6 +2192,21 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
                     path.display()
                 ));
             }
+            if mic_silent {
+                log::warn(&format!(
+                    "Long recording saved with a silent microphone track: {}",
+                    path.display()
+                ));
+            }
+            let mut saved_msg = format!("Long recording saved: {:.1} s", secs);
+            if let Some(note) = &dir_note {
+                saved_msg.push_str(&format!(", {note}"));
+            }
+            if mic_silent {
+                saved_msg.push_str(
+                    " Microphone track is silent (no microphone sound was recorded).",
+                );
+            }
             set_status(status, |s| {
                 s.last_clip = Some(path.clone());
                 s.clip_count = s.clip_count.saturating_add(1);
@@ -2108,10 +2215,7 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
                 s.last_no_audio = no_audio;
                 s.last_game = game_at_save;
                 s.last_session_id = Some(session_id.clone());
-                s.message = match &dir_note {
-                    Some(note) => format!("Long recording saved: {:.1} s, {note}", secs),
-                    None => format!("Long recording saved: {:.1} s", secs),
-                };
+                s.message = saved_msg;
                 s.error = None;
             });
         }
@@ -2127,8 +2231,13 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
     }
 }
 
-fn update_buffer_status(status: &SharedStatus, video: &SampleRing, audio: &SampleRing) {
-    let bytes = video.bytes() + audio.bytes();
+fn update_buffer_status(
+    status: &SharedStatus,
+    video: &SampleRing,
+    audio: &SampleRing,
+    audio_mic: &SampleRing,
+) {
+    let bytes = video.bytes() + audio.bytes() + audio_mic.bytes();
     if let Ok(mut s) = status.lock() {
         s.buffer_bytes = bytes;
     }
@@ -2145,6 +2254,7 @@ fn handle_save(
     config: &Config,
     video_ring: &SampleRing,
     audio_ring: &SampleRing,
+    audio_mic_ring: Option<&SampleRing>,
     avc: Option<&AvcConfig>,
     width: u32,
     height: u32,
@@ -2167,6 +2277,7 @@ fn handle_save(
         f64,
         ClipAudioMeasure,
         bool,
+        bool,
         Option<String>,
     )>> {
         let avc = avc.ok_or_else(|| anyhow!("no video data yet (SPS/PPS missing)"))?;
@@ -2178,16 +2289,46 @@ fn handle_save(
         if !video_samples.is_empty() && black_frames * 2 > video_samples.len() {
             return Ok(None);
         }
+        let separate = config.separate_audio_tracks;
         let (audio_samples, partial_audio) = audio_ring.audio_for_clip_window(
             range.start_pts,
             range.end_pts,
             AUDIO_FRAME_100NS,
         );
-        let audio_measure = ClipAudioMeasure::from_samples(&audio_samples);
+        let mic_samples = match audio_mic_ring {
+            Some(ring) if separate => ring
+                .audio_for_clip_window(range.start_pts, range.end_pts, AUDIO_FRAME_100NS)
+                .0,
+            _ => Vec::new(),
+        };
+        let game_measure = ClipAudioMeasure::from_samples(&audio_samples);
+        let mic_measure = ClipAudioMeasure::from_samples(&mic_samples);
+        let audio_measure = if separate {
+            ClipAudioMeasure {
+                blocks: game_measure.blocks.max(mic_measure.blocks),
+                system_hits: game_measure.system_hits,
+                microphone_hits: mic_measure.microphone_hits,
+                system_peak: game_measure.system_peak,
+                microphone_peak: mic_measure.microphone_peak,
+            }
+        } else {
+            game_measure
+        };
+        let mic_silent = separate && mic_measure.microphone_peak <= MIC_SIGNAL_PEAK;
+        let silent_aac = if separate {
+            crate::encoder::silence_aac_frame(config.audio_bitrate_bps(), config.audio_channels())
+        } else {
+            None
+        };
         let audio_opt = if audio_samples.is_empty() {
             None
         } else {
             Some(audio_samples.as_slice())
+        };
+        let mic_opt = if separate {
+            Some(mic_samples.as_slice())
+        } else {
+            None
         };
         let bytes = assemble_clip(&ClipInput {
             width,
@@ -2197,8 +2338,10 @@ fn handle_save(
             pps: &avc.pps,
             video_samples: &video_samples,
             audio_samples: audio_opt,
+            audio_samples_mic: mic_opt,
             audio_bitrate_bps: config.audio_bitrate_bps(),
             audio_channels: config.audio_channels(),
+            silent_aac: silent_aac.as_deref(),
         })?;
         let size = bytes.len();
         let video_count = video_samples.len();
@@ -2218,6 +2361,7 @@ fn handle_save(
             audio_seconds,
             audio_measure,
             partial_audio,
+            mic_silent,
             dir_note,
         )))
     })();
@@ -2245,6 +2389,7 @@ fn handle_save(
             audio_seconds,
             audio_measure,
             partial_audio,
+            mic_silent,
             dir_note,
         ))) => {
             // A clip shorter than requested means the ring was still filling
@@ -2329,6 +2474,13 @@ fn handle_save(
                     format!("Saved: {:.1} s", seconds)
                 } else {
                     format!("Ring not full yet: {:.1} s of {} s", seconds, requested_secs)
+                };
+                let base = if mic_silent {
+                    format!(
+                        "{base}. Microphone track is silent (no microphone sound was recorded)."
+                    )
+                } else {
+                    base
                 };
                 s.message = match &dir_note {
                     Some(note) => format!("{base}, {note}"),

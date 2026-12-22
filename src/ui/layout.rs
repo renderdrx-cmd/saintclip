@@ -159,6 +159,8 @@ pub struct PlayerLayout {
     pub timeline: Rect,
     pub time: Rect,
     pub mute: Rect,
+    /// Audio track switch (game / microphone) when the file has two tracks.
+    pub audio_track: Rect,
     /// Previous/next image buttons in the photo view.
     pub prev: Rect,
     pub next: Rect,
@@ -336,7 +338,7 @@ pub fn compute(app: &super::App) -> Layout {
     let w = app.client_w.max(1.0);
     let h = app.client_h.max(1.0);
     let main = compute_main(app, s, w, h);
-    let player = compute_player(s, w, h);
+    let player = compute_player(app, s, w, h);
     let editor = compute_editor(s, w, h);
     let settings = compute_settings(app, s, w, h);
     Layout {
@@ -767,7 +769,7 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
     }
 }
 
-fn compute_player(s: f32, w: f32, h: f32) -> PlayerLayout {
+fn compute_player(app: &super::App, s: f32, w: f32, h: f32) -> PlayerLayout {
     let pad = px(20.0, s);
     let top = px(14.0, s);
     let back = Rect::new(pad, top, px(40.0, s), px(30.0, s));
@@ -787,10 +789,23 @@ fn compute_player(s: f32, w: f32, h: f32) -> PlayerLayout {
     let plus5 = Rect::new(minus5.right() + px(6.0, s), ctrl_y, px(52.0, s), ctrl_h);
     let mute = Rect::new(w - pad - px(56.0, s), ctrl_y, px(56.0, s), ctrl_h);
     let time = Rect::new(mute.x - px(8.0, s) - px(112.0, s), ctrl_y, px(112.0, s), ctrl_h);
+    let show_track = app.photo.is_none()
+        && app
+            .player
+            .as_ref()
+            .map(|p| p.snapshot().audio_tracks > 1)
+            .unwrap_or(false);
+    let track_w = px(150.0, s);
+    let audio_track = if show_track {
+        Rect::new(time.x - px(8.0, s) - track_w, ctrl_y, track_w, ctrl_h)
+    } else {
+        Rect::new(time.x, ctrl_y, 0.0, 0.0)
+    };
+    let tl_right = if show_track { audio_track.x } else { time.x };
     let timeline = Rect::new(
         plus5.right() + px(10.0, s),
         ctrl_y,
-        (time.x - px(8.0, s) - (plus5.right() + px(10.0, s))).max(px(20.0, s)),
+        (tl_right - px(8.0, s) - (plus5.right() + px(10.0, s))).max(px(20.0, s)),
         ctrl_h,
     );
     let tags = Rect::new(pad, top + px(34.0, s), (w - 2.0 * pad).max(10.0), px(22.0, s));
@@ -821,6 +836,7 @@ fn compute_player(s: f32, w: f32, h: f32) -> PlayerLayout {
         timeline,
         time,
         mute,
+        audio_track,
         prev,
         next,
         photo_info,
@@ -1539,9 +1555,12 @@ fn build_audio(b: &mut Builder, app: &super::App) {
     b.dim_text("Additional apps will appear here when they start playing audio while saintclip is running.");
     b.gap(8.0);
     b.divider();
-    b.toggle_disabled("Separate Audio Tracks");
-    b.dim_text("Save your audio tracks separately in your video. This will allow you to mute specific tracks separately in the saintclip editor.");
-    b.dim_text("Separate audio tracks are not available in this version.");
+    b.toggle(
+        "Separate audio tracks",
+        c.separate_audio_tracks,
+        Act::SetKey("separate_audio_tracks", None),
+    );
+    b.dim_text("Writes two audio tracks in each new clip: track 1 is PC sound and track 2 is the microphone. The player has a switch for the two tracks. Push-to-talk, mono and noise suppression apply to the microphone track. Off writes one mixed track as before.");
     b.divider();
     b.sub("Microphone", "Input device and live test");
     b.dropdown("Microphone device", &app.microphone_label(), Act::Popup(PopupKind::Microphone));

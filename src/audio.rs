@@ -9,7 +9,7 @@
 //! thread itself creates silence packets so the audio track stays continuous.
 
 use crate::config::{AppVolume, Config};
-use crate::encoder::RawAudioBlock;
+use crate::encoder::{RawAudioBlock, AUDIO_TRACK_GAME, AUDIO_TRACK_MIC};
 use crate::log;
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1271,6 +1271,7 @@ fn mixer_thread(
     mono: bool,
     noise_suppression: bool,
     ptt_enabled: bool,
+    separate: bool,
 ) {
     let mut sys_buf: VecDeque<f32> = VecDeque::with_capacity(OUT_RATE as usize * 2);
     let mut noise = noise_suppression.then(|| crate::audio_fx::NoiseFilter::new(OUT_RATE));
@@ -1337,6 +1338,11 @@ fn mixer_thread(
                 true
             };
             let mut pcm = Vec::with_capacity(BLOCK_FRAMES * channels);
+            let mut pcm_mic = if separate {
+                Vec::with_capacity(BLOCK_FRAMES * channels)
+            } else {
+                Vec::new()
+            };
             let mut sys_peak = 0f32;
             let mut mic_peak = 0f32;
             for frame in 0..BLOCK_FRAMES {
@@ -1359,7 +1365,22 @@ fn mixer_thread(
                 let m_r = mr * mic_vol;
                 sys_peak = sys_peak.max(s_l.abs()).max(s_r.abs());
                 mic_peak = mic_peak.max(m_l.abs()).max(m_r.abs());
-                if mono {
+                if separate {
+                    // Two tracks: each source is written on its own. Mono
+                    // applies to each track separately; noise suppression and
+                    // push-to-talk already shaped the microphone above.
+                    let g = crate::audio_fx::track_sample([sys[i], sys[i + 1]], sys_vol, mono);
+                    let m = crate::audio_fx::track_sample([ml, mr], mic_vol, mono);
+                    if mono {
+                        pcm.push((g[0].clamp(-1.0, 1.0) * 32767.0).round() as i16);
+                        pcm_mic.push((m[0].clamp(-1.0, 1.0) * 32767.0).round() as i16);
+                    } else {
+                        pcm.push((g[0].clamp(-1.0, 1.0) * 32767.0).round() as i16);
+                        pcm.push((g[1].clamp(-1.0, 1.0) * 32767.0).round() as i16);
+                        pcm_mic.push((m[0].clamp(-1.0, 1.0) * 32767.0).round() as i16);
+                        pcm_mic.push((m[1].clamp(-1.0, 1.0) * 32767.0).round() as i16);
+                    }
+                } else if mono {
                     let v = crate::audio_fx::mix_sample(
                         [sys[i], sys[i + 1]],
                         [ml, mr],
@@ -1376,12 +1397,31 @@ fn mixer_thread(
                 }
             }
             AudioStats::set_level(&stats.mic_level_bits, mic_peak);
-            if pcm_tx
+            if separate {
+                let game_block = RawAudioBlock {
+                    pts,
+                    pcm,
+                    system_peak: sys_peak,
+                    mic_peak: 0.0,
+                    track: AUDIO_TRACK_GAME,
+                };
+                let mic_block = RawAudioBlock {
+                    pts,
+                    pcm: pcm_mic,
+                    system_peak: 0.0,
+                    mic_peak,
+                    track: AUDIO_TRACK_MIC,
+                };
+                if pcm_tx.send(game_block).is_err() || pcm_tx.send(mic_block).is_err() {
+                    return; // audio encoder stopped
+                }
+            } else if pcm_tx
                 .send(RawAudioBlock {
                     pts,
                     pcm,
                     system_peak: sys_peak,
                     mic_peak,
+                    track: AUDIO_TRACK_GAME,
                 })
                 .is_err()
             {
@@ -1706,6 +1746,7 @@ pub fn start_audio(
         let mono = config.audio_mono;
         let noise_suppression = config.noise_suppression;
         let ptt_enabled = config.ptt_enabled;
+        let separate = config.separate_audio_tracks;
         thread::Builder::new()
             .name("saintclip-audio-mixer".into())
             .spawn(move || {
@@ -1722,6 +1763,7 @@ pub fn start_audio(
                             mono,
                             noise_suppression,
                             ptt_enabled,
+                            separate,
                         )
                     },
                 );

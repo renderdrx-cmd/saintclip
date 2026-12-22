@@ -7,8 +7,8 @@
 //! hardware encoder and AAC encoder.
 
 use crate::mp4::{
-    build_mp4, Mp4AudioInput, Mp4VideoInput, AAC_LC_48K_MONO_ASC, AAC_LC_48K_STEREO_ASC,
-    AAC_SAMPLES_PER_FRAME,
+    build_mp4_tracks, Mp4AudioInput, Mp4VideoInput, AAC_LC_48K_MONO_ASC,
+    AAC_LC_48K_STEREO_ASC, AAC_SAMPLES_PER_FRAME,
 };
 use crate::util::file_timestamp;
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -676,9 +676,10 @@ pub fn remux_trim(bytes: &[u8], start_us: i64, end_us: i64) -> Result<Vec<u8>> {
         "no keyframe at the trim start"
     );
 
-    // Audio: AAC-LC 48 kHz mono or stereo (otherwise the caller re-encodes).
-    let mut a_input: Option<Mp4AudioInput> = None;
-    if let Some(audio) = tracks.iter().find(|t| &t.handler == b"soun") {
+    // Audio: stream-copy all AAC-LC 48 kHz mono/stereo tracks (for example
+    // game sound and microphone). Other layouts force a re-encode.
+    let mut a_inputs: Vec<Mp4AudioInput> = Vec::new();
+    for audio in tracks.iter().filter(|t| &t.handler == b"soun") {
         let layout = if audio.sample_rate == 48_000
             && audio.channels == 2
             && (audio.asc == AAC_LC_48K_STEREO_ASC || audio.asc.is_empty())
@@ -715,7 +716,7 @@ pub fn remux_trim(bytes: &[u8], start_us: i64, end_us: i64) -> Result<Vec<u8>> {
                 });
             }
             if !a_samples.is_empty() {
-                a_input = Some(Mp4AudioInput {
+                a_inputs.push(Mp4AudioInput {
                     sample_rate: 48_000,
                     channels,
                     asc,
@@ -734,7 +735,7 @@ pub fn remux_trim(bytes: &[u8], start_us: i64, end_us: i64) -> Result<Vec<u8>> {
         pps: video.pps.clone(),
         samples: v_samples,
     };
-    build_mp4(&video_input, a_input.as_ref())
+    build_mp4_tracks(&video_input, &a_inputs)
 }
 
 // ---------------------------------------------------------------------------
@@ -1196,7 +1197,7 @@ fn validate_export(
     bytes: &[u8],
     expected_frames: usize,
     fps: u32,
-    expect_audio: bool,
+    expected_audio_tracks: usize,
 ) -> Result<()> {
     let tracks = parse_tracks(bytes)?;
     let video = tracks
@@ -1228,11 +1229,28 @@ fn validate_export(
     );
     let vdur = parse_track_duration_secs(video);
     ensure!(vdur > 0.0, "export video duration is zero");
-    if let Some(audio) = tracks.iter().find(|t| &t.handler == b"soun") {
+    let audio_tracks: Vec<&Track> = tracks.iter().filter(|t| &t.handler == b"soun").collect();
+    ensure!(
+        audio_tracks.len() >= expected_audio_tracks,
+        "export has {} audio tracks, expected {}",
+        audio_tracks.len(),
+        expected_audio_tracks
+    );
+    if expected_audio_tracks > 0 && audio_tracks.is_empty() {
+        bail!("export audio track is missing");
+    }
+    let tol = (1.0 / fps.max(1) as f64).max(0.05);
+    for audio in &audio_tracks {
+        if audio.durations.is_empty() {
+            // Silent padding always leaves non-empty tracks; a single empty
+            // track is only allowed when no audio was expected.
+            if expected_audio_tracks > 0 {
+                bail!("export audio track has no frames");
+            }
+            continue;
+        }
         let adur = parse_track_duration_secs(audio);
-        ensure!(!audio.durations.is_empty(), "export audio track has no frames");
         ensure!(adur > 0.0, "export audio duration is zero");
-        let tol = (1.0 / fps.max(1) as f64).max(0.05);
         ensure!(
             (vdur - adur).abs() <= tol,
             "export video duration {:.3}s does not match audio {:.3}s (tolerance {:.3}s)",
@@ -1240,8 +1258,6 @@ fn validate_export(
             adur,
             tol
         );
-    } else if expect_audio {
-        bail!("export audio track is missing");
     }
     Ok(())
 }
@@ -1283,72 +1299,74 @@ mod encode_worker {
         duration_secs: f64,
     }
 
-    fn prepare_audio(req: &SaveRequest, speed: f64) -> Result<Option<PreparedAudio>> {
-        let Some(pcm) = (unsafe { crate::player::audio::load_audio(&req.source) }) else {
-            return Ok(None);
-        };
-        let channels = pcm.channels.max(1) as usize;
-        let rate = pcm.sample_rate.max(1) as usize;
-        let mut stereo: Vec<u8> = Vec::new();
-        if channels == 2 {
-            stereo = pcm.bytes;
-        } else {
-            let frames = pcm.bytes.len() / 2;
-            stereo.reserve(frames * 4);
-            for i in 0..frames {
-                let s = &pcm.bytes[i * 2..i * 2 + 2];
-                stereo.extend_from_slice(s);
-                stereo.extend_from_slice(s);
+    fn prepare_audio(req: &SaveRequest, speed: f64) -> Result<Vec<PreparedAudio>> {
+        let pcms = unsafe { crate::player::audio::load_all_audio(&req.source) };
+        let mut out: Vec<PreparedAudio> = Vec::new();
+        for pcm in pcms {
+            let channels = pcm.channels.max(1) as usize;
+            let rate = pcm.sample_rate.max(1) as usize;
+            let mut stereo: Vec<u8> = Vec::new();
+            if channels == 2 {
+                stereo = pcm.bytes;
+            } else {
+                let frames = pcm.bytes.len() / 2;
+                stereo.reserve(frames * 4);
+                for i in 0..frames {
+                    let s = &pcm.bytes[i * 2..i * 2 + 2];
+                    stereo.extend_from_slice(s);
+                    stereo.extend_from_slice(s);
+                }
             }
-        }
-        let total_frames = stereo.len() / 4;
-        let start_f = ((req.in_secs.max(0.0) * rate as f64) as usize).min(total_frames);
-        let end_f = ((req.out_secs.max(0.0) * rate as f64) as usize).min(total_frames);
-        if end_f <= start_f || rate != 48_000 {
-            return Ok(None);
-        }
-        let cut = &stereo[start_f * 4..end_f * 4];
-        let stretched = stretch_pcm(cut, speed);
-        if stretched.is_empty() {
-            return Ok(None);
-        }
-        let frame_bytes = 1024 * 4;
-        let mut padded = stretched;
-        let rem = padded.len() % frame_bytes;
-        if rem != 0 {
-            padded.resize(padded.len() + (frame_bytes - rem), 0);
-        }
-        let mut aac = AacEncoder::open(req.audio_bitrate_bps.max(64_000), 2)?;
-        let mut samples: Vec<EncodedSample> = Vec::new();
-        for (block_idx, block) in padded.chunks_exact(frame_bytes).enumerate() {
-            let block_pts = block_idx as i64 * 213_333;
-            for (_p, data) in aac.encode(block_pts, block)? {
-                let pts = samples.len() as i64 * 213_333;
-                samples.push(EncodedSample {
-                    pts,
-                    duration: 213_333,
-                    data,
-                    keyframe: true,
-                    audio_system_peak: 0.0,
-                    audio_mic_peak: 0.0,
-                    black: false,
-                });
+            let total_frames = stereo.len() / 4;
+            let start_f = ((req.in_secs.max(0.0) * rate as f64) as usize).min(total_frames);
+            let end_f = ((req.out_secs.max(0.0) * rate as f64) as usize).min(total_frames);
+            if end_f <= start_f || rate != 48_000 {
+                continue;
             }
+            let cut = &stereo[start_f * 4..end_f * 4];
+            let stretched = stretch_pcm(cut, speed);
+            if stretched.is_empty() {
+                continue;
+            }
+            let frame_bytes = 1024 * 4;
+            let mut padded = stretched;
+            let rem = padded.len() % frame_bytes;
+            if rem != 0 {
+                padded.resize(padded.len() + (frame_bytes - rem), 0);
+            }
+            let mut aac = AacEncoder::open(req.audio_bitrate_bps.max(64_000), 2)?;
+            let mut samples: Vec<EncodedSample> = Vec::new();
+            for (block_idx, block) in padded.chunks_exact(frame_bytes).enumerate() {
+                let block_pts = block_idx as i64 * 213_333;
+                for (_p, data) in aac.encode(block_pts, block)? {
+                    let pts = samples.len() as i64 * 213_333;
+                    samples.push(EncodedSample {
+                        pts,
+                        duration: 213_333,
+                        data,
+                        keyframe: true,
+                        audio_system_peak: 0.0,
+                        audio_mic_peak: 0.0,
+                        black: false,
+                    });
+                }
+            }
+            if samples.is_empty() {
+                continue;
+            }
+            let duration_secs = samples.len() as f64 * 1024.0 / 48_000.0;
+            out.push(PreparedAudio {
+                input: Mp4AudioInput {
+                    sample_rate: 48_000,
+                    channels: 2,
+                    asc: AAC_LC_48K_STEREO_ASC.to_vec(),
+                    bitrate_bps: req.audio_bitrate_bps.max(64_000),
+                    samples,
+                },
+                duration_secs,
+            });
         }
-        if samples.is_empty() {
-            return Ok(None);
-        }
-        let duration_secs = samples.len() as f64 * 1024.0 / 48_000.0;
-        Ok(Some(PreparedAudio {
-            input: Mp4AudioInput {
-                sample_rate: 48_000,
-                channels: 2,
-                asc: AAC_LC_48K_STEREO_ASC.to_vec(),
-                bitrate_bps: req.audio_bitrate_bps.max(64_000),
-                samples,
-            },
-            duration_secs,
-        }))
+        Ok(out)
     }
 
     fn fill_source_frame(
@@ -1442,7 +1460,7 @@ mod encode_worker {
         fps: u32,
         w: usize,
         h: usize,
-        audio: Option<&PreparedAudio>,
+        audio_duration: Option<f64>,
     ) -> Result<Mp4VideoInput> {
         let in_us = (req.in_secs.max(0.0) * 1_000_000.0) as i64;
         let out_us = (req.out_secs.max(0.0) * 1_000_000.0) as i64;
@@ -1452,8 +1470,8 @@ mod encode_worker {
         // One output frame advances the source timeline by `speed` frames:
         // 0.5x -> twice as many output frames, 0.25x -> four times as many.
         let step = speed * frame_dur as f64;
-        let target_limit: Option<usize> = audio.map(|a| {
-            ((a.duration_secs * fps as f64).round().max(1.0) as usize).clamp(1, MAX_FRAMES)
+        let target_limit: Option<usize> = audio_duration.map(|secs| {
+            ((secs * fps as f64).round().max(1.0) as usize).clamp(1, MAX_FRAMES)
         });
 
         let mut config: Option<AvcConfig> = enc.take_config();
@@ -1646,7 +1664,8 @@ mod encode_worker {
         let w = src_w & !1;
         let h = src_h & !1;
         let speed = req.options.speed.multiplier();
-        let audio = prepare_audio(req, speed)?;
+        let audios = prepare_audio(req, speed)?;
+        let audio_duration = audios.first().map(|a| a.duration_secs);
         let params = VideoParams {
             width: w as u32,
             height: h as u32,
@@ -1666,11 +1685,13 @@ mod encode_worker {
             let label = format!("{} ({})", enc.label(), kind);
             let attempt = (|| -> Result<(Vec<u8>, usize)> {
                 let video = encode_video_attempt(
-                    req, &mut enc, fps, w, h, audio.as_ref(),
+                    req, &mut enc, fps, w, h, audio_duration,
                 )?;
                 let frame_count = video.samples.len();
-                let out = build_mp4(&video, audio.as_ref().map(|a| &a.input))?;
-                validate_export(&out, frame_count, fps, audio.is_some())?;
+                let audio_inputs: Vec<Mp4AudioInput> =
+                    audios.iter().map(|a| a.input.clone()).collect();
+                let out = build_mp4_tracks(&video, &audio_inputs)?;
+                validate_export(&out, frame_count, fps, audio_inputs.len())?;
                 Ok((out, frame_count))
             })();
             match attempt {
@@ -1714,6 +1735,7 @@ fn reencode(_req: &SaveRequest) -> Result<(Vec<u8>, String)> {
 mod tests {
     use super::*;
     use crate::buffer::EncodedSample;
+    use crate::mp4::build_mp4;
 
     #[test]
     fn trim_plan_remux_when_on_keyframe() {
@@ -1854,6 +1876,64 @@ mod tests {
     }
 
     #[test]
+    fn remux_keeps_both_audio_tracks() {
+        fn mk(pts: i64, data: Vec<u8>, key: bool) -> EncodedSample {
+            EncodedSample {
+                pts,
+                duration: 333_333,
+                data,
+                keyframe: key,
+                audio_system_peak: 0.0,
+                audio_mic_peak: 0.0,
+                black: false,
+            }
+        }
+        let video: Vec<EncodedSample> = (0..8)
+            .map(|i| {
+                mk(
+                    i * 333_333,
+                    vec![0, 0, 0, 2, if i == 0 || i == 4 { 0x65 } else { 0x41 }, i as u8],
+                    i == 0 || i == 4,
+                )
+            })
+            .collect();
+        let mk_audio = |tag: u8| Mp4AudioInput {
+            sample_rate: 48_000,
+            channels: 2,
+            asc: AAC_LC_48K_STEREO_ASC.to_vec(),
+            bitrate_bps: 160_000,
+            samples: (0..12u8)
+                .map(|i| mk(i as i64 * 213_333, vec![tag, i, 0x10], true))
+                .collect(),
+        };
+        let game = mk_audio(0x21);
+        let mic = mk_audio(0x31);
+        let bytes = build_mp4_tracks(
+            &Mp4VideoInput {
+                width: 320,
+                height: 180,
+                fps: 30,
+                sps: vec![0x67, 0x42, 0x00, 0x1E],
+                pps: vec![0x68, 0xCE, 0x3C, 0x80],
+                samples: video,
+            },
+            &[game, mic],
+        )
+        .unwrap();
+        let out = remux_trim(&bytes, 0, 300_000).unwrap();
+        let tracks = parse_tracks(&out).unwrap();
+        let video = tracks.iter().find(|t| &t.handler == b"vide").unwrap();
+        let vdur = parse_track_duration_secs(video);
+        let audio: Vec<&Track> = tracks.iter().filter(|t| &t.handler == b"soun").collect();
+        assert_eq!(audio.len(), 2);
+        for track in audio {
+            assert!(!track.durations.is_empty());
+            let adur = parse_track_duration_secs(track);
+            assert!((vdur - adur).abs() <= 0.05, "video {vdur}, audio {adur}");
+        }
+    }
+
+    #[test]
     fn overlay_changes_pixels_and_nv12_size() {
         let mut img = vec![10u8; 64 * 36 * 4];
         let opts = EditOptions {
@@ -1939,15 +2019,18 @@ mod tests {
         };
         // 30 video frames = 1.0 s, 47 AAC frames = 1.0027 s.
         let ok = make(30, 47);
-        validate_export(&ok, 30, fps as u32, true).unwrap();
+        validate_export(&ok, 30, fps as u32, 1).unwrap();
         // Truncated video track (like the reported 12-frame export) must fail.
         let broken = make(12, 47);
-        let err = validate_export(&broken, 30, fps as u32, true).unwrap_err();
+        let err = validate_export(&broken, 30, fps as u32, 1).unwrap_err();
         assert!(err.to_string().contains("video frames"), "{err}");
         // Video present but much shorter than audio must fail as well.
         let short = make(30, 94);
-        let err = validate_export(&short, 30, fps as u32, true).unwrap_err();
+        let err = validate_export(&short, 30, fps as u32, 1).unwrap_err();
         assert!(err.to_string().contains("does not match audio"), "{err}");
+        // Two expected audio tracks but only one present must fail.
+        let err = validate_export(&ok, 30, fps as u32, 2).unwrap_err();
+        assert!(err.to_string().contains("audio tracks"), "{err}");
     }
 
     #[test]

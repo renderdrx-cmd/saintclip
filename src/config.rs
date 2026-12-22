@@ -256,6 +256,8 @@ pub struct Config {
     pub audio_bitrate_kbps: u32,
     /// Write the clip audio as one mono channel (default off).
     pub audio_mono: bool,
+    /// Write PC sound and microphone as two separate AAC tracks (default off).
+    pub separate_audio_tracks: bool,
     /// Mix the microphone only while the push-to-talk key is held (default off).
     pub ptt_enabled: bool,
     /// Single key for push to talk (default "V").
@@ -358,6 +360,7 @@ impl Default for Config {
             clip_sound_volume: 1.0,
             audio_bitrate_kbps: DEFAULT_AUDIO_BITRATE_KBPS,
             audio_mono: false,
+            separate_audio_tracks: false,
             ptt_enabled: false,
             ptt_hotkey: "V".to_string(),
             noise_suppression: false,
@@ -1348,6 +1351,7 @@ mod tests {
         assert_eq!(c.encoder, "auto");
         assert_eq!(c.audio_bitrate_kbps, 192);
         assert!(!c.audio_mono);
+        assert!(!c.separate_audio_tracks);
         assert!(!c.ptt_enabled);
         assert_eq!(c.ptt_hotkey, "V");
         assert!(!c.noise_suppression);

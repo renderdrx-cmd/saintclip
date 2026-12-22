@@ -4033,6 +4033,9 @@ impl App {
             }
             "webcam_mirror" => self.apply_full(|c| c.webcam_mirror = on),
             "audio_mono" => self.apply_full(|c| c.audio_mono = on),
+            "separate_audio_tracks" => {
+                self.apply_full(|c| c.separate_audio_tracks = on)
+            }
             "ptt_enabled" => self.apply_full(|c| c.ptt_enabled = on),
             "noise_suppression" => self.apply_full(|c| c.noise_suppression = on),
             "input_overlay" => self.apply_full(|c| c.input_overlay = on),
@@ -4159,6 +4162,8 @@ impl App {
             self.player_step(5.0);
         } else if !photo_mode && p.timeline.contains(x, y) {
             self.player_seek_to(x);
+        } else if !photo_mode && p.audio_track.w > 0.0 && p.audio_track.contains(x, y) {
+            self.player_toggle_audio_track();
         } else if !photo_mode && p.mute.contains(x, y) {
             self.player_toggle_mute();
         } else if p.fullscreen.contains(x, y) {
@@ -4403,6 +4408,17 @@ impl App {
         self.player_muted = !self.player_muted;
         if let Some(p) = &self.player {
             p.set_muted(self.player_muted);
+        }
+        self.invalidate();
+    }
+
+    fn player_toggle_audio_track(&mut self) {
+        if let Some(p) = &self.player {
+            let snap = p.snapshot();
+            if snap.audio_tracks > 1 {
+                let next = crate::player::next_audio_track(snap.audio_track, snap.audio_tracks);
+                p.set_audio_track(next);
+            }
         }
         self.invalidate();
     }

@@ -14,12 +14,51 @@ pub(crate) struct PcmInfo {
     pub(crate) has_signal: bool,
 }
 
-/// Dekodiert die Audiospur einmalig nach PCM 16 Bit. Fehler ergeben `None`
+/// Enumerates the real stream indices of all audio streams in the file.
+unsafe fn audio_stream_indices(reader: &IMFSourceReader) -> Vec<u32> {
+    let mut out = Vec::new();
+    for i in 0..32u32 {
+        let Ok(mt) = reader.GetNativeMediaType(i, 0) else {
+            continue;
+        };
+        if mt
+            .GetGUID(&MF_MT_MAJOR_TYPE)
+            .map(|g| g == MFMediaType_Audio)
+            .unwrap_or(false)
+        {
+            out.push(i);
+        }
+    }
+    if out.is_empty() && reader.GetNativeMediaType(AUDIO_STREAM, 0).is_ok() {
+        out.push(AUDIO_STREAM);
+    }
+    out
+}
+
+/// Decodes all audio streams (for example game sound and microphone) in
+/// file order. Tracks that cannot be decoded are skipped.
+pub(crate) unsafe fn load_all_audio(path: &Path) -> Vec<PcmInfo> {
+    let url = wide(&path.to_string_lossy());
+    let Ok(reader) = MFCreateSourceReaderFromURL(PCWSTR(url.as_ptr()), None) else {
+        return Vec::new();
+    };
+    let indices = audio_stream_indices(&reader);
+    drop(reader);
+    let mut out = Vec::new();
+    for idx in indices {
+        if let Some(pcm) = load_audio_stream(path, idx) {
+            out.push(pcm);
+        }
+    }
+    out
+}
+
+/// Dekodiert eine Audiospur einmalig nach PCM 16 Bit. Fehler ergeben `None`
 /// (Wiedergabe laeuft dann ohne Ton weiter).
-pub(crate) unsafe fn load_audio(path: &Path) -> Option<PcmInfo> {
+unsafe fn load_audio_stream(path: &Path, stream: u32) -> Option<PcmInfo> {
     let url = wide(&path.to_string_lossy());
     let reader = MFCreateSourceReaderFromURL(PCWSTR(url.as_ptr()), None).ok()?;
-    if reader.GetNativeMediaType(AUDIO_STREAM, 0).is_err() {
+    if reader.GetNativeMediaType(stream, 0).is_err() {
         return None;
     }
     let mut configured = false;
@@ -31,7 +70,7 @@ pub(crate) unsafe fn load_audio(path: &Path) -> Option<PcmInfo> {
         let _ = mt.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
         let _ = mt.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
         let _ = mt.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 192000);
-        if reader.SetCurrentMediaType(AUDIO_STREAM, None, &mt).is_ok() {
+        if reader.SetCurrentMediaType(stream, None, &mt).is_ok() {
             configured = true;
         }
     }
@@ -39,7 +78,7 @@ pub(crate) unsafe fn load_audio(path: &Path) -> Option<PcmInfo> {
         if let Ok(mt) = MFCreateMediaType() {
             let _ = mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
             let _ = mt.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM);
-            if reader.SetCurrentMediaType(AUDIO_STREAM, None, &mt).is_ok() {
+            if reader.SetCurrentMediaType(stream, None, &mt).is_ok() {
                 configured = true;
             }
         }
@@ -48,7 +87,7 @@ pub(crate) unsafe fn load_audio(path: &Path) -> Option<PcmInfo> {
         log::warn("Player: PCM audio format could not be set; audio off.");
         return None;
     }
-    let cur = reader.GetCurrentMediaType(AUDIO_STREAM).ok()?;
+    let cur = reader.GetCurrentMediaType(stream).ok()?;
     let channels = cur.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(2);
     let sample_rate = cur.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(48000);
     let bits = cur.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE).unwrap_or(16);
@@ -64,7 +103,7 @@ pub(crate) unsafe fn load_audio(path: &Path) -> Option<PcmInfo> {
         let mut ts = 0i64;
         let mut sample: Option<IMFSample> = None;
         if reader
-            .ReadSample(AUDIO_STREAM, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))
+            .ReadSample(stream, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))
             .is_err()
         {
             break;

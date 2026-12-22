@@ -1,6 +1,6 @@
 //! Datei oeffnen (Hardware- mit Software-Fallback) und Player-Thread.
 
-use super::audio::{load_audio, PcmInfo};
+use super::audio::{load_all_audio, PcmInfo};
 use super::frame::read_video_frame;
 use super::mf_reader::{create_video_reader, video_dimensions, ReaderKeep};
 use super::prelude::*;
@@ -16,7 +16,7 @@ pub(super) struct Session {
     pub(super) vw: u32,
     pub(super) vh: u32,
     pub(super) duration: f64,
-    pub(super) pcm: Option<PcmInfo>,
+    pub(super) pcms: Vec<PcmInfo>,
     pub(super) hw: bool,
     pub(super) first: Option<PlayerFrame>,
 }
@@ -35,7 +35,7 @@ pub(super) unsafe fn open_session(path: &Path, with_d3d: bool) -> Result<Session
         }
         Err(_) => 0.0,
     };
-    let pcm = load_audio(path);
+    let pcms = load_all_audio(path);
     let first = match read_video_frame(&reader, vw, vh)
         .with_context(|| format!("read first frame (with_d3d={with_d3d})"))?
     {
@@ -53,7 +53,7 @@ pub(super) unsafe fn open_session(path: &Path, with_d3d: bool) -> Result<Session
         vw,
         vh,
         duration,
-        pcm,
+        pcms,
         hw,
         first,
     })
@@ -82,7 +82,7 @@ pub fn worker_main(
     muted: bool,
     shared: Arc<Mutex<Shared>>,
     rx: Receiver<Cmd>,
-    init_tx: Sender<Result<(f64, bool, bool, u32, u32, Option<PlayerFrame>)>>,
+    init_tx: Sender<Result<(f64, bool, bool, u32, u32, Option<PlayerFrame>, u8)>>,
 ) {
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(
@@ -109,7 +109,7 @@ pub fn worker_main(
         vw,
         vh,
         duration: first_duration,
-        pcm,
+        pcms,
         hw,
         first,
     } = match opened {
@@ -124,7 +124,8 @@ pub fn worker_main(
         }
     };
 
-    let wave = match &pcm {
+    let first_pcm = pcms.first().filter(|p| p.has_signal);
+    let wave = match first_pcm {
         Some(p) => match unsafe { WaveOut::new(p) } {
             Ok(w) => Some(w),
             Err(e) => {
@@ -134,7 +135,8 @@ pub fn worker_main(
         },
         None => None,
     };
-    let has_audio = pcm.as_ref().is_some_and(|p| p.has_signal) && wave.is_some();
+    let has_audio = first_pcm.is_some() && wave.is_some();
+    let audio_track_count = pcms.len().min(u8::MAX as usize) as u8;
 
     // Duration per part for the continuous session timeline. Long recording
     // segments are MP4; the first part falls back to the Media Foundation
@@ -174,7 +176,8 @@ pub fn worker_main(
         vh,
         notify,
         shared,
-        pcm: if has_audio { pcm } else { None },
+        pcms,
+        audio_track: 0,
         wave: if has_audio { wave } else { None },
         duration: total_duration,
         playing: false,
@@ -187,7 +190,7 @@ pub fn worker_main(
     };
     worker.sync_shared();
     if init_tx
-        .send(Ok((total_duration, has_audio, hw, vw, vh, first)))
+        .send(Ok((total_duration, has_audio, hw, vw, vh, first, audio_track_count)))
         .is_err()
     {
         unsafe {

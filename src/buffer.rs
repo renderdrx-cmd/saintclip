@@ -300,6 +300,7 @@ pub fn keep_switched_bridge(has_fallback: bool, old_video_covers_clip: bool) -> 
 pub struct BridgeRings {
     video: Option<SampleRing>,
     audio: Option<SampleRing>,
+    audio_mic: Option<SampleRing>,
 }
 
 impl BridgeRings {
@@ -309,10 +310,10 @@ impl BridgeRings {
 
     #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
-        self.video.is_none() && self.audio.is_none()
+        self.video.is_none() && self.audio.is_none() && self.audio_mic.is_none()
     }
 
-    /// Both rings, or `None` when the slot is empty.
+    /// The video ring and the main audio ring, or `None` when empty.
     pub fn pair(&self) -> Option<(&SampleRing, &SampleRing)> {
         match (&self.video, &self.audio) {
             (Some(v), Some(a)) => Some((v, a)),
@@ -320,26 +321,45 @@ impl BridgeRings {
         }
     }
 
+    /// The microphone ring when the bridge holds two audio tracks.
+    pub fn audio_mic(&self) -> Option<&SampleRing> {
+        self.audio_mic.as_ref()
+    }
+
     /// Total payload bytes held by the bridge rings (diagnostics).
     #[allow(dead_code)]
     pub fn bytes(&self) -> usize {
         self.video.as_ref().map(|r| r.bytes()).unwrap_or(0)
             + self.audio.as_ref().map(|r| r.bytes()).unwrap_or(0)
+            + self.audio_mic.as_ref().map(|r| r.bytes()).unwrap_or(0)
     }
 
     /// Installs a new ring pair. Returns the previous pair, if any, so the
     /// caller owns it and can drop it right away (and log the release).
+    #[cfg(test)]
     pub fn install(
         &mut self,
         video: SampleRing,
         audio: SampleRing,
     ) -> Option<(SampleRing, SampleRing)> {
+        self.install_tracks(video, audio, None)
+    }
+
+    /// Installs a ring triple (video, main audio, optional microphone track).
+    pub fn install_tracks(
+        &mut self,
+        video: SampleRing,
+        audio: SampleRing,
+        audio_mic: Option<SampleRing>,
+    ) -> Option<(SampleRing, SampleRing)> {
         let previous = match (self.video.take(), self.audio.take()) {
             (Some(v), Some(a)) => Some((v, a)),
             _ => None,
         };
+        self.audio_mic = None;
         self.video = Some(video);
         self.audio = Some(audio);
+        self.audio_mic = audio_mic;
         previous
     }
 
@@ -347,6 +367,7 @@ impl BridgeRings {
     /// nothing was stored, so a double release never drops anything twice.
     #[allow(dead_code)]
     pub fn take(&mut self) -> Option<(SampleRing, SampleRing)> {
+        self.audio_mic = None;
         match (self.video.take(), self.audio.take()) {
             (Some(v), Some(a)) => Some((v, a)),
             _ => None,

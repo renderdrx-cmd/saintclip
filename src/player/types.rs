@@ -2,6 +2,25 @@
 
 use super::prelude::*;
 
+/// Next audio track when the user clicks the track switch. With one track
+/// the index stays 0; with two or more tracks it cycles.
+pub fn next_audio_track(current: u8, total: u8) -> u8 {
+    if total <= 1 {
+        0
+    } else {
+        (current + 1) % total
+    }
+}
+
+/// Label for the audio track switch: track 0 is the game/PC sound.
+pub fn audio_track_label(index: u8) -> &'static str {
+    if index == 0 {
+        "Audio: Game"
+    } else {
+        "Audio: Microphone"
+    }
+}
+
 /// Ein dekodiertes Videobild, von oben nach unten, BGRA, dicht gepackt.
 pub struct PlayerFrame {
     pub seq: u64,
@@ -17,6 +36,10 @@ pub struct PlayerSnapshot {
     pub playing: bool,
     pub muted: bool,
     pub has_audio: bool,
+    /// Number of audio tracks in the open file (1 = normal, 2 = game + mic).
+    pub audio_tracks: u8,
+    /// Active audio track index (0 = game sound).
+    pub audio_track: u8,
     #[allow(dead_code)]
     pub hw_decode: bool,
     pub finished: bool,
@@ -29,6 +52,7 @@ pub(crate) enum Cmd {
     Toggle,
     Seek(f32),
     SetMuted(bool),
+    SetAudioTrack(usize),
     Shutdown,
 }
 
@@ -39,6 +63,8 @@ pub(crate) struct Shared {
     pub(crate) playing: bool,
     pub(crate) muted: bool,
     pub(crate) has_audio: bool,
+    pub(crate) audio_tracks: u8,
+    pub(crate) audio_track: u8,
     pub(crate) hw_decode: bool,
     pub(crate) finished: bool,
     pub(crate) error: Option<String>,

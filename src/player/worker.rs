@@ -32,7 +32,10 @@ pub(crate) struct Worker {
     pub(crate) vh: u32,
     pub(crate) notify: HWND,
     pub(crate) shared: Arc<Mutex<Shared>>,
-    pub(crate) pcm: Option<PcmInfo>,
+    /// All decoded audio tracks in file order (0 = game sound, 1 = mic).
+    pub(crate) pcms: Vec<PcmInfo>,
+    /// Active audio track index.
+    pub(crate) audio_track: usize,
     pub(crate) wave: Option<WaveOut>,
     /// Total duration of all parts in seconds.
     pub(crate) duration: f64,
@@ -58,7 +61,27 @@ impl Worker {
         .clamp(0.0, self.duration.max(0.0))
     }
 
+    /// Active track index, clamped to the available tracks.
+    pub(crate) fn active_track(&self) -> usize {
+        if self.pcms.is_empty() {
+            0
+        } else {
+            self.audio_track.min(self.pcms.len() - 1)
+        }
+    }
+
+    /// True when the active track has audible signal and a wave output.
+    pub(crate) fn has_audio(&self) -> bool {
+        self.pcms
+            .get(self.active_track())
+            .is_some_and(|p| p.has_signal)
+            && self.wave.is_some()
+    }
+
     pub(crate) fn sync_shared(&self) {
+        let has_audio = self.has_audio();
+        let tracks = self.pcms.len().min(u8::MAX as usize) as u8;
+        let track = self.active_track().min(u8::MAX as usize) as u8;
         if let Ok(mut s) = self.shared.lock() {
             s.duration = self.duration;
             s.pos_at_clock = self.pos_at_clock;
@@ -67,7 +90,9 @@ impl Worker {
             s.muted = self.muted;
             s.finished = self.finished;
             s.hw_decode = self.hw_decode;
-            s.has_audio = self.pcm.is_some();
+            s.has_audio = has_audio;
+            s.audio_tracks = tracks;
+            s.audio_track = track;
             s.error = None;
         }
     }

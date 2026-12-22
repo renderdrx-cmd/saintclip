@@ -57,7 +57,7 @@ Monochrome, quiet, drawn with Direct2D/DirectWrite (no standard controls). The w
 
 ### Player
 
-- Large video area, timeline, Play/Pause (also Space), Sound on/off, -5 s / +5 s (also Left/Right), star, Open folder, Delete, Back (also Esc).
+- Large video area, timeline, Play/Pause (also Space), Sound on/off, -5 s / +5 s (also Left/Right), star, Open folder, Delete, Back (also Esc). Files with two audio tracks get an **Audio: Game / Microphone** switch (default Game); switching keeps the playback position. Files with one audio track show no switch.
 - No trimming, no editor.
 - Media Foundation decoder (hardware D3D11, software fallback). Only one decoder at a time; it is released when the player closes, the window hides to the tray or the app exits.
 
@@ -71,6 +71,7 @@ The gear in the sidebar opens a full settings page with its own left sidebar: **
 - **Recorder:** Recording mode Always / Only in games / Hotkey on/off (toggle hotkey F7).
 - **Quality:** Presets Low 360p, Standard 720p, High 1080p, Ultra 1440p, Custom. Custom: resolution (Source, 1440p, 1080p, 720p, 480p, 360p), FPS 24/30/60/120, Bitrate (slider 1-40 Mbit/s or Auto), Encoder GPU/CPU.
 - **Audio:** PC audio All / Specific apps; specific apps list active audio apps and cycles volume on click (100 / 70 / 50 / 35 / 0 / 150 %); PC audio volume; Microphone (device, input level, Mic test with live level bar).
+- **Separate audio tracks:** toggle (default off). On: each new clip gets two audio tracks in one MP4, track 1 is PC/game sound and track 2 is the microphone (both AAC 48 kHz stereo). Push-to-talk, mono and noise suppression apply to the microphone track; mono is applied per track. Off: one mixed track as before. If the microphone is missing or stays silent, the clip gets a silent microphone track and a short message; the recording still succeeds. The player has a track switch for these files; the editor keeps both tracks in remux and re-encode exports.
 - **Monitor:** Primary monitor, all monitors side by side, single monitors.
 - **Custom game settings:** per game: process name, recording mode Clips / Session / Off and own quality preset (Default, Low, Standard, High, Ultra). Empty by default; stored in `config.json` (`custom_games`).
 
@@ -246,6 +247,7 @@ File: `%APPDATA%\saintclip\config.json`. It is created on first start with defau
 | `clips_enabled` | Capture clips on/off. Default true. |
 | `game_detection` | Game detection on/off. Default true. |
 | `audio_mode` | `"all"` (all PC audio, default) or `"apps"` (specific apps, uses `app_volumes`). |
+| `separate_audio_tracks` | Write two audio tracks (PC sound + microphone) into new clips instead of one mixed track. Default false. |
 | `storage_limit_gb` | Storage limit in GB, 0 = no limit (default). |
 | `only_delete_long` | When the limit is exceeded, only delete long recordings (`saintclip_long_`). |
 | `use_recycle_bin` | Delete clips to the recycle bin. Default true. |

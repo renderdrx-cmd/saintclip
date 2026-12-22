@@ -451,15 +451,25 @@ fn build_mp4a(audio: &Mp4AudioInput) -> Vec<u8> {
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Builds a complete MP4 file in memory.
+/// Builds a complete MP4 file in memory with one optional audio track.
+#[cfg(test)]
 pub fn build_mp4(video: &Mp4VideoInput, audio: Option<&Mp4AudioInput>) -> Result<Vec<u8>> {
+    match audio {
+        Some(a) => build_mp4_tracks(video, std::slice::from_ref(a)),
+        None => build_mp4_tracks(video, &[]),
+    }
+}
+
+/// Builds a complete MP4 file in memory with zero, one or more audio tracks
+/// (for example game sound and microphone as two separate AAC tracks).
+pub fn build_mp4_tracks(video: &Mp4VideoInput, audios: &[Mp4AudioInput]) -> Result<Vec<u8>> {
     ensure!(video.width >= 2 && video.height >= 2, "invalid video size");
     ensure!(video.fps >= 1, "invalid frame rate");
     ensure!(!video.samples.is_empty(), "no video samples");
     ensure!(video.samples[0].keyframe, "first video sample is not a keyframe");
     ensure!(!video.sps.is_empty() && !video.pps.is_empty(), "SPS/PPS missing");
 
-    let audio = audio.filter(|a| !a.samples.is_empty());
+    let audios: Vec<&Mp4AudioInput> = audios.iter().filter(|a| !a.samples.is_empty()).collect();
 
     // Default duration for the last video frame.
     let default_vdur = ((VIDEO_TIMESCALE as f64) / (video.fps.max(1) as f64)).round().max(1.0) as u32;
@@ -481,12 +491,29 @@ pub fn build_mp4(video: &Mp4VideoInput, audio: Option<&Mp4AudioInput>) -> Result
     }
     let v_total_90k: u64 = v_durs.iter().map(|d| *d as u64).sum();
 
-    let a_rate = audio.map(|a| a.sample_rate.max(1)).unwrap_or(AUDIO_TIMESCALE);
-    let a_frame_dur = audio
-        .map(|_| ((AAC_SAMPLES_PER_FRAME as u64 * a_rate as u64) / AUDIO_TIMESCALE as u64).max(1) as u32)
-        .unwrap_or(AAC_SAMPLES_PER_FRAME);
-    let a_count = audio.map(|a| a.samples.len()).unwrap_or(0);
-    let a_total = a_count as u64 * a_frame_dur as u64;
+    struct AudioTrack<'a> {
+        a: &'a Mp4AudioInput,
+        rate: u32,
+        frame_dur: u32,
+        count: usize,
+        total: u64,
+    }
+    let tracks: Vec<AudioTrack> = audios
+        .iter()
+        .map(|a| {
+            let rate = a.sample_rate.max(1);
+            let frame_dur = ((AAC_SAMPLES_PER_FRAME as u64 * rate as u64) / AUDIO_TIMESCALE as u64)
+                .max(1) as u32;
+            let count = a.samples.len();
+            AudioTrack {
+                a,
+                rate,
+                frame_dur,
+                count,
+                total: count as u64 * frame_dur as u64,
+            }
+        })
+        .collect();
 
     // ftyp
     let mut ftyp_payload = Vec::new();
@@ -503,25 +530,45 @@ pub fn build_mp4(video: &Mp4VideoInput, audio: Option<&Mp4AudioInput>) -> Result
     let mdat_start = out.len();
     out.extend_from_slice(&[0u8; 8]); // placeholder mdat header
 
-    // Interleaving: mix video track (90 kHz) and audio track (sample rate)
-    // by normalized time.
+    // Interleaving: mix video track (90 kHz) and all audio tracks (sample
+    // rate) by normalized time.
     let mut v_offsets: Vec<u32> = Vec::with_capacity(video.samples.len());
-    let mut a_offsets: Vec<u32> = Vec::with_capacity(a_count);
-    let mut a_sizes: Vec<u32> = Vec::with_capacity(a_count);
+    let mut a_offsets: Vec<Vec<u32>> = tracks.iter().map(|t| Vec::with_capacity(t.count)).collect();
+    let mut a_sizes: Vec<Vec<u32>> = tracks.iter().map(|t| Vec::with_capacity(t.count)).collect();
     let mut v_sizes: Vec<u32> = Vec::with_capacity(video.samples.len());
     let mut vi = 0usize;
-    let mut ai = 0usize;
+    let mut ai: Vec<usize> = vec![0; tracks.len()];
     let mut v_cum: u64 = 0;
-    let mut a_cum: u64 = 0;
+    let mut a_cum: Vec<u64> = vec![0; tracks.len()];
 
     loop {
+        // Pick the audio track with the earliest normalized timestamp that
+        // still has samples left.
+        let mut pick: Option<usize> = None;
+        for i in 0..tracks.len() {
+            if ai[i] >= tracks[i].count {
+                continue;
+            }
+            let earlier = match pick {
+                None => true,
+                Some(b) => {
+                    let left = (a_cum[i] as u128) * (tracks[b].rate as u128);
+                    let right = (a_cum[b] as u128) * (tracks[i].rate as u128);
+                    left < right || (left == right && i < b)
+                }
+            };
+            if earlier {
+                pick = Some(i);
+            }
+        }
         let take_video = if vi >= video.samples.len() {
             false
-        } else if audio.is_none() || ai >= a_count {
-            true
-        } else {
+        } else if let Some(t) = pick {
             // v_cum/90000 <= a_cum/a_rate  <=>  v_cum * a_rate <= a_cum * 90000
-            (v_cum as u128) * (a_rate as u128) <= (a_cum as u128) * (VIDEO_TIMESCALE as u128)
+            (v_cum as u128) * (tracks[t].rate as u128)
+                <= (a_cum[t] as u128) * (VIDEO_TIMESCALE as u128)
+        } else {
+            true
         };
 
         if take_video {
@@ -532,19 +579,17 @@ pub fn build_mp4(video: &Mp4VideoInput, audio: Option<&Mp4AudioInput>) -> Result
             out.extend_from_slice(&s.data);
             v_cum += v_durs[vi] as u64;
             vi += 1;
-        } else if let Some(a) = audio {
-            if ai < a_count {
-                let s = &a.samples[ai];
-                let offset = u32::try_from(out.len()).map_err(|_| anyhow::anyhow!("MP4 larger than 4 GB"))?;
-                a_offsets.push(offset);
-                a_sizes.push(u32::try_from(s.data.len()).unwrap_or(u32::MAX));
-                out.extend_from_slice(&s.data);
-                a_cum += a_frame_dur as u64;
-                ai += 1;
-            }
+        } else if let Some(t) = pick {
+            let s = &tracks[t].a.samples[ai[t]];
+            let offset = u32::try_from(out.len()).map_err(|_| anyhow::anyhow!("MP4 larger than 4 GB"))?;
+            a_offsets[t].push(offset);
+            a_sizes[t].push(u32::try_from(s.data.len()).unwrap_or(u32::MAX));
+            out.extend_from_slice(&s.data);
+            a_cum[t] += tracks[t].frame_dur as u64;
+            ai[t] += 1;
         }
 
-        if vi >= video.samples.len() && (audio.is_none() || ai >= a_count) {
+        if vi >= video.samples.len() && ai.iter().zip(tracks.iter()).all(|(n, t)| *n >= t.count) {
             break;
         }
     }
@@ -556,12 +601,7 @@ pub fn build_mp4(video: &Mp4VideoInput, audio: Option<&Mp4AudioInput>) -> Result
 
     // Times for moov (movie timescale = 1000).
     let v_dur_ms = ((v_total_90k as u128 * 1000) / VIDEO_TIMESCALE as u128) as u32;
-    let a_dur_ms = if let Some(a) = audio {
-        ((a_total as u128 * 1000) / a.sample_rate.max(1) as u128) as u32
-    } else {
-        0
-    };
-    let movie_dur_ms = v_dur_ms.max(a_dur_ms);
+    let mut movie_dur_ms = v_dur_ms;
 
     // --- Video track ---
     let ftyp_plus_mdat_hdr = (mdat_start + 8) as u64;
@@ -606,8 +646,11 @@ pub fn build_mp4(video: &Mp4VideoInput, audio: Option<&Mp4AudioInput>) -> Result
     let mut moov_children = Vec::new();
     moov_children.push(trak_v);
 
-    // --- Audio track (optional) ---
-    if let Some(a) = audio {
+    // --- Audio tracks (optional, one or more) ---
+    for (j, t) in tracks.iter().enumerate() {
+        let a = t.a;
+        let a_dur_ms = ((t.total as u128 * 1000) / t.rate as u128) as u32;
+        movie_dur_ms = movie_dur_ms.max(a_dur_ms);
         let mp4a = build_mp4a(a);
         let stsd_a = {
             let mut p = Vec::new();
@@ -616,29 +659,29 @@ pub fn build_mp4(video: &Mp4VideoInput, audio: Option<&Mp4AudioInput>) -> Result
             make_full_box(b"stsd", 0, 0, &p)
         };
         let smhd = make_full_box(b"smhd", 0, 0, &[0u8; 4]);
-        let a_sizes_all = vec![a_frame_dur; a_count];
+        let a_sizes_all = vec![t.frame_dur; t.count];
         let stbl_a = build_stbl(&[
             stsd_a,
             build_stts(&a_sizes_all),
             build_stsc(),
-            build_stsz(&a_sizes),
-            build_stco(&a_offsets),
+            build_stsz(&a_sizes[j]),
+            build_stco(&a_offsets[j]),
         ]);
         let minf_a = build_minf(smhd, stbl_a);
         let mdia_a = make_box(
             b"mdia",
             &concat(&[
-                build_mdhd(a.sample_rate.max(1), a_total.min(u32::MAX as u64) as u32),
+                build_mdhd(t.rate, t.total.min(u32::MAX as u64) as u32),
                 build_hdlr(b"soun", "SoundHandler"),
                 minf_a,
             ]),
         );
-        let tkhd_a = build_tkhd(2, a_dur_ms, true, 0, 0);
+        let tkhd_a = build_tkhd((j + 2) as u32, a_dur_ms, true, 0, 0);
         let trak_a = make_box(b"trak", &concat(&[tkhd_a, mdia_a]));
         moov_children.push(trak_a);
     }
 
-    moov_children.insert(0, build_mvhd(movie_dur_ms, 3));
+    moov_children.insert(0, build_mvhd(movie_dur_ms, (2 + tracks.len()) as u32));
     let moov = make_box(b"moov", &concat(&moov_children));
     out.extend_from_slice(&moov);
 
@@ -767,6 +810,62 @@ mod tests {
         assert!(mdat_pos + mdat_size <= mp4.len());
         // Payload: 3 video (6 each) + 4 audio (3 each) = 30 bytes
         assert_eq!(mdat_size, 8 + 3 * 6 + 4 * 3);
+    }
+
+    #[test]
+    fn two_audio_tracks_have_own_tracks_and_timing() {
+        let video = Mp4VideoInput {
+            width: 640,
+            height: 360,
+            fps: 30,
+            sps: vec![0x67, 0x42, 0x00, 0x1E],
+            pps: vec![0x68, 0xCE, 0x3C, 0x80],
+            samples: (0..3)
+                .map(|i| {
+                    sample(
+                        i * 333_333,
+                        vec![0, 0, 0, 2, if i == 0 { 0x65 } else { 0x41 }, i as u8],
+                        i == 0,
+                    )
+                })
+                .collect(),
+        };
+        let mk_audio = |tag: u8| Mp4AudioInput {
+            sample_rate: 48_000,
+            channels: 2,
+            asc: AAC_LC_48K_STEREO_ASC.to_vec(),
+            bitrate_bps: 160_000,
+            samples: (0..4u8)
+                .map(|i| sample(i as i64 * 213_333, vec![tag, i, 0x10], true))
+                .collect(),
+        };
+        let game = mk_audio(0x21);
+        let mic = mk_audio(0x31);
+        let mp4 = build_mp4_tracks(&video, &[game, mic]).unwrap();
+        let types = box_types(&mp4);
+        assert_eq!(types.iter().filter(|t| *t == "trak").count(), 3);
+        assert_eq!(types.iter().filter(|t| *t == "mp4a").count(), 2);
+        assert_eq!(types.iter().filter(|t| *t == "esds").count(), 2);
+        let mdat_pos = mp4.windows(4).position(|w| w == b"mdat").unwrap() - 4;
+        let mdat_size = u32::from_be_bytes(mp4[mdat_pos..mdat_pos + 4].try_into().unwrap()) as usize;
+        // 3 video samples (6 bytes) + 4 game + 4 microphone (3 bytes each).
+        assert_eq!(mdat_size, 8 + 3 * 6 + 4 * 3 + 4 * 3);
+        // Both audio tracks have the same duration (4 AAC frames).
+        let mut traks = 0usize;
+        let mut i = 0usize;
+        while i + 8 <= mp4.len() {
+            let size = u32::from_be_bytes(mp4[i..i + 4].try_into().unwrap()) as usize;
+            if size >= 8 && i + size <= mp4.len() && &mp4[i + 4..i + 8] == b"mdhd" {
+                let timescale = u32::from_be_bytes(mp4[i + 20..i + 24].try_into().unwrap());
+                let dur = u32::from_be_bytes(mp4[i + 24..i + 28].try_into().unwrap());
+                if timescale == 48_000 {
+                    assert_eq!(dur, 4 * 1024, "audio track duration");
+                    traks += 1;
+                }
+            }
+            i += if size >= 8 { size } else { 1 };
+        }
+        assert_eq!(traks, 2);
     }
 
     #[test]

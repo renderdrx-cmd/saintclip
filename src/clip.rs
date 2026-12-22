@@ -3,7 +3,7 @@
 
 use crate::buffer::EncodedSample;
 use crate::mp4::{
-    build_mp4, Mp4AudioInput, Mp4VideoInput, AAC_LC_48K_MONO_ASC, AAC_LC_48K_STEREO_ASC,
+    build_mp4_tracks, Mp4AudioInput, Mp4VideoInput, AAC_LC_48K_MONO_ASC, AAC_LC_48K_STEREO_ASC,
     AAC_SAMPLES_PER_FRAME,
 };
 use crate::util::file_timestamp;
@@ -21,10 +21,69 @@ pub struct ClipInput<'a> {
     pub sps: &'a [u8],
     pub pps: &'a [u8],
     pub video_samples: &'a [EncodedSample],
+    /// Track 1: PC/game sound (or the mixed track when separate tracks are off).
     pub audio_samples: Option<&'a [EncodedSample]>,
+    /// Track 2: microphone, only when separate audio tracks are on.
+    pub audio_samples_mic: Option<&'a [EncodedSample]>,
     pub audio_bitrate_bps: u32,
     /// 1 = mono, 2 = stereo (must match the encoded AAC frames).
     pub audio_channels: u16,
+    /// One raw silent AAC frame for padding missing audio frames.
+    pub silent_aac: Option<&'a [u8]>,
+}
+
+/// Duration of one AAC frame at 48 kHz / 1024 samples (100 ns units).
+const AAC_FRAME_100NS: i64 = 213_333;
+
+/// Builds one MP4 audio track, padded with silent frames to the video length.
+/// When `force` is true an empty sample list becomes a fully silent track.
+fn build_audio_track(
+    samples: &[EncodedSample],
+    channels: u16,
+    bitrate_bps: u32,
+    duration_100ns: i64,
+    silent_aac: Option<&[u8]>,
+    force: bool,
+) -> Option<Mp4AudioInput> {
+    if samples.is_empty() && (!force || silent_aac.is_none()) {
+        return None;
+    }
+    let target = (((duration_100ns.max(1) as f64 / 10_000_000.0) * 48_000.0 / 1024.0).round()
+        .max(1.0)) as usize;
+    let mut out: Vec<EncodedSample> = samples.to_vec();
+    if out.len() > target && samples.is_empty() {
+        out.truncate(target);
+    }
+    if let Some(silent) = silent_aac {
+        let mut next_pts = out
+            .last()
+            .map(|s| s.pts.saturating_add(AAC_FRAME_100NS))
+            .unwrap_or(0);
+        while out.len() < target {
+            out.push(EncodedSample {
+                pts: next_pts,
+                duration: AAC_FRAME_100NS,
+                data: silent.to_vec(),
+                keyframe: true,
+                audio_system_peak: 0.0,
+                audio_mic_peak: 0.0,
+                black: false,
+            });
+            next_pts = next_pts.saturating_add(AAC_FRAME_100NS);
+        }
+    }
+    let mono = channels == 1;
+    Some(Mp4AudioInput {
+        sample_rate: 48_000,
+        channels: if mono { 1 } else { 2 },
+        asc: if mono {
+            AAC_LC_48K_MONO_ASC.to_vec()
+        } else {
+            AAC_LC_48K_STEREO_ASC.to_vec()
+        },
+        bitrate_bps: bitrate_bps.max(64_000),
+        samples: out,
+    })
 }
 
 /// Builds the MP4 bytes for a clip (no re-encode).
@@ -37,24 +96,40 @@ pub fn assemble_clip(input: &ClipInput<'_>) -> Result<Vec<u8>> {
         pps: input.pps.to_vec(),
         samples: input.video_samples.to_vec(),
     };
-    let audio = input
-        .audio_samples
-        .filter(|s| !s.is_empty())
-        .map(|samples| {
-            let mono = input.audio_channels == 1;
-            Mp4AudioInput {
-                sample_rate: 48_000,
-                channels: if mono { 1 } else { 2 },
-                asc: if mono {
-                    AAC_LC_48K_MONO_ASC.to_vec()
-                } else {
-                    AAC_LC_48K_STEREO_ASC.to_vec()
-                },
-                bitrate_bps: input.audio_bitrate_bps.max(64_000),
-                samples: samples.to_vec(),
-            }
-        });
-    build_mp4(&video, audio.as_ref())
+    // Video duration: first to last timestamp plus one frame for the last sample.
+    let frame_dur = (10_000_000 / input.fps.max(1) as i64).max(1);
+    let video_duration = match (input.video_samples.first(), input.video_samples.last()) {
+        (Some(first), Some(last)) => {
+            (last.pts - first.pts).max(0).saturating_add(frame_dur.max(1))
+        }
+        _ => 0,
+    };
+    let mut audios: Vec<Mp4AudioInput> = Vec::new();
+    let game = input.audio_samples.unwrap_or(&[]);
+    let separate = input.audio_samples_mic.is_some();
+    if let Some(track) = build_audio_track(
+        game,
+        input.audio_channels,
+        input.audio_bitrate_bps,
+        video_duration,
+        input.silent_aac,
+        separate,
+    ) {
+        audios.push(track);
+    }
+    if let Some(mic) = input.audio_samples_mic {
+        if let Some(track) = build_audio_track(
+            mic,
+            input.audio_channels,
+            input.audio_bitrate_bps,
+            video_duration,
+            input.silent_aac,
+            true,
+        ) {
+            audios.push(track);
+        }
+    }
+    build_mp4_tracks(&video, &audios)
 }
 
 /// Erzeugt einen freien Dateinamen `saintclip_JJJJMMTT_HHMMSS.mp4` (UTC).
@@ -150,8 +225,10 @@ mod tests {
             pps: &[0x68, 0xCE, 0x3C, 0x80],
             video_samples: &video,
             audio_samples: Some(&audio),
+            audio_samples_mic: None,
             audio_bitrate_bps: 160_000,
             audio_channels: 2,
+            silent_aac: None,
         })
         .unwrap();
         assert_eq!(&bytes[4..8], b"ftyp");
@@ -175,6 +252,35 @@ mod tests {
         assert_eq!(fs::read(&written).unwrap(), b"abc");
         assert!(!written.with_extension("mp4.part").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn separate_tracks_are_both_written_and_padded_with_silence() {
+        let video: Vec<EncodedSample> = (0..30)
+            .map(|i| s(i * 333_333, vec![0, 0, 0, 2, if i == 0 { 0x65 } else { 0x41 }, i as u8], i == 0))
+            .collect();
+        let game: Vec<EncodedSample> = (0..5)
+            .map(|i| s(i * 213_333, vec![0x21, i as u8, 0x10], true))
+            .collect();
+        let silent = vec![0x21, 0x10, 0x04];
+        let bytes = assemble_clip(&ClipInput {
+            width: 320,
+            height: 180,
+            fps: 30,
+            sps: &[0x67, 0x42, 0x00, 0x1E],
+            pps: &[0x68, 0xCE, 0x3C, 0x80],
+            video_samples: &video,
+            audio_samples: Some(&game),
+            audio_samples_mic: Some(&[]),
+            audio_bitrate_bps: 160_000,
+            audio_channels: 2,
+            silent_aac: Some(&silent),
+        })
+        .unwrap();
+        // Video track + two audio tracks, even when the microphone track had
+        // no encoded samples at all (built as silence).
+        assert_eq!(bytes.windows(4).filter(|w| *w == b"mp4a").count(), 2);
+        assert_eq!(bytes.windows(4).filter(|w| *w == b"trak").count(), 3);
     }
 
     #[test]
