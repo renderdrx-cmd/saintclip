@@ -708,6 +708,7 @@ fn run_engine(
     let mut rule_session = false;
     let mut rule_session_key: Option<(Option<String>, String)> = None;
     let mut screenshot_note: Option<String> = None;
+    let mut screenshot_game: Option<String> = None;
     let mut scene_quality: Option<(String, String, u32, u32)>;
     let needs_game_check = |cfg: &Config| {
         cfg.game_detection && (cfg.game_mode == "games" || !cfg.custom_games.is_empty())
@@ -1405,9 +1406,11 @@ fn run_engine(
             }
             EngineEvent::Screenshot => {
                 if let Some(v) = video.as_ref() {
-                    let (dir, note) = config.resolve_target_dir();
+                    let game_at_shot = detect_auto_tag();
+                    let (dir, note) = config.resolve_target_dir_for(game_at_shot.as_deref());
                     let _ = std::fs::create_dir_all(&dir);
                     screenshot_note = note;
+                    screenshot_game = game_at_shot;
                     let path = crate::screenshot::unique_png_path(&dir, SystemTime::now());
                     log::info(&format!("Screenshot requested: {}", path.display()));
                     v.shot.request(path);
@@ -1421,7 +1424,7 @@ fn run_engine(
             EngineEvent::ScreenshotSaved { path } => {
                 log::info(&format!("Screenshot saved: {}", path.display()));
                 storage::enforce_limit(&config);
-                let game_at_save = detect_auto_tag();
+                let game_at_save = screenshot_game.take();
                 set_status(status, |s| {
                     s.last_clip = Some(path.clone());
                     s.clip_count = s.clip_count.saturating_add(1);
@@ -2044,7 +2047,7 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
             audio_bitrate_bps: config.audio_bitrate_bps(),
             audio_channels: config.audio_channels(),
         })?;
-        let (save_dir, dir_note) = config.resolve_target_dir();
+        let (save_dir, dir_note) = config.resolve_target_dir_for(game_at_save.as_deref());
         let path = write_long_clip(&save_dir, &bytes, SystemTime::now())?;
         shot.request_thumb(thumbs::thumb_path_for(&path));
         storage::enforce_limit(config);
@@ -2201,7 +2204,7 @@ fn handle_save(
         let video_count = video_samples.len();
         let audio_count = audio_samples.len();
         let audio_seconds = audio_count as f64 * 1024.0 / 48_000.0;
-        let (save_dir, dir_note) = config.resolve_target_dir();
+        let (save_dir, dir_note) = config.resolve_target_dir_for(game_at_save.as_deref());
         let path = write_clip(&save_dir, &bytes, SystemTime::now())?;
         shot.request_thumb(thumbs::thumb_path_for(&path));
         storage::enforce_limit(config);

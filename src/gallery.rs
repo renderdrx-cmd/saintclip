@@ -40,6 +40,10 @@ pub struct ClipEntry {
 /// Maximum directory entries read per watched folder and rescan pass.
 pub const MAX_FOLDER_ENTRIES: usize = 2000;
 
+/// Watched folders are read into this many levels of subfolders (game
+/// folders are one level deep).
+const MAX_SUBFOLDER_DEPTH: u32 = 3;
+
 /// Long recordings use the file prefix `saintclip_long_`.
 pub fn is_long_recording(file_name: &str) -> bool {
     file_name
@@ -76,22 +80,46 @@ pub fn list_clips(dir: &Path) -> Vec<ClipEntry> {
     list_clips_limited(dir, MAX_FOLDER_ENTRIES).0
 }
 
-/// Lists one folder (one level only) and stops after `limit` directory
-/// entries. Returns `(clips, capped)` where `capped` means more entries exist.
+/// Lists one folder and its subfolders (up to `MAX_SUBFOLDER_DEPTH` levels)
+/// and stops after `limit` directory entries in total. Returns `(clips,
+/// capped)` where `capped` means more entries exist.
 pub fn list_clips_limited(dir: &Path, limit: usize) -> (Vec<ClipEntry>, bool) {
     let mut out = Vec::new();
-    let Ok(rd) = fs::read_dir(dir) else {
-        return (out, false);
-    };
     let mut seen = 0usize;
     let mut capped = false;
+    collect_clips_in_dir(dir, 0, limit, &mut seen, &mut capped, &mut out);
+    sort_clips(&mut out, SortOrder::Newest);
+    (out, capped)
+}
+
+fn collect_clips_in_dir(
+    dir: &Path,
+    depth: u32,
+    limit: usize,
+    seen: &mut usize,
+    capped: &mut bool,
+    out: &mut Vec<ClipEntry>,
+) {
+    if *capped {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs: Vec<PathBuf> = Vec::new();
     for entry in rd.flatten() {
-        seen += 1;
-        if seen > limit {
-            capped = true;
+        *seen += 1;
+        if *seen > limit {
+            *capped = true;
             break;
         }
         let path = entry.path();
+        if path.is_dir() {
+            if depth < MAX_SUBFOLDER_DEPTH {
+                subdirs.push(path);
+            }
+            continue;
+        }
         if !path.is_file() {
             continue;
         }
@@ -129,8 +157,15 @@ pub fn list_clips_limited(dir: &Path, limit: usize) -> (Vec<ClipEntry>, bool) {
             parts: Vec::new(),
         });
     }
-    sort_clips(&mut out, SortOrder::Newest);
-    (out, capped)
+    if *capped {
+        return;
+    }
+    for sub in subdirs {
+        collect_clips_in_dir(&sub, depth + 1, limit, seen, capped, out);
+        if *capped {
+            return;
+        }
+    }
 }
 
 /// Lists clips from all watched folders (one level each, capped per folder),
@@ -159,41 +194,78 @@ pub fn list_from_dirs(dirs: &[PathBuf], limit: usize) -> (Vec<ClipEntry>, Vec<Pa
 pub fn watch_fingerprint(dirs: &[PathBuf], limit: usize) -> Vec<(String, u64, u128)> {
     let mut out = Vec::new();
     for dir in dirs {
-        let Ok(rd) = fs::read_dir(dir) else {
+        if !dir.is_dir() {
             out.push((format!("{}|<missing>", crate::library::path_key(dir)), 0, 0));
             continue;
-        };
+        }
         let mut seen = 0usize;
-        for entry in rd.flatten() {
-            seen += 1;
-            if seen > limit {
-                out.push((format!("{}|<capped>", crate::library::path_key(dir)), 0, 0));
-                break;
-            }
-            let path = entry.path();
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase());
-            if !matches!(
-                ext.as_deref(),
-                Some("mp4" | "mkv" | "mov" | "webm" | "avi" | "m4v" | "png")
-            ) {
-                continue;
-            }
-            let meta = entry.metadata().ok();
-            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            let modified = meta
-                .as_ref()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            out.push((crate::library::path_key(&path), size, modified));
+        let mut capped = false;
+        collect_fingerprint(dir, 0, limit, &mut seen, &mut capped, &mut out);
+        if capped {
+            out.push((format!("{}|<capped>", crate::library::path_key(dir)), 0, 0));
         }
     }
     out.sort();
     out
+}
+
+fn collect_fingerprint(
+    dir: &Path,
+    depth: u32,
+    limit: usize,
+    seen: &mut usize,
+    capped: &mut bool,
+    out: &mut Vec<(String, u64, u128)>,
+) {
+    if *capped {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    for entry in rd.flatten() {
+        *seen += 1;
+        if *seen > limit {
+            *capped = true;
+            break;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            if depth < MAX_SUBFOLDER_DEPTH {
+                subdirs.push(path);
+            }
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if !matches!(
+            ext.as_deref(),
+            Some("mp4" | "mkv" | "mov" | "webm" | "avi" | "m4v" | "png")
+        ) {
+            continue;
+        }
+        let meta = entry.metadata().ok();
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        out.push((crate::library::path_key(&path), size, modified));
+    }
+    if *capped {
+        return;
+    }
+    for sub in subdirs {
+        collect_fingerprint(&sub, depth + 1, limit, seen, capped, out);
+        if *capped {
+            return;
+        }
+    }
 }
 
 /// Groups clips that share a non-empty session id into one card. The first
@@ -475,6 +547,28 @@ mod tests {
     fn missing_dir_is_empty() {
         let clips = list_clips(Path::new("Z:\\gibt_es_nicht_saintclip"));
         assert!(clips.is_empty());
+    }
+
+    #[test]
+    fn subfolders_are_listed_and_fingerprinted() {
+        let dir = std::env::temp_dir().join(format!("saintclip_gallery_subtest_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Valorant")).unwrap();
+        fs::create_dir_all(dir.join("Other Games")).unwrap();
+        fs::write(dir.join("Valorant").join("saintclip_a.mp4"), b"x").unwrap();
+        fs::write(dir.join("Other Games").join("saintclip_b.png"), b"x").unwrap();
+        let clips = list_clips(&dir);
+        assert_eq!(clips.len(), 2);
+        assert!(clips.iter().any(|c| {
+            c.file_name == "saintclip_a.mp4"
+                && c.path.parent().and_then(|p| p.file_name()).map(|n| n == "Valorant").unwrap_or(false)
+        }));
+        assert!(clips.iter().any(|c| c.file_name == "saintclip_b.png"));
+        let fp = watch_fingerprint(&[dir.clone()], MAX_FOLDER_ENTRIES);
+        assert_eq!(fp.len(), 2);
+        assert!(fp.iter().any(|(k, _, _)| k.ends_with("saintclip_a.mp4")));
+        assert!(fp.iter().any(|(k, _, _)| k.ends_with("saintclip_b.png")));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

@@ -10,14 +10,25 @@ use crate::thumbs;
 use std::fs;
 use std::path::Path;
 
-/// Sum of all clip files (MP4, PNG) directly inside `dir`.
+/// Sum of all clip files (MP4, PNG) inside `dir` and its subfolders (up to
+/// three levels, where the game folders live).
 pub fn dir_size(dir: &Path) -> u64 {
+    dir_size_at(dir, 0)
+}
+
+fn dir_size_at(dir: &Path, depth: u32) -> u64 {
     let Ok(rd) = fs::read_dir(dir) else {
         return 0;
     };
     let mut total = 0u64;
     for entry in rd.flatten() {
         let path = entry.path();
+        if path.is_dir() {
+            if depth < 3 {
+                total = total.saturating_add(dir_size_at(&path, depth + 1));
+            }
+            continue;
+        }
         if !path.is_file() {
             continue;
         }

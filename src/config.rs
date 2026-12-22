@@ -822,6 +822,21 @@ impl Config {
         (desired, None)
     }
 
+    /// Resolves the save folder for one new recording: the normal target
+    /// folder (with fallback) plus one subfolder named after the detected
+    /// game, or `Other Games` when no game was detected.
+    pub fn resolve_target_dir_for(&self, game: Option<&str>) -> (PathBuf, Option<String>) {
+        let (base, first_note) = self.resolve_target_dir();
+        let (dir, own_note) = prepare_game_dir(&base, game);
+        let note = match (first_note, own_note) {
+            (Some(a), Some(b)) => Some(format!("{a} {b}")),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        (dir, note)
+    }
+
     pub fn frame_duration_100ns(&self) -> i64 {
         10_000_000 / self.fps.max(1) as i64
     }
@@ -1016,6 +1031,82 @@ pub fn normalize_watch_dirs(raw: &[String], default_dir: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Folder name for clips with no detected game.
+pub const OTHER_GAMES_FOLDER: &str = "Other Games";
+const MAX_GAME_FOLDER_CHARS: usize = 100;
+
+/// Makes a safe Windows folder name from a detected game name (the same name
+/// that is added as tag). Forbidden characters and control characters are
+/// replaced by spaces, runs of spaces are collapsed, trailing spaces and dots
+/// are removed. Empty or unusable names become `Other Games`.
+pub fn game_folder_name(game: Option<&str>) -> String {
+    let Some(raw) = game else {
+        return OTHER_GAMES_FOLDER.to_string();
+    };
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.trim().chars() {
+        let bad = c.is_control()
+            || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
+        if bad || c.is_whitespace() {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    let mut clean = out.trim_end_matches([' ', '.']).trim().to_string();
+    if clean.chars().count() > MAX_GAME_FOLDER_CHARS {
+        clean = clean
+            .chars()
+            .take(MAX_GAME_FOLDER_CHARS)
+            .collect::<String>()
+            .trim_end_matches([' ', '.'])
+            .trim()
+            .to_string();
+    }
+    if clean.is_empty() || clean.chars().all(|c| c == '.') {
+        return OTHER_GAMES_FOLDER.to_string();
+    }
+    // Reserved Windows device names cannot be used as folder names.
+    let stem = clean
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        return OTHER_GAMES_FOLDER.to_string();
+    }
+    clean
+}
+
+/// Creates the game subfolder inside `base` for one recording (one mkdir when
+/// needed). If that fails, the file stays in `base` and the message explains
+/// it in plain English.
+pub fn prepare_game_dir(base: &Path, game: Option<&str>) -> (PathBuf, Option<String>) {
+    let folder = game_folder_name(game);
+    let dir = base.join(&folder);
+    if dir.is_dir() {
+        return (dir, None);
+    }
+    match fs::create_dir(&dir) {
+        Ok(()) => (dir, None),
+        Err(e) => (
+            base.to_path_buf(),
+            Some(format!(
+                "Could not create the folder {}: {e}. Saving in {} instead.",
+                dir.display(),
+                base.display()
+            )),
+        ),
+    }
 }
 
 /// Checks that `dir` is an existing folder and writable (with a tiny probe
@@ -1609,5 +1700,46 @@ mod folder_tests {
         assert_eq!(cfg.save_dir, "C:\\OldClips");
         assert!(cfg.watch_dirs.iter().any(|d| d.eq_ignore_ascii_case("C:\\OldClips")));
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn game_folder_names_are_safe() {
+        assert_eq!(game_folder_name(Some("Valorant")), "Valorant");
+        assert_eq!(game_folder_name(Some("Minecraft")), "Minecraft");
+        assert_eq!(game_folder_name(Some("Counter-Strike 2")), "Counter-Strike 2");
+        assert_eq!(game_folder_name(None), OTHER_GAMES_FOLDER);
+        assert_eq!(game_folder_name(Some("   ")), OTHER_GAMES_FOLDER);
+        assert_eq!(game_folder_name(Some("...")), OTHER_GAMES_FOLDER);
+        assert_eq!(game_folder_name(Some("a/b\\c:d*e?f\"g<h>i|j")), "a b c d e f g h i j");
+        assert_eq!(game_folder_name(Some("  Game.  ")), "Game");
+        assert_eq!(game_folder_name(Some("Game\u{0007}Name")), "Game Name");
+        assert_eq!(game_folder_name(Some("CON")), OTHER_GAMES_FOLDER);
+        let long = "x".repeat(150);
+        assert_eq!(game_folder_name(Some(&long)).len(), 100);
+    }
+
+    #[test]
+    fn target_folder_uses_game_subfolder() {
+        let base = std::env::temp_dir().join(format!("saintclip_game_dir_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let (dir, note) = prepare_game_dir(&base, Some("Valorant"));
+        assert_eq!(dir, base.join("Valorant"));
+        assert!(dir.is_dir());
+        assert!(note.is_none());
+        let (dir, note) = prepare_game_dir(&base, None);
+        assert_eq!(dir, base.join(OTHER_GAMES_FOLDER));
+        assert!(dir.is_dir());
+        assert!(note.is_none());
+        let (dir, note) = prepare_game_dir(&base, Some("../.."));
+        assert_eq!(dir, base.join(OTHER_GAMES_FOLDER));
+        assert!(note.is_none());
+        // A missing base folder: the game folder cannot be created; save to
+        // the base folder and report the reason instead of failing.
+        let missing = base.join("missing").join("nested");
+        let (dir, note) = prepare_game_dir(&missing, Some("Valorant"));
+        assert_eq!(dir, missing);
+        assert!(note.unwrap().contains("Could not create the folder"));
+        let _ = fs::remove_dir_all(&base);
     }
 }
