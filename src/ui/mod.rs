@@ -190,6 +190,25 @@ pub struct CtxMenu {
     index: usize,
     x: f32,
     y: f32,
+    /// Keyboard-focused item (None when opened by mouse).
+    focus: Option<usize>,
+}
+
+/// Bulk action of the selection bar above the library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkAct {
+    SelectAll,
+    AddToAlbum,
+    Favourite,
+    Delete,
+    Clear,
+}
+
+/// Keyboard focus in the library view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KbFocus {
+    Card(PathBuf),
+    Bulk(BulkAct),
 }
 
 pub struct RenameState {
@@ -255,6 +274,7 @@ pub struct App {
     last_event: u32,
     last_status: Status,
     mouse: (f32, f32),
+    kb_focus: Option<KbFocus>,
     drag: Option<SliderId>,
     popup: Option<Popup>,
     ctx_menu: Option<CtxMenu>,
@@ -1408,6 +1428,8 @@ impl App {
                         "name" => SortOrder::Name,
                         _ => SortOrder::Newest,
                     };
+                    self.selected_clips.clear();
+                    self.kb_focus = None;
                     self.reload_gallery();
                 }
                 PopupKind::Resolution => self.apply_full(|c| {
@@ -1737,10 +1759,67 @@ impl App {
                 self.invalidate();
                 return;
             }
+            if self.view == View::Main && !self.selected_clips.is_empty() {
+                self.clear_selection();
+                return;
+            }
             if self.view == View::Player {
                 self.close_player();
             }
             return;
+        }
+        // Context menu: Up/Down moves the highlight, Enter/Space runs it.
+        if self.ctx_menu.is_some() && self.view == View::Main {
+            let n = compute(self)
+                .main
+                .ctx
+                .as_ref()
+                .map(|c| c.items.len())
+                .unwrap_or(0);
+            if n == 0 {
+                self.ctx_menu = None;
+                self.invalidate();
+                return;
+            }
+            match vk {
+                0x26 => {
+                    if let Some(m) = self.ctx_menu.as_mut() {
+                        let f = m.focus.unwrap_or(0);
+                        m.focus = Some(if f == 0 { n - 1 } else { f - 1 });
+                    }
+                    self.invalidate();
+                    return;
+                }
+                0x28 => {
+                    if let Some(m) = self.ctx_menu.as_mut() {
+                        let f = m.focus.unwrap_or(0);
+                        m.focus = Some((f + 1) % n);
+                    }
+                    self.invalidate();
+                    return;
+                }
+                0x0D | 0x20 => {
+                    let Some(m) = self.ctx_menu.take() else { return; };
+                    let fi = m.focus.unwrap_or(0).min(n.saturating_sub(1));
+                    let l = compute(self);
+                    let act = l
+                        .main
+                        .ctx
+                        .as_ref()
+                        .and_then(|c| c.items.get(fi))
+                        .map(|(_, a, _)| *a);
+                    let (ax, ay) = l
+                        .main
+                        .ctx
+                        .as_ref()
+                        .map(|c| (c.panel.x + 8.0, c.panel.y + 8.0))
+                        .unwrap_or((m.x, m.y));
+                    self.run_ctx_action(m.index, act, ax, ay);
+                    self.invalidate();
+                    return;
+                }
+                _ => {}
+            }
         }
         // Text inputs
         if self.rename.is_some()
@@ -1759,6 +1838,7 @@ impl App {
                         a.buffer.pop();
                     } else if self.search_focus {
                         self.search.pop();
+                        self.selected_clips.clear();
                         self.refresh_shown();
                     }
                     self.invalidate();
@@ -1773,6 +1853,85 @@ impl App {
                     } else if self.album_modal.is_some() {
                         self.commit_album_modal();
                     }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        // Library keyboard control: Tab moves the focus (cards, then the
+        // selection bar), arrows move between cards, Space toggles the
+        // checkbox, Enter opens, Ctrl+A selects all visible clips, Delete
+        // deletes the selection and the menu key opens the card menu.
+        if self.view == View::Main
+            && self.rename.is_none()
+            && self.tag_edit.is_none()
+            && self.album_modal.is_none()
+            && !self.search_focus
+            && self.popup.is_none()
+            && self.ctx_menu.is_none()
+        {
+            let ctrl = key_down(VK_CONTROL.0);
+            let shift = key_down(VK_SHIFT.0);
+            if ctrl && vk == 0x41 {
+                self.select_all_shown();
+                return;
+            }
+            match vk {
+                0x09 => {
+                    self.cycle_focus(!shift);
+                    return;
+                }
+                0x26 => {
+                    self.move_card_focus(0, -1);
+                    return;
+                }
+                0x28 => {
+                    self.move_card_focus(0, 1);
+                    return;
+                }
+                0x25 => {
+                    self.move_card_focus(-1, 0);
+                    return;
+                }
+                0x27 => {
+                    self.move_card_focus(1, 0);
+                    return;
+                }
+                0x20 | 0x0D => {
+                    match self.kb_focus.clone() {
+                        Some(KbFocus::Card(path)) => {
+                            if vk == 0x20 {
+                                if self.selected_clips.contains(&path) {
+                                    self.selected_clips.remove(&path);
+                                } else {
+                                    self.selected_clips.insert(path);
+                                }
+                                self.invalidate();
+                            } else if let Some(index) = self
+                                .clips
+                                .iter()
+                                .position(|c| c.path == path)
+                            {
+                                self.open_clip(index);
+                            }
+                        }
+                        Some(KbFocus::Bulk(act)) => self.perform_bulk(act),
+                        None => {}
+                    }
+                    return;
+                }
+                0x2E => {
+                    if !self.selected_clips.is_empty() {
+                        self.perform_bulk(BulkAct::Delete);
+                        return;
+                    }
+                }
+                0x5D => {
+                    self.open_ctx_from_keyboard();
+                    return;
+                }
+                0x79 if shift => {
+                    self.open_ctx_from_keyboard();
                     return;
                 }
                 _ => {}
@@ -1825,8 +1984,141 @@ impl App {
         }
         if self.search_focus && self.search.chars().count() < 80 {
             self.search.push(ch);
+            self.selected_clips.clear();
             self.refresh_shown();
             self.gallery_scroll = 0.0;
+            self.invalidate();
+        }
+    }
+
+    fn focus_list(&self) -> Vec<KbFocus> {
+        let mut out = Vec::new();
+        for &i in &self.shown {
+            if let Some(c) = self.clips.get(i) {
+                out.push(KbFocus::Card(c.path.clone()));
+            }
+        }
+        if !self.selected_clips.is_empty() {
+            for act in [
+                BulkAct::SelectAll,
+                BulkAct::AddToAlbum,
+                BulkAct::Favourite,
+                BulkAct::Delete,
+                BulkAct::Clear,
+            ] {
+                out.push(KbFocus::Bulk(act));
+            }
+        }
+        out
+    }
+
+    fn ensure_focus_visible(&mut self) {
+        let Some(KbFocus::Card(path)) = self.kb_focus.clone() else {
+            return;
+        };
+        let l = compute(self);
+        let area = l.main.cards_area;
+        let Some(card) = l
+            .main
+            .cards
+            .iter()
+            .find(|c| self.clips.get(c.index).is_some_and(|cl| cl.path == path))
+        else {
+            return;
+        };
+        if card.rect.y < area.y {
+            self.gallery_scroll = (self.gallery_scroll - (area.y - card.rect.y)).max(0.0);
+        } else if card.rect.bottom() > area.bottom() {
+            self.gallery_scroll =
+                (self.gallery_scroll + (card.rect.bottom() - area.bottom())).min(l.main.max_scroll);
+        }
+        self.invalidate();
+    }
+
+    fn cycle_focus(&mut self, forward: bool) {
+        let list = self.focus_list();
+        if list.is_empty() {
+            self.kb_focus = None;
+            return;
+        }
+        let cur = self
+            .kb_focus
+            .as_ref()
+            .and_then(|f| list.iter().position(|x| x == f));
+        let idx = match (cur, forward) {
+            (Some(i), true) => (i + 1) % list.len(),
+            (Some(i), false) => (i + list.len() - 1) % list.len(),
+            (None, true) => 0,
+            (None, false) => list.len() - 1,
+        };
+        self.kb_focus = Some(list[idx].clone());
+        self.ensure_focus_visible();
+        self.invalidate();
+    }
+
+    fn move_card_focus(&mut self, dx: isize, dy: isize) {
+        let Some(KbFocus::Card(path)) = self.kb_focus.clone() else {
+            return;
+        };
+        let l = compute(self);
+        let n = l.main.cards.len();
+        if n == 0 {
+            return;
+        }
+        let Some(pos) = l
+            .main
+            .cards
+            .iter()
+            .position(|c| self.clips.get(c.index).is_some_and(|cl| cl.path == path))
+        else {
+            return;
+        };
+        let cols = if n <= 1 {
+            1
+        } else {
+            l.main
+                .cards
+                .iter()
+                .position(|c| (c.rect.y - l.main.cards[0].rect.y).abs() > 1.0)
+                .unwrap_or(n)
+        };
+        let row = (pos / cols) as isize;
+        let col = (pos % cols) as isize;
+        let nrow = (row + dy).max(0);
+        let ncol = (col + dx).max(0);
+        let mut target = nrow as usize * cols + ncol as usize;
+        if target >= n {
+            if dx != 0 || dy <= 0 {
+                return;
+            }
+            target = n - 1;
+        }
+        if let Some(idx) = l.main.cards.get(target).map(|c| c.index) {
+            if let Some(c) = self.clips.get(idx) {
+                self.kb_focus = Some(KbFocus::Card(c.path.clone()));
+                self.ensure_focus_visible();
+                self.invalidate();
+            }
+        }
+    }
+
+    fn open_ctx_from_keyboard(&mut self) {
+        let Some(KbFocus::Card(path)) = self.kb_focus.clone() else {
+            return;
+        };
+        let l = compute(self);
+        if let Some(card) = l
+            .main
+            .cards
+            .iter()
+            .find(|c| self.clips.get(c.index).is_some_and(|cl| cl.path == path))
+        {
+            self.ctx_menu = Some(CtxMenu {
+                index: card.index,
+                x: card.more.x,
+                y: card.more.bottom() + 2.0 * self.scale,
+                focus: Some(0),
+            });
             self.invalidate();
         }
     }
@@ -2020,8 +2312,14 @@ impl App {
             return;
         };
         self.ctx_menu = None;
+        self.run_ctx_action(index, action, x, y);
+        self.invalidate();
+    }
+
+    /// Runs one context menu action for the card at `index`. Used by mouse
+    /// clicks in the menu and by keyboard activation (Enter/Space).
+    fn run_ctx_action(&mut self, index: usize, action: Option<CtxAct>, x: f32, y: f32) {
         let Some(clip) = self.clips.get(index).cloned() else {
-            self.invalidate();
             return;
         };
         match action {
@@ -2059,6 +2357,146 @@ impl App {
             Some(CtxAct::RemoveFromLibrary) => self.remove_from_library(index),
             None => {}
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Selection bar and bulk actions
+    // ------------------------------------------------------------------
+
+    fn all_selected_favorite(&self) -> bool {
+        !self.selected_clips.is_empty()
+            && self.selected_clips.iter().all(|p| {
+                self.clips
+                    .iter()
+                    .find(|c| &c.path == p)
+                    .is_some_and(|c| self.favorites.contains(&c.file_name))
+            })
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected_clips.clear();
+        if matches!(self.kb_focus, Some(KbFocus::Bulk(_))) {
+            self.kb_focus = None;
+        }
+        self.invalidate();
+    }
+
+    fn select_all_shown(&mut self) {
+        let paths: Vec<PathBuf> = self
+            .shown
+            .iter()
+            .filter_map(|i| self.clips.get(*i))
+            .filter(|c| !c.missing)
+            .map(|c| c.path.clone())
+            .collect();
+        self.selected_clips = paths.into_iter().collect();
+        self.invalidate();
+    }
+
+    fn perform_bulk(&mut self, act: BulkAct) {
+        match act {
+            BulkAct::SelectAll => self.select_all_shown(),
+            BulkAct::AddToAlbum => {
+                let paths: Vec<PathBuf> = self.selected_clips.iter().cloned().collect();
+                if paths.is_empty() {
+                    return;
+                }
+                self.kb_focus = Some(KbFocus::Bulk(BulkAct::AddToAlbum));
+                let l = compute(self);
+                self.open_album_picker(l.main.sel_album, paths);
+            }
+            BulkAct::Favourite => {
+                let target = !self.all_selected_favorite();
+                let names: Vec<String> = self
+                    .selected_clips
+                    .iter()
+                    .filter_map(|p| {
+                        self.clips
+                            .iter()
+                            .find(|c| &c.path == p)
+                            .map(|c| c.file_name.clone())
+                    })
+                    .collect();
+                let mut changed = 0usize;
+                for name in &names {
+                    if self.favorites.set(name, target) {
+                        changed += 1;
+                    }
+                }
+                if let Err(e) = self.favorites.save() {
+                    self.set_notice(format!("Could not save favorites: {e}"));
+                } else if changed > 0 {
+                    log::info(&format!(
+                        "{}: {} clip(s)",
+                        if target { "Favourite" } else { "Unfavourite" },
+                        changed
+                    ));
+                }
+                self.selected_clips.clear();
+                if matches!(self.kb_focus, Some(KbFocus::Bulk(_))) {
+                    self.kb_focus = None;
+                }
+                self.refresh_shown();
+                self.invalidate();
+            }
+            BulkAct::Delete => self.bulk_delete(),
+            BulkAct::Clear => self.clear_selection(),
+        }
+    }
+
+    fn bulk_delete(&mut self) {
+        let paths: Vec<PathBuf> = self.selected_clips.iter().cloned().collect();
+        let mut deleted = 0usize;
+        let mut failed = 0usize;
+        let mut current_gone = false;
+        for path in &paths {
+            let Some(clip) = self.clips.iter().find(|c| &c.path == path).cloned() else {
+                self.library.remove_clip(path);
+                continue;
+            };
+            if clip.missing {
+                self.library.remove_clip(&clip.path);
+                log::info(&format!(
+                    "Removed from library (file not deleted): {}",
+                    clip.path.display()
+                ));
+                deleted += 1;
+                continue;
+            }
+            match storage::delete_file(&clip.path, self.config.use_recycle_bin) {
+                Ok(()) => {
+                    log::info(&format!("Deleted: {}", clip.path.display()));
+                    self.library.remove_clip(&clip.path);
+                    deleted += 1;
+                    if self.player_path.as_ref() == Some(&clip.path) {
+                        current_gone = true;
+                    }
+                }
+                Err(e) => {
+                    failed += 1;
+                    log::error(&format!("Delete failed: {}: {e}", clip.path.display()));
+                }
+            }
+        }
+        self.save_library();
+        if current_gone {
+            self.close_player();
+        }
+        self.selected_clips.clear();
+        if matches!(self.kb_focus, Some(KbFocus::Bulk(_))) {
+            self.kb_focus = None;
+        }
+        self.reload_gallery();
+        if deleted > 0 {
+            log::info(&format!("Deleted {deleted} selected clip(s)"));
+        }
+        self.notice = if failed > 0 {
+            Some(format!("Delete failed for {failed} clip(s)."))
+        } else if deleted > 0 {
+            Some(format!("Deleted {deleted} clip(s)."))
+        } else {
+            None
+        };
         self.invalidate();
     }
 
@@ -2175,6 +2613,7 @@ impl App {
                         index: card.index,
                         x,
                         y,
+                        focus: None,
                     });
                     self.search_focus = false;
                     self.invalidate();
@@ -2260,6 +2699,7 @@ impl App {
             self.tab = Tab::Library;
             self.active_album = None;
             self.selected_clips.clear();
+            self.kb_focus = None;
             self.gallery_scroll = 0.0;
             self.refresh_shown();
             self.invalidate();
@@ -2267,6 +2707,8 @@ impl App {
         }
         if m.nav_favorites.contains(x, y) {
             self.tab = Tab::Favorites;
+            self.selected_clips.clear();
+            self.kb_focus = None;
             self.gallery_scroll = 0.0;
             self.refresh_shown();
             self.invalidate();
@@ -2285,6 +2727,7 @@ impl App {
                 Some(row.name.clone())
             };
             self.selected_clips.clear();
+            self.kb_focus = None;
             self.gallery_scroll = 0.0;
             self.refresh_shown();
             self.invalidate();
@@ -2329,6 +2772,8 @@ impl App {
             if rect.contains(x, y) {
                 self.tab = Tab::Library;
                 self.filter = *f;
+                self.selected_clips.clear();
+                self.kb_focus = None;
                 self.gallery_scroll = 0.0;
                 self.refresh_shown();
                 self.invalidate();
@@ -2353,6 +2798,27 @@ impl App {
                 self.cancel_import();
                 return;
             }
+        }
+        // Selection bar above the cards.
+        if m.sel_bar.h > 0.0 && m.sel_bar.contains(x, y) {
+            let act = if m.sel_select_all.contains(x, y) {
+                Some(BulkAct::SelectAll)
+            } else if m.sel_album.contains(x, y) {
+                Some(BulkAct::AddToAlbum)
+            } else if m.sel_fav.contains(x, y) {
+                Some(BulkAct::Favourite)
+            } else if m.sel_delete.contains(x, y) {
+                Some(BulkAct::Delete)
+            } else if m.sel_clear.contains(x, y) {
+                Some(BulkAct::Clear)
+            } else {
+                None
+            };
+            if let Some(act) = act {
+                self.kb_focus = Some(KbFocus::Bulk(act));
+                self.perform_bulk(act);
+            }
+            return;
         }
         if self.active_album.is_some() {
             if m.album_select_all.contains(x, y) {
@@ -2401,6 +2867,8 @@ impl App {
                 } else {
                     self.tag_filter.push(tag);
                 }
+                self.selected_clips.clear();
+                self.kb_focus = None;
                 self.gallery_scroll = 0.0;
                 self.refresh_shown();
                 self.invalidate();
@@ -2415,7 +2883,7 @@ impl App {
                 .find(|c| c.rect.contains(x, y))
             {
                 let index = card.index;
-                if self.active_album.is_some() && card.select.contains(x, y) {
+                if card.select.contains(x, y) {
                     if let Some(clip) = self.clips.get(index) {
                         if self.selected_clips.contains(&clip.path) {
                             self.selected_clips.remove(&clip.path);
@@ -2424,6 +2892,17 @@ impl App {
                         }
                         self.invalidate();
                     }
+                    return;
+                }
+                if card.more.contains(x, y) {
+                    self.ctx_menu = Some(CtxMenu {
+                        index,
+                        x: card.more.x,
+                        y: card.more.bottom() + 2.0 * self.scale,
+                        focus: None,
+                    });
+                    self.search_focus = false;
+                    self.invalidate();
                     return;
                 }
                 if card.star.contains(x, y) {
@@ -2443,7 +2922,7 @@ impl App {
                     }
                     return;
                 }
-                if self.active_album.is_some() && key_down(VK_CONTROL.0) {
+                if key_down(VK_CONTROL.0) {
                     if let Some(clip) = self.clips.get(index) {
                         if self.selected_clips.contains(&clip.path) {
                             self.selected_clips.remove(&clip.path);
@@ -2466,6 +2945,8 @@ impl App {
         }
         self.view = View::Settings;
         self.settings_section = section;
+        self.selected_clips.clear();
+        self.kb_focus = None;
         self.popup = None;
         self.ctx_menu = None;
         self.tag_edit = None;
@@ -2802,7 +3283,10 @@ impl App {
         {
             let l = compute(self);
             if let Some(card) = l.main.cards.iter().find(|c| c.rect.contains(x, y)) {
-                if !card.star.contains(x, y) {
+                if !card.star.contains(x, y)
+                    && !card.select.contains(x, y)
+                    && !card.more.contains(x, y)
+                {
                     self.open_clip(card.index);
                 }
             }
@@ -2875,6 +3359,8 @@ impl App {
     fn open_player(&mut self, path: &Path) {
         self.popup = None;
         self.ctx_menu = None;
+        self.selected_clips.clear();
+        self.kb_focus = None;
         // Only one decoder at a time: release an open view first.
         self.player = None;
         self.player_frame = None;
@@ -3040,6 +3526,8 @@ impl App {
                         self.library.add_clip_to_album(path, &canonical);
                     }
                     self.save_library();
+                    self.selected_clips.clear();
+                    self.kb_focus = None;
                     log::info(&format!("Album created: {canonical}"));
                     self.notice = None;
                 }
@@ -3085,6 +3573,9 @@ impl App {
             log::info(&format!("Added {added} clip(s) to album {canonical}"));
         }
         self.selected_clips.clear();
+        if matches!(self.kb_focus, Some(KbFocus::Bulk(_))) {
+            self.kb_focus = None;
+        }
         self.refresh_shown();
         self.invalidate();
     }
@@ -4047,6 +4538,7 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         last_event: 0,
         last_status: Status::default(),
         mouse: (-1000.0, -1000.0),
+        kb_focus: None,
         drag: None,
         popup: None,
         ctx_menu: None,

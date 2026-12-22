@@ -1061,6 +1061,50 @@ impl Renderer {
             }
         }
 
+        // Selection bar above the cards.
+        if m.sel_bar.h > 0.0 && !app.selected_clips.is_empty() {
+            self.fill_round(m.sel_bar, 8.0 * s, t.line, 0.45)?;
+            self.stroke_round(m.sel_bar, 8.0 * s, t.line, 1.0, s)?;
+            self.text(
+                &format!("{} selected", app.selected_clips.len()),
+                Rect::new(m.sel_bar.x + px(12.0), m.sel_bar.y, m.sel_bar.w, m.sel_bar.h),
+                12.5,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                t.text,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+                true,
+                s,
+            )?;
+            let fav_label = if app.all_selected_favorite() {
+                "Unfavourite"
+            } else {
+                "Favourite"
+            };
+            for (act, rect, label) in [
+                (super::BulkAct::SelectAll, m.sel_select_all, "Select all"),
+                (super::BulkAct::AddToAlbum, m.sel_album, "Add to album…"),
+                (super::BulkAct::Favourite, m.sel_fav, fav_label),
+                (super::BulkAct::Delete, m.sel_delete, "Delete"),
+                (super::BulkAct::Clear, m.sel_clear, "Clear"),
+            ] {
+                let hover = rect.contains(mouse.0, mouse.1);
+                let focused = app.kb_focus == Some(super::KbFocus::Bulk(act));
+                self.draw_button_rect(
+                    rect,
+                    label,
+                    false,
+                    hover || focused,
+                    t,
+                    s,
+                )?;
+                if focused {
+                    self.stroke_round(rect, 7.0 * s, t.text, 0.95, 2.0 * s)?;
+                }
+            }
+        }
+
         // Cards
         let clip_rect = d2d_rect(m.cards_area);
         unsafe {
@@ -1136,9 +1180,11 @@ impl Renderer {
         if let Some(ctx) = &m.ctx {
             self.fill_round(ctx.panel, 8.0 * s, t.line, 1.0)?;
             self.stroke_round(ctx.panel, 8.0 * s, t.text, 0.10, s)?;
-            for (label, _, rect) in &ctx.items {
+            let kb_item = app.ctx_menu.as_ref().and_then(|m| m.focus);
+            for (i, (label, _, rect)) in ctx.items.iter().enumerate() {
                 let hover = rect.contains(mouse.0, mouse.1);
-                if hover {
+                let active = hover || kb_item == Some(i);
+                if active {
                     self.fill_round(*rect, 6.0 * s, t.text, 0.10)?;
                 }
                 self.text(
@@ -1146,7 +1192,7 @@ impl Renderer {
                     Rect::new(rect.x + px(10.0), rect.y, rect.w - px(20.0), rect.h),
                     12.5,
                     DWRITE_FONT_WEIGHT_MEDIUM,
-                    if hover { t.text } else { t.secondary },
+                    if active { t.text } else { t.secondary },
                     1.0,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     false,
@@ -1343,8 +1389,13 @@ impl Renderer {
         let mouse = app.mouse;
         let px = move |v: f32| v * s;
         let hovered = card.rect.contains(mouse.0, mouse.1) && app.ctx_menu.is_none();
+        let selected = app.selected_clips.contains(&clip.path);
+        let kb_focused = app.kb_focus == Some(super::KbFocus::Card(clip.path.clone()));
         if hovered {
             self.fill_round(card.rect, 9.0 * s, t.text, 0.04)?;
+        }
+        if selected {
+            self.fill_round(card.rect, 9.0 * s, t.text, 0.07)?;
         }
         let is_photo = clip.kind == MediaKind::Photo;
         let source = thumbs::preview_for(&clip.path, is_photo).unwrap_or_else(|| clip.path.clone());
@@ -1396,12 +1447,13 @@ impl Renderer {
             )?;
         }
         // "no audio" chip at top left when the saved clip has no signal.
+        // It sits right of the checkbox so both stay readable.
         if !is_photo && !clip.missing && app.library.has_no_audio(&clip.path) {
             let label = "no audio";
             let w = px(12.0) + label.chars().count() as f32 * px(5.6);
             let r = Rect::new(
-                card.thumb.x + px(7.0),
-                card.thumb.y + px(7.0),
+                card.thumb.x + px(39.0),
+                card.thumb.y + px(10.0),
                 w,
                 px(18.0),
             );
@@ -1490,21 +1542,24 @@ impl Renderer {
             }
         }
 
-        // Multi-select checkbox in album view.
-        if app.active_album.is_some() {
-            let selected = app.selected_clips.contains(&clip.path);
-            let hover = card.select.contains(mouse.0, mouse.1);
+        // Multi-select checkbox on every card (top left of the thumbnail).
+        // Always visible, monochrome: dark translucent box with a light
+        // border, filled with the theme text colour and a check when selected.
+        {
+            let inset = px(3.0);
+            let box_rect = Rect::new(
+                card.select.x + inset,
+                card.select.y + inset,
+                (card.select.w - 2.0 * inset).max(1.0),
+                (card.select.h - 2.0 * inset).max(1.0),
+            );
+            let hover = card.select.contains(mouse.0, mouse.1) && app.ctx_menu.is_none();
             if selected {
-                self.fill_round(card.select, 5.0 * s, t.text, 1.0)?;
-            } else {
-                self.fill_round(card.select, 5.0 * s, 0x000000, if hover { 0.65 } else { 0.45 })?;
-                self.stroke_round(card.select, 5.0 * s, 0xe9e9e9, 0.75, s)?;
-            }
-            if selected {
+                self.fill_round(box_rect, 4.0 * s, t.text, if hover { 1.0 } else { 0.92 })?;
                 self.text(
                     "✓",
-                    card.select,
-                    13.0,
+                    box_rect,
+                    12.5,
                     DWRITE_FONT_WEIGHT_BOLD,
                     t.bg,
                     1.0,
@@ -1513,12 +1568,21 @@ impl Renderer {
                     false,
                     s,
                 )?;
+            } else {
+                self.fill_round(box_rect, 4.0 * s, 0x000000, if hover { 0.62 } else { 0.42 })?;
+                self.stroke_round(
+                    box_rect,
+                    4.0 * s,
+                    0xe9e9e9,
+                    if hover { 0.95 } else { 0.70 },
+                    s,
+                )?;
             }
         }
 
         // Name + meta
         let tx = card.rect.x + px(2.0);
-        let tw = card.rect.w - px(4.0);
+        let tw = card.rect.w - px(4.0) - px(30.0);
         let name = if app.renaming_path().is_some_and(|p| p == clip.path) && app.rename.is_some() {
             format!("{} (renaming…)", clip.file_name)
         } else {
@@ -1557,6 +1621,34 @@ impl Renderer {
             true,
             s,
         )?;
+
+        // Three-dot button at the bottom right (same menu as right click).
+        {
+            let more_hover = card.more.contains(mouse.0, mouse.1) && app.ctx_menu.is_none();
+            if more_hover {
+                self.fill_round(card.more, 6.0 * s, t.text, 0.10)?;
+            }
+            self.text(
+                "…",
+                card.more,
+                14.0,
+                DWRITE_FONT_WEIGHT_BOLD,
+                if more_hover { t.text } else { t.secondary },
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+                false,
+                s,
+            )?;
+        }
+
+        // Selected tint border and keyboard focus ring.
+        if selected {
+            self.stroke_round(card.rect, 9.0 * s, t.text, 0.38, s)?;
+        }
+        if kb_focused {
+            self.stroke_round(card.rect, 9.0 * s, t.text, 0.95, 2.0 * s)?;
+        }
         Ok(())
     }
 

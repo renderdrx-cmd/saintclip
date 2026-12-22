@@ -36,8 +36,10 @@ pub struct Card {
     pub rect: Rect,
     pub thumb: Rect,
     pub star: Rect,
-    /// Selection box in the top left corner (album view multi-select).
+    /// Selection checkbox hit area in the top left corner of the thumbnail.
     pub select: Rect,
+    /// Three-dot button in the name/meta row (same menu as right click).
+    pub more: Rect,
 }
 
 #[derive(Debug, Clone)]
@@ -105,6 +107,13 @@ pub struct MainLayout {
     pub search: Rect,
     pub filters: Vec<(Filter, Rect)>,
     pub sort: Rect,
+    /// Selection bar shown above the cards while clips are selected.
+    pub sel_bar: Rect,
+    pub sel_select_all: Rect,
+    pub sel_album: Rect,
+    pub sel_fav: Rect,
+    pub sel_delete: Rect,
+    pub sel_clear: Rect,
     pub cards_area: Rect,
     pub cards: Vec<Card>,
     pub max_scroll: f32,
@@ -373,6 +382,39 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         (None, None)
     };
 
+    // Selection bar (visible while at least one clip is selected).
+    let mut sel_bar = Rect::default();
+    let mut sel_select_all = Rect::default();
+    let mut sel_album = Rect::default();
+    let mut sel_fav = Rect::default();
+    let mut sel_delete = Rect::default();
+    let mut sel_clear = Rect::default();
+    if !app.selected_clips.is_empty() {
+        let h = px(32.0, s);
+        sel_bar = Rect::new(content.x, body_y, content.w, h);
+        let gap_b = px(6.0, s);
+        let count_w = px(92.0, s);
+        let mut bx = sel_bar.x + count_w;
+        sel_select_all = Rect::new(bx, sel_bar.y, px(86.0, s), h);
+        bx = sel_select_all.right() + gap_b;
+        sel_album = Rect::new(bx, sel_bar.y, px(122.0, s), h);
+        bx = sel_album.right() + gap_b;
+        sel_fav = Rect::new(bx, sel_bar.y, px(104.0, s), h);
+        bx = sel_fav.right() + gap_b;
+        sel_delete = Rect::new(bx, sel_bar.y, px(68.0, s), h);
+        sel_clear = Rect::new(sel_bar.right() - px(66.0, s), sel_bar.y, px(66.0, s), h);
+        // At the minimum window width the row must still fit without overlap.
+        if sel_delete.right() + gap_b > sel_clear.x {
+            let scale_w = ((sel_clear.x - gap_b - sel_select_all.x) / 3.0).max(px(48.0, s));
+            sel_album.w = scale_w;
+            sel_fav.x = sel_album.right() + gap_b;
+            sel_fav.w = scale_w;
+            sel_delete.x = sel_fav.right() + gap_b;
+            sel_delete.w = scale_w;
+        }
+        body_y += h + px(8.0, s);
+    }
+
     // Cards grid
     let gap = px(14.0, s);
     let cards_area = Rect::new(
@@ -404,13 +446,15 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         let rect = Rect::new(x, y, card_w, card_h);
         let thumb = Rect::new(x, y, card_w, thumb_h);
         let star = Rect::new(thumb.right() - px(34.0, s), thumb.y + px(8.0, s), px(26.0, s), px(24.0, s));
-        let select = Rect::new(thumb.x + px(8.0, s), thumb.y + px(8.0, s), px(22.0, s), px(22.0, s));
+        let select = Rect::new(thumb.x + px(7.0, s), thumb.y + px(7.0, s), px(26.0, s), px(26.0, s));
+        let more = Rect::new(rect.right() - px(30.0, s), thumb.bottom() + px(17.0, s), px(26.0, s), px(26.0, s));
         cards.push(Card {
             index,
             rect,
             thumb,
             star,
             select,
+            more,
         });
     }
     let scrollbar = if max_scroll > 0.5 {
@@ -582,6 +626,12 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         search,
         filters,
         sort,
+        sel_bar,
+        sel_select_all,
+        sel_album,
+        sel_fav,
+        sel_delete,
+        sel_clear,
         cards_area,
         cards,
         max_scroll,

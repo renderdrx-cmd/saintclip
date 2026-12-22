@@ -46,6 +46,16 @@ impl Favorites {
         self.names.contains(&file_name.to_lowercase())
     }
 
+    /// Sets a favourite on or off and returns true when it changed.
+    pub fn set(&mut self, file_name: &str, on: bool) -> bool {
+        let key = file_name.to_lowercase();
+        if on {
+            self.names.insert(key)
+        } else {
+            self.names.remove(&key)
+        }
+    }
+
     /// Schaltet den Favorit um und liefert den neuen Zustand.
     pub fn toggle(&mut self, file_name: &str) -> bool {
         let key = file_name.to_lowercase();
@@ -86,5 +96,16 @@ mod tests {
         assert!(loaded.contains("saintclip_shot.png"));
         assert_eq!(loaded.len(), 1);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn set_favourite_is_idempotent() {
+        let mut f = Favorites::default();
+        assert!(f.set("Clip.MP4", true));
+        assert!(!f.set("clip.mp4", true));
+        assert!(f.contains("clip.mp4"));
+        assert!(!f.set("missing.mp4", false));
+        assert!(f.set("clip.mp4", false));
+        assert!(!f.contains("clip.mp4"));
     }
 }
