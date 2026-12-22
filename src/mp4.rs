@@ -655,6 +655,7 @@ mod tests {
             keyframe: key,
             audio_system_peak: 0.0,
             audio_mic_peak: 0.0,
+            black: false,
         }
     }
 

@@ -1815,10 +1815,15 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
     audio.stop();
     let audio_measure = ClipAudioMeasure::from_samples(&audio_samples);
     let no_audio = audio_samples.is_empty() || !audio_measure.has_signal();
-    let result = (|| -> Result<(PathBuf, f64)> {
+    let result = (|| -> Result<Option<(PathBuf, f64)>> {
         let avc = avc.ok_or_else(|| anyhow!("no video data yet (SPS/PPS missing)"))?;
         if video_samples.is_empty() {
             bail!("no video data recorded");
+        }
+        // No silent black long recording either.
+        let black_frames = video_samples.iter().filter(|s| s.black).count();
+        if black_frames * 2 > video_samples.len() {
+            return Ok(None);
         }
         let audio_opt = if audio_samples.is_empty() {
             None
@@ -1859,10 +1864,23 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
             Some(sp) => ((end_pts - sp).max(0)) as f64 / 10_000_000.0,
             None => 0.0,
         };
-        Ok((path, secs))
+        Ok(Some((path, secs)))
     })();
     match result {
-        Ok((path, secs)) => {
+        Ok(None) => {
+            log::warn(NO_PICTURE_LOG);
+            set_status(status, |s| {
+                s.last_clip = None;
+                s.clip_count = s.clip_count.saturating_add(1);
+                s.long_recording = false;
+                s.last_kind = "nopicture".to_string();
+                s.last_no_audio = false;
+                s.last_game = None;
+                s.message = NO_PICTURE_MSG.to_string();
+                s.error = None;
+            });
+        }
+        Ok(Some((path, secs))) => {
             log::info(&format!(
                 "Long recording saved: {} ({:.1} s, {:.2} MB)",
                 path.display(),
@@ -1908,6 +1926,10 @@ fn update_buffer_status(status: &SharedStatus, video: &SampleRing, audio: &Sampl
 /// Duration of one AAC frame at 48 kHz / 1024 samples (100 ns units).
 const AUDIO_FRAME_100NS: i64 = 213_333;
 
+/// Message when a clip has only black frames (exclusive fullscreen).
+pub const NO_PICTURE_MSG: &str = "No picture: the game runs in exclusive fullscreen. Switch it to borderless or windowed and clip again.";
+const NO_PICTURE_LOG: &str = "Clip skipped: no picture (exclusive fullscreen).";
+
 fn handle_save(
     config: &Config,
     video_ring: &SampleRing,
@@ -1924,7 +1946,7 @@ fn handle_save(
     let game_at_save = detect_game_name();
     let requested_secs = seconds;
 
-    let result = (|| -> Result<(
+    let result = (|| -> Result<Option<(
         PathBuf,
         f64,
         usize,
@@ -1933,11 +1955,16 @@ fn handle_save(
         f64,
         ClipAudioMeasure,
         bool,
-    )> {
+    )>> {
         let avc = avc.ok_or_else(|| anyhow!("no video data yet (SPS/PPS missing)"))?;
         let (video_samples, range) = video_ring
             .samples_for_clip(seconds as i64 * 10_000_000)
             .ok_or_else(|| anyhow!("no keyframe in the buffer yet"))?;
+        // No silent black clip: skip the save when most frames have no picture.
+        let black_frames = video_samples.iter().filter(|s| s.black).count();
+        if !video_samples.is_empty() && black_frames * 2 > video_samples.len() {
+            return Ok(None);
+        }
         let (audio_samples, partial_audio) = audio_ring.audio_for_clip_window(
             range.start_pts,
             range.end_pts,
@@ -1968,7 +1995,7 @@ fn handle_save(
         shot.request_thumb(thumbs::thumb_path_for(&path));
         storage::enforce_limit(config);
         let seconds = (range.end_pts - range.start_pts) as f64 / 10_000_000.0;
-        Ok((
+        Ok(Some((
             path,
             seconds,
             size,
@@ -1977,11 +2004,24 @@ fn handle_save(
             audio_seconds,
             audio_measure,
             partial_audio,
-        ))
+        )))
     })();
 
     match result {
-        Ok((
+        Ok(None) => {
+            log::warn(NO_PICTURE_LOG);
+            set_status(status, |s| {
+                s.last_clip = None;
+                // Bump the event counter so the UI shows the message/toast.
+                s.clip_count = s.clip_count.saturating_add(1);
+                s.last_kind = "nopicture".to_string();
+                s.last_no_audio = false;
+                s.last_game = None;
+                s.message = NO_PICTURE_MSG.to_string();
+                s.error = None;
+            });
+        }
+        Ok(Some((
             path,
             seconds,
             size,
@@ -1990,7 +2030,7 @@ fn handle_save(
             audio_seconds,
             audio_measure,
             partial_audio,
-        )) => {
+        ))) => {
             // A clip shorter than requested means the ring was still filling
             // (for example right after a profile switch or app start).
             let ring_full = seconds + 0.5 >= requested_secs as f64;

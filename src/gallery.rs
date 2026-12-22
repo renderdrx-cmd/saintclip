@@ -288,6 +288,7 @@ mod tests {
                 keyframe: i % 10 == 0,
                 audio_system_peak: 0.0,
                 audio_mic_peak: 0.0,
+                black: false,
             })
             .collect();
         let mp4 = build_mp4(

@@ -42,6 +42,8 @@ pub struct RawVideoFrame {
     /// Measured duration since the previous frame (100 ns), from the QPC clock.
     pub duration: i64,
     pub sample: VideoSample,
+    /// True when the captured frame is black/empty (no picture).
+    pub black: bool,
 }
 
 /// Raw audio from the mixer: PCM 16 bit, stereo, 48 kHz.
@@ -313,6 +315,8 @@ pub struct RawEncodedVideo {
     pub pts: i64,
     pub duration: i64,
     pub avcc: AvccPacket,
+    /// Black/empty flag of the input frame that produced this packet.
+    pub black: bool,
 }
 
 pub struct VideoEncoder {
@@ -329,8 +333,9 @@ pub struct VideoEncoder {
     output_cb_size: u32,
     need_input: u32,
     last_out_pts: Option<i64>,
-    /// Input timestamp as fallback if an MFT does not set an output timestamp.
-    pending_pts: VecDeque<(i64, i64)>,
+    /// Input timestamp as fallback if an MFT does not set an output timestamp
+    /// (with the black flag of the input frame).
+    pending_pts: VecDeque<(i64, i64, bool)>,
     config: Option<AvcConfig>,
     config_dirty: bool,
     frame_duration: i64,
@@ -557,9 +562,10 @@ impl VideoEncoder {
         if data.is_empty() {
             return Ok(());
         }
+        let black = fallback.map(|(_, _, b)| b).unwrap_or(false);
         // Timestamps come from the encoder output sample (QPC base).
         // If the MFT sets none, the matching input timestamp applies.
-        let pts = match (pts.or_else(|| fallback.map(|(p, _)| p)), self.last_out_pts) {
+        let pts = match (pts.or_else(|| fallback.map(|(p, _, _)| p)), self.last_out_pts) {
             (Some(p), Some(last)) if p <= last => last + 1,
             (Some(p), _) => p,
             (None, Some(last)) => last + self.frame_duration,
@@ -567,7 +573,7 @@ impl VideoEncoder {
         };
         let duration = duration
             .filter(|d| *d > 0)
-            .or_else(|| fallback.map(|(_, d)| d))
+            .or_else(|| fallback.map(|(_, d, _)| d))
             .unwrap_or(self.frame_duration)
             .max(1);
         self.last_out_pts = Some(pts);
@@ -580,7 +586,12 @@ impl VideoEncoder {
             }
         }
         if !avcc.data.is_empty() {
-            outputs.push(RawEncodedVideo { pts, duration, avcc });
+            outputs.push(RawEncodedVideo {
+                pts,
+                duration,
+                avcc,
+                black,
+            });
         }
         Ok(())
     }
@@ -636,7 +647,7 @@ impl VideoEncoder {
         if let Err(e) = unsafe { self.transform.ProcessInput(0, &frame.sample.0, 0) } {
             return Err(anyhow!("ProcessInput failed: {e}"));
         }
-        self.pending_pts.push_back((frame.pts, duration));
+        self.pending_pts.push_back((frame.pts, duration, frame.black));
         Ok(())
     }
 
@@ -967,6 +978,7 @@ fn video_worker_main(
                     keyframe: pkt.avcc.keyframe,
                     audio_system_peak: 0.0,
                     audio_mic_peak: 0.0,
+                    black: pkt.black,
                 };
                 if events.send(EngineEvent::VideoPacket { generation, sample }).is_err() {
                     break 'outer;
@@ -1407,6 +1419,7 @@ fn audio_worker_main(
                                 keyframe: true, // not relevant for audio
                                 audio_system_peak: system_peak,
                                 audio_mic_peak: mic_peak,
+                                black: false,
                             };
                             if events
                                 .send(EngineEvent::AudioPacket { generation, sample })

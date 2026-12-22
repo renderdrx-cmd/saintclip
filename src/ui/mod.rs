@@ -4402,43 +4402,59 @@ impl App {
         if clip_added {
             self.last_clip_count = st.clip_count;
             changed = true;
-            self.notice = None;
-            let mut lib_dirty = false;
-            if matches!(st.last_kind.as_str(), "clip" | "long") {
-                if let Some(path) = &st.last_clip {
-                    self.library.set_no_audio(path, st.last_no_audio);
-                    lib_dirty = true;
+            if st.last_kind == "nopicture" {
+                // Clip skipped: no picture (exclusive fullscreen). Show the
+                // clear message in the panel and as a toast, with no sound.
+                let msg = if st.message.is_empty() {
+                    crate::engine::NO_PICTURE_MSG.to_string()
+                } else {
+                    st.message.clone()
+                };
+                self.notice = Some(msg.clone());
+                if self.config.toast {
+                    if let Some(t) = self.toast.as_mut() {
+                        t.show(&msg, &self.config.toast_position);
+                    }
                 }
-            }
-            // Automatic game tag: the name of the game detected at save time
-            // becomes a normal tag (same list and filter as Medal tags).
-            if matches!(st.last_kind.as_str(), "clip" | "long" | "screenshot") {
-                if let (Some(path), Some(game)) = (&st.last_clip, &st.last_game) {
-                    if self.library.add_tag(path, game) {
-                        log::info(&format!(
-                            "Game tag '{}' added to {}",
-                            game,
-                            path.display()
-                        ));
+            } else {
+                self.notice = None;
+                let mut lib_dirty = false;
+                if matches!(st.last_kind.as_str(), "clip" | "long") {
+                    if let Some(path) = &st.last_clip {
+                        self.library.set_no_audio(path, st.last_no_audio);
                         lib_dirty = true;
                     }
                 }
-            }
-            if lib_dirty {
-                self.save_library();
-            }
-            self.reload_gallery();
-            if self.config.sound_alerts && st.last_kind != "error" {
-                play_alert();
-            }
-            if self.config.toast {
-                let label = match st.last_kind.as_str() {
-                    "long" => "Long recording saved",
-                    "screenshot" => "Screenshot saved",
-                    _ => "Clip saved",
-                };
-                if let Some(t) = self.toast.as_mut() {
-                    t.show(label, &self.config.toast_position);
+                // Automatic game tag: the name of the game detected at save time
+                // becomes a normal tag (same list and filter as Medal tags).
+                if matches!(st.last_kind.as_str(), "clip" | "long" | "screenshot") {
+                    if let (Some(path), Some(game)) = (&st.last_clip, &st.last_game) {
+                        if self.library.add_tag(path, game) {
+                            log::info(&format!(
+                                "Game tag '{}' added to {}",
+                                game,
+                                path.display()
+                            ));
+                            lib_dirty = true;
+                        }
+                    }
+                }
+                if lib_dirty {
+                    self.save_library();
+                }
+                self.reload_gallery();
+                if self.config.sound_alerts && st.last_kind != "error" {
+                    play_alert();
+                }
+                if self.config.toast {
+                    let label = match st.last_kind.as_str() {
+                        "long" => "Long recording saved",
+                        "screenshot" => "Screenshot saved",
+                        _ => "Clip saved",
+                    };
+                    if let Some(t) = self.toast.as_mut() {
+                        t.show(label, &self.config.toast_position);
+                    }
                 }
             }
         }

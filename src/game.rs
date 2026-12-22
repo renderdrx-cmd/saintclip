@@ -2,7 +2,7 @@
 //! (Toolhelp32) and a look at the foreground window. Called only by the
 //! existing 1 Hz timer of the engine/UI when the mode needs it.
 
-use windows::Win32::Foundation::{HWND, MAX_PATH, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, MAX_PATH, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -10,8 +10,10 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
 };
 
 /// Toolhelp32 directly from kernel32 (saves an extra windows feature).
@@ -176,6 +178,138 @@ pub fn foreground_fullscreen_window() -> Option<HWND> {
             return None;
         }
         Some(hwnd)
+    }
+}
+
+struct WindowSearch {
+    pid: u32,
+    my_pid: u32,
+    best: Option<(HWND, u64)>,
+}
+
+unsafe extern "system" fn enum_game_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let s = &mut *(lparam.0 as *mut WindowSearch);
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        return BOOL(1);
+    }
+    let mut wpid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut wpid));
+    if wpid != s.pid || wpid == s.my_pid {
+        return BOOL(1);
+    }
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    if ex & WS_EX_TOOLWINDOW.0 != 0 {
+        return BOOL(1);
+    }
+    let mut cloaked = 0u32;
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+        std::mem::size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && cloaked != 0
+    {
+        return BOOL(1);
+    }
+    let mut class = [0u16; 128];
+    let n = GetClassNameW(hwnd, &mut class);
+    let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
+    if matches!(
+        class.as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    ) {
+        return BOOL(1);
+    }
+    let mut rect = RECT::default();
+    if GetWindowRect(hwnd, &mut rect).is_err() {
+        return BOOL(1);
+    }
+    let w = (rect.right - rect.left).max(0) as u64;
+    let h = (rect.bottom - rect.top).max(0) as u64;
+    if w == 0 || h == 0 {
+        return BOOL(1);
+    }
+    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+        return BOOL(1);
+    }
+    let mw = (info.rcMonitor.right - info.rcMonitor.left).max(0) as u64;
+    let mh = (info.rcMonitor.bottom - info.rcMonitor.top).max(0) as u64;
+    if mw == 0 || mh == 0 {
+        return BOOL(1);
+    }
+    let area = w * h;
+    // At least 60 % of the monitor area; tiny helper windows (e.g. 160x28)
+    // are never picked.
+    if area * 100 >= mw * mh * 60 {
+        if s.best.map_or(true, |(_, best)| area > best) {
+            s.best = Some((hwnd, area));
+        }
+    }
+    BOOL(1)
+}
+
+/// True when `hwnd` is visible/normal and covers at least 60 % of its monitor.
+pub fn window_is_large_enough(hwnd: HWND) -> bool {
+    unsafe {
+        if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return false;
+        }
+        let w = (rect.right - rect.left).max(0) as u64;
+        let h = (rect.bottom - rect.top).max(0) as u64;
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return false;
+        }
+        let mw = (info.rcMonitor.right - info.rcMonitor.left).max(0) as u64;
+        let mh = (info.rcMonitor.bottom - info.rcMonitor.top).max(0) as u64;
+        w > 0 && h > 0 && mw > 0 && mh > 0 && (w * h) * 100 >= (mw * mh) * 60
+    }
+}
+
+/// Largest visible top-level window of the foreground process that covers at
+/// least 60 % of its monitor. Cloaked, tool and minimized windows are ignored.
+/// Used for the window capture fallback on exclusive fullscreen.
+pub fn capture_window_for_foreground_process() -> Option<HWND> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        let my_pid = std::process::id();
+        if pid == 0 || pid == my_pid {
+            return None;
+        }
+        let exe = exe_of_pid(pid)?;
+        if exe.eq_ignore_ascii_case("explorer.exe") {
+            return None;
+        }
+        let mut search = WindowSearch {
+            pid,
+            my_pid,
+            best: None,
+        };
+        let _ = EnumWindows(
+            Some(enum_game_window),
+            LPARAM(&mut search as *mut WindowSearch as isize),
+        );
+        search.best.map(|(hwnd, _)| hwnd)
     }
 }
 

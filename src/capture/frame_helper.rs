@@ -37,10 +37,12 @@ pub(super) fn handle_shot(
 pub(super) fn pick_frame(
     fresh: Option<(IMFSample, IMFMediaBuffer, bool, bool)>,
     last_buffer: &mut Option<IMFMediaBuffer>,
+    last_black: &mut bool,
 ) -> Option<(IMFSample, bool, bool)> {
     match fresh {
         Some((sample, buffer, fresh_flag, black)) => {
             *last_buffer = Some(buffer);
+            *last_black = black;
             Some((sample, fresh_flag, black))
         }
         None => match last_buffer {
@@ -51,7 +53,8 @@ pub(super) fn pick_frame(
                     s.AddBuffer(b).ok()?;
                     s
                 };
-                Some((sample, false, false))
+                // Repeated frame keeps the black state of the frame it repeats.
+                Some((sample, false, *last_black))
             }
             None => None,
         },

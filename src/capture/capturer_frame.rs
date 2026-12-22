@@ -2,6 +2,7 @@
 
 use super::prelude::*;
 use super::readback::read_back;
+use super::source::SourceTarget;
 use super::Capturer;
 
 impl Capturer {
@@ -16,9 +17,18 @@ impl Capturer {
                 Ok(fresh) => {
                     any_fresh |= fresh;
                     // Groessenwechsel des Monitors (z. B. Fullscreen-Spiel)? Neu aufbauen.
-                    let needs_rebuild = {
-                        let cur = self.sources[i].item.Size();
-                        match cur {
+                    // Ein winziges oder verschwundenes Spiel-Fenster (z. B. 160x28,
+                    // minimiert) wird nie als neue Komposition uebernommen; der
+                    // Fallback sucht stattdessen das passende Spiel-Fenster neu.
+                    let target = self.sources[i].target;
+                    let tiny_window = match target {
+                        SourceTarget::Window(hwnd) => !crate::game::window_is_large_enough(hwnd),
+                        SourceTarget::Monitor(_) => false,
+                    };
+                    let needs_rebuild = if tiny_window {
+                        false
+                    } else {
+                        match self.sources[i].item.Size() {
                             Ok(sz) => {
                                 sz.Width.max(2) != self.sources[i].pool_w
                                     || sz.Height.max(2) != self.sources[i].pool_h
@@ -36,15 +46,25 @@ impl Capturer {
                     }
                 }
                 Err(e) => {
-                    log::warn(&format!(
-                        "Capture: frame from '{}' not readable ({e:#}); rebuilding.",
-                        self.sources[i].device_name
-                    ));
-                    if let Err(e2) = self.rebuild_source(i) {
+                    // A recreated/disappeared game window is re-searched by the
+                    // fallback instead of logging a failed rebuild every frame.
+                    let gone_window = match self.sources[i].target {
+                        SourceTarget::Window(hwnd) => {
+                            !crate::game::window_is_large_enough(hwnd)
+                        }
+                        SourceTarget::Monitor(_) => false,
+                    };
+                    if !gone_window {
                         log::warn(&format!(
-                            "Capture: rebuild of '{}' failed: {e2:#}",
+                            "Capture: frame from '{}' not readable ({e:#}); rebuilding.",
                             self.sources[i].device_name
                         ));
+                        if let Err(e2) = self.rebuild_source(i) {
+                            log::warn(&format!(
+                                "Capture: rebuild of '{}' failed: {e2:#}",
+                                self.sources[i].device_name
+                            ));
+                        }
                     }
                 }
             }

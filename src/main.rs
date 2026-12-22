@@ -22,6 +22,7 @@ mod gallery;
 mod game;
 mod library;
 mod log;
+mod luma;
 mod mp4;
 mod player;
 mod screenshot;

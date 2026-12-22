@@ -20,6 +20,8 @@ pub struct EncodedSample {
     /// Audio only: peak of the system sound / microphone PCM block (0.0..1.0).
     pub audio_system_peak: f32,
     pub audio_mic_peak: f32,
+    /// Video only: the captured frame was black/empty (no picture).
+    pub black: bool,
 }
 
 /// Result of the clip selection from the video ring.
@@ -364,6 +366,7 @@ mod tests {
             keyframe: key,
             audio_system_peak: 0.0,
             audio_mic_peak: 0.0,
+            black: false,
         }
     }
 

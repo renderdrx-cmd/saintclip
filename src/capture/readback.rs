@@ -1,6 +1,5 @@
 //! NV12-Ruecklesung (Staging -> Media-Foundation-Puffer) + Schwarz-Erkennung.
 
-use super::helpers::luma_is_black;
 use super::prelude::*;
 
 /// Kopiert die fertige NV12-Textur in die Staging-Textur, liest sie einmal in
@@ -51,10 +50,12 @@ pub(super) unsafe fn read_back(
             }
         }
     }
-    // Billige Schwarz-Erkennung: nur die Y-Ebene, wenige Stichproben.
+    // Schwarz-Erkennung: 16×9-Raster + Mittelstreifen auf der Y-Ebene,
+    // prozentualer Schwellwert (ein kleiner heller Cursor zaehlt nicht).
     // Read while the Media Foundation buffer is still locked.
-    let is_black = if !dst_ptr.is_null() {
-        luma_is_black(dst_ptr as *const u8, w * h)
+    let is_black = if !dst_ptr.is_null() && w > 0 && h > 0 {
+        let y = std::slice::from_raw_parts(dst_ptr as *const u8, w * h);
+        crate::luma::y_is_black(y, w, h)
     } else {
         false
     };

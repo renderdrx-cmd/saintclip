@@ -49,6 +49,8 @@ pub(crate) fn capture_main(
     // Letzter Frame-Puffer fuer Wiederholung bei statischem Desktop: derselbe
     // Puffer wird in neuen MF-Samples mit neuem QPC-Zeitstempel wiederverwendet.
     let mut last_buffer: Option<IMFMediaBuffer> = None;
+    // Black state of the last frame, kept for repeated frames.
+    let mut last_black = false;
     let mut sent = 0u64;
     let mut fresh_count = 0u64;
     let mut repeat_count = 0u64;
@@ -85,7 +87,22 @@ pub(crate) fn capture_main(
 
         // Faellig: neuesten WGC-Frame holen (nur einmal auslesen), sonst letzten wiederholen.
         let fresh = capturer.take_latest_frame()?;
-        let Some((sample, is_fresh, is_black)) = pick_frame(fresh, &mut last_buffer) else {
+        if fresh.is_some() {
+            fallback.note_frames();
+        } else if fallback.maybe_reacquire_no_frames(
+            qpc_now_100ns(),
+            &mut capturer,
+            config.capture_cursor,
+            out_w,
+            out_h,
+        ) {
+            last_buffer = None;
+            next_due = qpc_now_100ns() + frame_dur;
+            continue;
+        }
+        let Some((sample, is_fresh, is_black)) =
+            pick_frame(fresh, &mut last_buffer, &mut last_black)
+        else {
             next_due = qpc_now_100ns() + frame_dur / 4;
             continue;
         };
@@ -121,6 +138,7 @@ pub(crate) fn capture_main(
             pts,
             duration,
             sample: VideoSample(sample),
+            black: is_black,
         }) {
             Ok(()) => {
                 last_pts = Some(pts);

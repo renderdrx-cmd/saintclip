@@ -85,8 +85,10 @@ impl Toast {
             let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
             let _ = SetWindowTextW(self.hwnd, PCWSTR(wide.as_ptr()));
             let scale = (GetDpiForWindow(self.hwnd) as f32 / 96.0).max(1.0);
-            let w = (216.0 * scale).round() as i32;
-            let h = (44.0 * scale).round() as i32;
+            // Long messages (e.g. "No picture: ...") get a wider two-line toast.
+            let long = text.chars().count() > 30;
+            let w = ((if long { 420.0 } else { 216.0 }) * scale).round() as i32;
+            let h = ((if long { 64.0 } else { 44.0 }) * scale).round() as i32;
             let mut work = RECT {
                 left: 0,
                 top: 0,
@@ -198,7 +200,7 @@ unsafe extern "system" fn toast_proc(
             SelectObject(hdc, old_pen);
             let _ = DeleteObject(pen);
 
-            let mut buf = [0u16; 128];
+            let mut buf = [0u16; 256];
             let len = GetWindowTextW(hwnd, &mut buf).max(0) as usize;
             let text = String::from_utf16_lossy(&buf[..len.min(buf.len())]);
             let mut wide: Vec<u16> = text.encode_utf16().collect();
@@ -229,12 +231,12 @@ unsafe extern "system" fn toast_proc(
                 bottom: rc.bottom,
             };
             if !wide.is_empty() {
-                DrawTextW(
-                    hdc,
-                    &mut wide,
-                    &mut text_rc,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-                );
+                let flags = if text.chars().count() > 30 {
+                    DT_CENTER | DT_VCENTER | DT_NOPREFIX | windows::Win32::Graphics::Gdi::DT_WORDBREAK
+                } else {
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS
+                };
+                DrawTextW(hdc, &mut wide, &mut text_rc, flags);
             }
             SelectObject(hdc, old_font);
             let _ = DeleteObject(font);

@@ -5,12 +5,20 @@ use super::Capturer;
 use super::*;
 
 /// Prueft (nur fuer den Fullscreen-Fallback), ob eine WGC-Quelle innerhalb von
-/// etwa 0,6 s ein echtes, nicht schwarzes Bild liefert.
+/// etwa 0,5 s ein echtes Bild liefert. Zwei aufeinanderfolgende frische,
+/// nicht schwarze Frames sind noetig (ein einzelner Cursor-Frame zaehlt nicht).
 pub(super) fn capturer_has_picture(c: &mut Capturer) -> bool {
-    for _ in 0..30 {
+    let mut content_streak = 0u32;
+    for _ in 0..25 {
         thread::sleep(Duration::from_millis(20));
         match c.take_latest_frame() {
-            Ok(Some((_, _, true, false))) => return true,
+            Ok(Some((_, _, true, false))) => {
+                content_streak += 1;
+                if content_streak >= 2 {
+                    return true;
+                }
+            }
+            Ok(Some((_, _, true, true))) => content_streak = 0,
             Ok(_) => {}
             Err(_) => break,
         }
@@ -57,30 +65,6 @@ pub(super) fn save_shot(buffer: &IMFMediaBuffer, width: u32, height: u32, path: 
     res
 }
 
-/// Prueft stichprobenartig, ob die Y-Ebene (NV12) komplett schwarz ist.
-/// Begrenzter Aufwand: hoechstens ~512 Bytes werden gelesen.
-pub(super) fn luma_is_black(y_plane: *const u8, y_len: usize) -> bool {
-    if y_len == 0 {
-        return false;
-    }
-    unsafe {
-        let samples = 512usize;
-        let step = (y_len / samples).max(1);
-        let mut max_y: u8 = 0;
-        let mut i = 0usize;
-        while i < y_len {
-            let v = *y_plane.add(i);
-            if v > max_y {
-                max_y = v;
-            }
-            if max_y > 20 {
-                return false;
-            }
-            i += step;
-        }
-        max_y <= 20
-    }
-}
 
 unsafe extern "system" fn enum_monitor_proc(
     hmon: HMONITOR,

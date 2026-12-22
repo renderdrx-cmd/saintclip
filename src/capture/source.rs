@@ -64,9 +64,15 @@ impl FrameSource {
             )
             .context("WGC frame pool could not be created")?;
             let session = pool.CreateCaptureSession(&item)?;
-            // Gelber Rahmen (Windows 11) und optional der Mauszeiger.
+            // Gelber Rahmen (Windows 11) und Mauszeiger: Monitoraufnahme folgt
+            // der Einstellung, die Spiel-Fensteraufnahme malt keinen Cursor ins
+            // Bild (das Spiel blendet ihn im Gameplay selbst aus).
             let _ = session.SetIsBorderRequired(false);
-            let _ = session.SetIsCursorCaptureEnabled(include_cursor);
+            let cursor = match target {
+                SourceTarget::Window(_) => false,
+                SourceTarget::Monitor(_) => include_cursor,
+            };
+            let _ = session.SetIsCursorCaptureEnabled(cursor);
             session.StartCapture()?;
             Ok(Self {
                 target,
