@@ -767,7 +767,7 @@ fn run_engine(
                     s.capture = "paused".to_string();
                     s.encoder = "-".to_string();
                     s.audio = "paused".to_string();
-                    s.message = "No game active – capture paused.".to_string();
+                    s.message = "No game active. Capture is paused.".to_string();
                 });
             }
         }
@@ -903,7 +903,7 @@ fn run_engine(
                                 s.encoder = "-".to_string();
                                 s.audio = "paused".to_string();
                                 s.mic_stats = None;
-                                s.message = "No game active – capture paused.".to_string();
+                                s.message = "No game active. Capture is paused.".to_string();
                             });
                         }
                     }

@@ -1,7 +1,8 @@
 //! Direct2D/DirectWrite drawing of all views (monochrome, theme colors).
 
 use super::layout::{
-    compute, filter_label, frac_u32, slider_knob_x, Card, Layout, Rect, SettingsLayout, Widget, WKind,
+    compute, filter_label, slider_knob_x, Card, Layout, Rect, SettingsLayout, Widget, WKind,
+    SPACE_1, SPACE_2, SPACE_3, SPACE_4,
 };
 use super::{App, Filter, Tab, View};
 use crate::editor;
@@ -45,6 +46,21 @@ use windows::Win32::UI::Shell::{
     SIIGBF_THUMBNAILONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+/// Typography scale (logical px). One size per role across all views.
+const FONT_PAGE_TITLE: f32 = 22.0;
+const FONT_DISPLAY: f32 = 18.0;
+const FONT_SECTION: f32 = 15.0;
+const FONT_ROW: f32 = 13.0;
+const FONT_BODY: f32 = 12.0;
+const FONT_HELP: f32 = 11.0;
+const FONT_CAPTION: f32 = 10.5;
+const FONT_ICON: f32 = 9.0;
+
+/// Shared corner radii and stroke widths.
+const RADIUS_SM: f32 = 6.0;
+const RADIUS_MD: f32 = 8.0;
+const RADIUS_LG: f32 = 12.0;
 
 struct ThumbCache {
     stamp: u64,
@@ -556,9 +572,9 @@ impl Renderer {
         self.text(
             "saintclip",
             m.logo,
-            18.0,
+            FONT_DISPLAY,
             DWRITE_FONT_WEIGHT_BOLD,
-            if logo_hover { t.text } else { t.text },
+            if logo_hover { t.text } else { t.secondary },
             1.0,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             false,
@@ -582,14 +598,14 @@ impl Renderer {
         ] {
             let hover = rect.contains(mouse.0, mouse.1);
             if active {
-                self.fill_round(rect, 7.0 * s, t.text, 0.10)?;
+                self.fill_round(rect, RADIUS_MD * s, t.text, 0.10)?;
             } else if hover {
-                self.fill_round(rect, 7.0 * s, t.text, 0.05)?;
+                self.fill_round(rect, RADIUS_MD * s, t.text, 0.05)?;
             }
             self.text(
                 label,
-                Rect::new(rect.x + px(12.0), rect.y, rect.w - px(48.0), rect.h),
-                13.0,
+                Rect::new(rect.x + SPACE_2 * s, rect.y, rect.w - px(44.0), rect.h),
+                FONT_ROW,
                 if active { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_MEDIUM },
                 if active { t.text } else { t.secondary },
                 1.0,
@@ -600,8 +616,8 @@ impl Renderer {
             )?;
             self.text(
                 &count.to_string(),
-                Rect::new(rect.right() - px(44.0), rect.y, px(34.0), rect.h),
-                11.5,
+                Rect::new(rect.right() - px(36.0), rect.y, px(28.0), rect.h),
+                FONT_HELP,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 t.dimmed,
                 1.0,
@@ -616,7 +632,7 @@ impl Renderer {
         self.text(
             "Albums",
             m.albums_title,
-            10.5,
+            FONT_CAPTION,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             t.dimmed,
             1.0,
@@ -639,7 +655,7 @@ impl Renderer {
         self.text(
             "+ New album",
             m.new_album,
-            11.0,
+            FONT_HELP,
             DWRITE_FONT_WEIGHT_MEDIUM,
             if new_hover { t.text } else { t.secondary },
             1.0,
@@ -667,8 +683,8 @@ impl Renderer {
             }
             self.text(
                 &row.name,
-                Rect::new(row.rect.x + px(10.0), row.rect.y, row.rect.w - px(42.0), row.rect.h),
-                12.0,
+                Rect::new(row.rect.x + SPACE_2 * s, row.rect.y, row.rect.w - px(44.0), row.rect.h),
+                FONT_BODY,
                 if active { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_MEDIUM },
                 if active { t.text } else { t.secondary },
                 1.0,
@@ -679,8 +695,8 @@ impl Renderer {
             )?;
             self.text(
                 &row.count.to_string(),
-                Rect::new(row.rect.right() - px(36.0), row.rect.y, px(28.0), row.rect.h),
-                10.5,
+                Rect::new(row.rect.right() - px(40.0), row.rect.y, px(32.0), row.rect.h),
+                FONT_CAPTION,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 t.dimmed,
                 1.0,
@@ -697,7 +713,7 @@ impl Renderer {
         self.text(
             &format!("Clips: {}", crate::storage::format_bytes(used)),
             Rect::new(m.storage.x, m.storage.y, m.storage.w, px(18.0)),
-            11.0,
+            FONT_HELP,
             DWRITE_FONT_WEIGHT_NORMAL,
             t.secondary,
             1.0,
@@ -708,8 +724,8 @@ impl Renderer {
         )?;
         self.text(
             &format!("Drive: {drive}"),
-            Rect::new(m.storage.x, m.storage.y + px(17.0), m.storage.w, px(18.0)),
-            11.0,
+            Rect::new(m.storage.x, m.storage.y + 18.0 * s, m.storage.w, 18.0 * s),
+            FONT_HELP,
             DWRITE_FONT_WEIGHT_NORMAL,
             t.secondary,
             1.0,
@@ -719,7 +735,7 @@ impl Renderer {
             s,
         )?;
         self.fill_round(
-            Rect::new(m.storage.x, m.storage.y + px(38.0), m.storage.w, px(4.0)),
+            Rect::new(m.storage.x, m.storage.y + 40.0 * s, m.storage.w, 4.0 * s),
             2.0 * s,
             t.line,
             1.0,
@@ -730,7 +746,7 @@ impl Renderer {
                 let w = m.storage.w * frac;
                 if w > 1.0 {
                     self.fill_round(
-                        Rect::new(m.storage.x, m.storage.y + px(38.0), w, px(4.0)),
+                        Rect::new(m.storage.x, m.storage.y + 40.0 * s, w, 4.0 * s),
                         2.0 * s,
                         t.text,
                         0.55,
@@ -742,7 +758,7 @@ impl Renderer {
         self.text(
             &format!("v{}", env!("CARGO_PKG_VERSION")),
             m.version,
-            11.0,
+            FONT_HELP,
             DWRITE_FONT_WEIGHT_NORMAL,
             if ver_hover { t.text } else { t.dimmed },
             1.0,
@@ -753,12 +769,12 @@ impl Renderer {
         )?;
         let gear_hover = m.gear.contains(mouse.0, mouse.1);
         if gear_hover {
-            self.fill_round(m.gear, 7.0 * s, t.text, 0.06)?;
+            self.fill_round(m.gear, RADIUS_MD * s, t.text, 0.06)?;
         }
         self.text(
             "Settings",
-            Rect::new(m.gear.x + px(12.0), m.gear.y, m.gear.w - px(24.0), m.gear.h),
-            12.5,
+            Rect::new(m.gear.x + SPACE_2 * s, m.gear.y, m.gear.w - px(16.0), m.gear.h),
+            FONT_ROW,
             DWRITE_FONT_WEIGHT_MEDIUM,
             if gear_hover { t.text } else { t.secondary },
             1.0,
@@ -772,21 +788,15 @@ impl Renderer {
         self.fill_round(m.panel, 10.0 * s, t.line, 0.45)?;
         self.stroke_round(m.panel, 10.0 * s, t.line, 1.0, s)?;
         let st = &app.last_status;
-        let (status_text, dot_filled) = app.status_line();
-        let _ = (st, dot_filled);
-        let dot_x = m.status.x + px(6.0);
+        let (status_text, _dot_filled) = app.status_line();
+        let dot_x = m.status.x + SPACE_2 * s;
         let dot_y = m.status.y + m.status.h * 0.5;
-        if st.long_recording {
-            self.fill_circle(dot_x, dot_y, 4.0 * s, t.text, 1.0)?;
-        } else if status_text == "Recording" || st.game.is_some() {
-            self.fill_circle(dot_x, dot_y, 4.0 * s, t.text, 1.0)?;
-        } else {
-            self.fill_circle(dot_x, dot_y, 4.0 * s, t.secondary, 1.0)?;
-        }
+        let active = st.long_recording || st.game.is_some() || status_text == "Recording";
+        self.fill_circle(dot_x, dot_y, 4.0 * s, if active { t.text } else { t.secondary }, 1.0)?;
         self.text(
-            &format!("  {status_text}"),
-            m.status,
-            16.5,
+            &status_text,
+            Rect::new(m.status.x + px(24.0), m.status.y, m.status.w - px(24.0), m.status.h),
+            FONT_DISPLAY,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             if status_text == "Paused" || status_text == "Waiting for game" { t.secondary } else { t.text },
             1.0,
@@ -807,7 +817,7 @@ impl Renderer {
         self.text(
             &msg,
             m.message,
-            11.5,
+            FONT_HELP,
             DWRITE_FONT_WEIGHT_NORMAL,
             t.secondary,
             1.0,
@@ -820,7 +830,7 @@ impl Renderer {
         self.text(
             "Mic",
             m.mic_label,
-            10.5,
+            FONT_CAPTION,
             DWRITE_FONT_WEIGHT_NORMAL,
             t.dimmed,
             1.0,
@@ -862,18 +872,18 @@ impl Renderer {
             let hover = enabled && rect.contains(mouse.0, mouse.1);
             self.stroke_round(
                 rect,
-                7.0 * s,
+                RADIUS_MD * s,
                 if hover { t.text } else { t.line },
                 1.0,
                 s,
             )?;
             if hover {
-                self.fill_round(rect, 7.0 * s, t.text, 0.06)?;
+                self.fill_round(rect, RADIUS_MD * s, t.text, 0.06)?;
             }
             self.text(
                 &label,
                 Rect::new(rect.x + px(4.0), rect.y, rect.w - px(8.0), rect.h),
-                12.0,
+                FONT_BODY,
                 DWRITE_FONT_WEIGHT_MEDIUM,
                 if !enabled { t.dimmed } else if hover { t.text } else { t.secondary },
                 1.0,
@@ -885,7 +895,7 @@ impl Renderer {
         }
         let long_on = st.long_recording;
         if long_on {
-            self.fill_round(m.quick_long, 7.0 * s, t.text, 0.14)?;
+            self.fill_round(m.quick_long, RADIUS_MD * s, t.text, 0.14)?;
         }
 
         // Big main clip button
@@ -901,8 +911,8 @@ impl Renderer {
         let clip_fg = if clips_on { t.bg } else { t.dimmed };
         self.text(
             "Save clip",
-            Rect::new(m.big_clip.x + px(14.0), m.big_clip.y, m.big_clip.w - px(28.0), m.big_clip.h * 0.58),
-            17.5,
+            Rect::new(m.big_clip.x + SPACE_4 * s, m.big_clip.y, m.big_clip.w - px(32.0), m.big_clip.h * 0.58),
+            FONT_DISPLAY,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             clip_fg,
             1.0,
@@ -917,8 +927,8 @@ impl Renderer {
                 app.config.clip_seconds,
                 crate::config::hotkey_label(&app.config.hotkey)
             ),
-            Rect::new(m.big_clip.x + px(14.0), m.big_clip.y + m.big_clip.h * 0.52, m.big_clip.w - px(28.0), m.big_clip.h * 0.36),
-            12.0,
+            Rect::new(m.big_clip.x + SPACE_4 * s, m.big_clip.y + m.big_clip.h * 0.52, m.big_clip.w - px(32.0), m.big_clip.h * 0.36),
+            FONT_BODY,
             DWRITE_FONT_WEIGHT_MEDIUM,
             clip_fg,
             0.72,
@@ -929,11 +939,10 @@ impl Renderer {
         )?;
 
         // Gallery header: search, filters, sort
-        let search_hover = m.search.contains(mouse.0, mouse.1);
-        self.fill_round(m.search, 7.0 * s, t.line, 0.55)?;
+        self.fill_round(m.search, RADIUS_SM * s, t.line, 0.55)?;
         self.stroke_round(
             m.search,
-            7.0 * s,
+            RADIUS_SM * s,
             if app.search_focus { t.text } else { t.line },
             1.0,
             s,
@@ -949,8 +958,8 @@ impl Renderer {
         };
         self.text(
             &search_text,
-            Rect::new(m.search.x + px(11.0), m.search.y, m.search.w - px(22.0), m.search.h),
-            12.5,
+            Rect::new(m.search.x + SPACE_3 * s, m.search.y, m.search.w - px(24.0), m.search.h),
+            FONT_ROW,
             DWRITE_FONT_WEIGHT_NORMAL,
             if app.search.is_empty() && !app.search_focus { t.dimmed } else { t.text },
             1.0,
@@ -959,19 +968,18 @@ impl Renderer {
             true,
             s,
         )?;
-        let _ = search_hover;
         for (f, rect) in &m.filters {
             let active = app.active_filter() == *f;
             let hover = rect.contains(mouse.0, mouse.1);
             if active {
-                self.fill_round(*rect, 7.0 * s, t.text, 1.0)?;
+                self.fill_round(*rect, RADIUS_MD * s, t.text, 1.0)?;
             } else if hover {
-                self.fill_round(*rect, 7.0 * s, t.text, 0.08)?;
+                self.fill_round(*rect, RADIUS_MD * s, t.text, 0.08)?;
             }
             self.text(
                 filter_label(*f),
                 *rect,
-                12.0,
+                FONT_BODY,
                 if active { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_MEDIUM },
                 if active { t.bg } else if hover { t.text } else { t.secondary },
                 1.0,
@@ -984,11 +992,11 @@ impl Renderer {
         // Sort dropdown
         let sort_hover = m.sort.contains(mouse.0, mouse.1) || app.popup.as_ref().is_some_and(|p| p.kind == super::PopupKind::Sort);
         let sort_bg = if sort_hover { mix(t.line, t.text, 0.10) } else { t.line };
-        self.fill_round(m.sort, 7.0 * s, sort_bg, 1.0)?;
+        self.fill_round(m.sort, RADIUS_MD * s, sort_bg, 1.0)?;
         self.text(
             &format!("Sort: {}", crate::ui::layout::sort_label(app.sort_order)),
             Rect::new(m.sort.x + px(10.0), m.sort.y, m.sort.w - px(28.0), m.sort.h),
-            12.0,
+            FONT_BODY,
             DWRITE_FONT_WEIGHT_MEDIUM,
             t.text,
             1.0,
@@ -1016,7 +1024,7 @@ impl Renderer {
             t,
             s,
         )?;
-        if let Some(album) = &app.active_album {
+        if app.active_album.is_some() {
             self.draw_button(
                 m.album_select_all,
                 "Select all",
@@ -1050,7 +1058,6 @@ impl Renderer {
                 t,
                 s,
             )?;
-            let _ = album;
         }
 
         // Tag filter row
@@ -1067,7 +1074,7 @@ impl Renderer {
             self.text(
                 tag,
                 *rect,
-                10.5,
+                FONT_CAPTION,
                 if active { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_MEDIUM },
                 if active { t.bg } else if hover { t.text } else { t.secondary },
                 1.0,
@@ -1081,11 +1088,7 @@ impl Renderer {
         // Import progress row
         if let (Some(row), Some(job)) = (m.import_row, &app.import) {
             self.fill_round(row, 6.0 * s, t.line, 0.55)?;
-            let current = if job.current_name.is_empty() {
-                job.processed + 1
-            } else {
-                job.processed + 1
-            };
+            let current = job.processed + 1;
             let text = if job.current_name.is_empty() {
                 format!("Importing {}/{} …", current.min(job.total), job.total)
             } else {
@@ -1099,7 +1102,7 @@ impl Renderer {
             self.text(
                 &text,
                 Rect::new(row.x + px(10.0), row.y, row.w - px(90.0), row.h),
-                11.0,
+                FONT_HELP,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 t.secondary,
                 1.0,
@@ -1127,7 +1130,7 @@ impl Renderer {
             self.text(
                 &format!("{} selected", app.selected_clips.len()),
                 Rect::new(m.sel_bar.x + px(12.0), m.sel_bar.y, m.sel_bar.w, m.sel_bar.h),
-                12.5,
+                FONT_ROW,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 t.text,
                 1.0,
@@ -1159,7 +1162,7 @@ impl Renderer {
                     s,
                 )?;
                 if focused {
-                    self.stroke_round(rect, 7.0 * s, t.text, 0.95, 2.0 * s)?;
+                    self.stroke_round(rect, RADIUS_MD * s, t.text, 0.95, 2.0 * s)?;
                 }
             }
         }
@@ -1174,7 +1177,7 @@ impl Renderer {
         }
         if app.shown.is_empty() {
             let area = m.cards_area;
-            let (l1, l2) = if !app.search.is_empty() {
+            let (title, hint) = if !app.search.is_empty() {
                 ("No clips match your search.".to_string(), "Try another word or clear the search.".to_string())
             } else if app.active_album.is_some() {
                 (
@@ -1195,30 +1198,7 @@ impl Renderer {
                     ),
                 )
             };
-            self.text(
-                &l1,
-                Rect::new(area.x, area.y + area.h * 0.5 - px(24.0), area.w, px(22.0)),
-                13.5,
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                t.secondary,
-                1.0,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                false,
-                false,
-                s,
-            )?;
-            self.text(
-                &l2,
-                Rect::new(area.x, area.y + area.h * 0.5, area.w, px(20.0)),
-                12.0,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                t.dimmed,
-                1.0,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                false,
-                false,
-                s,
-            )?;
+            self.empty_state(area, &title, &hint, t, s)?;
         } else {
             for card in &m.cards {
                 if card.rect.bottom() < m.cards_area.y || card.rect.y > m.cards_area.bottom() {
@@ -1250,7 +1230,7 @@ impl Renderer {
                 self.text(
                     label,
                     Rect::new(rect.x + px(10.0), rect.y, rect.w - px(20.0), rect.h),
-                    12.5,
+                    FONT_ROW,
                     DWRITE_FONT_WEIGHT_MEDIUM,
                     if disabled {
                         t.dimmed
@@ -1275,16 +1255,18 @@ impl Renderer {
         let m = &l.main;
         let mouse = app.mouse;
         let px = move |v: f32| v * s;
+        // Light mode gets a soft scrim and a hairline shadow so the dialog
+        // stays clean without a grey veil over the whole window.
+        let scrim = if t.dark { 0.5 } else { 0.16 };
 
         // Rename dialog
         if let (Some(rm), Some(state)) = (&m.rename, &app.rename) {
-            self.fill_rect(Rect::new(0.0, 0.0, app.client_w, app.client_h), 0x000000, 0.35)?;
-            self.fill_round(rm.panel, 10.0 * s, t.bg, 1.0)?;
-            self.stroke_round(rm.panel, 10.0 * s, t.line, 1.0, s)?;
+            self.fill_rect(Rect::new(0.0, 0.0, app.client_w, app.client_h), 0x000000, scrim)?;
+            self.modal_panel(rm.panel, t, s)?;
             self.text(
                 "Rename",
-                Rect::new(rm.panel.x + px(18.0), rm.panel.y + px(10.0), rm.panel.w - px(36.0), px(30.0)),
-                15.0,
+                Rect::new(rm.panel.x + px(24.0), rm.panel.y + px(16.0), rm.panel.w - px(48.0), px(28.0)),
+                FONT_SECTION,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 t.text,
                 1.0,
@@ -1293,12 +1275,12 @@ impl Renderer {
                 false,
                 s,
             )?;
-            self.fill_round(rm.input, 7.0 * s, t.line, 0.6)?;
-            self.stroke_round(rm.input, 7.0 * s, t.text, 1.0, s)?;
+            self.fill_round(rm.input, RADIUS_SM * s, t.line, 0.6)?;
+            self.stroke_round(rm.input, RADIUS_SM * s, t.text, 1.0, s)?;
             self.text(
                 &format!("{}|", state.buffer),
-                Rect::new(rm.input.x + px(10.0), rm.input.y, rm.input.w - px(20.0), rm.input.h),
-                13.0,
+                Rect::new(rm.input.x + px(12.0), rm.input.y, rm.input.w - px(24.0), rm.input.h),
+                FONT_ROW,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 t.text,
                 1.0,
@@ -1313,9 +1295,8 @@ impl Renderer {
 
         // Album name dialog
         if let (Some(am), Some(state)) = (&m.album_modal, &app.album_modal) {
-            self.fill_rect(Rect::new(0.0, 0.0, app.client_w, app.client_h), 0x000000, 0.35)?;
-            self.fill_round(am.panel, 10.0 * s, t.bg, 1.0)?;
-            self.stroke_round(am.panel, 10.0 * s, t.line, 1.0, s)?;
+            self.fill_rect(Rect::new(0.0, 0.0, app.client_w, app.client_h), 0x000000, scrim)?;
+            self.modal_panel(am.panel, t, s)?;
             let title = if state.rename_from.is_some() {
                 "Rename album"
             } else {
@@ -1323,8 +1304,8 @@ impl Renderer {
             };
             self.text(
                 title,
-                Rect::new(am.panel.x + px(18.0), am.panel.y + px(10.0), am.panel.w - px(36.0), px(30.0)),
-                15.0,
+                Rect::new(am.panel.x + px(24.0), am.panel.y + px(16.0), am.panel.w - px(48.0), px(28.0)),
+                FONT_SECTION,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 t.text,
                 1.0,
@@ -1333,12 +1314,12 @@ impl Renderer {
                 false,
                 s,
             )?;
-            self.fill_round(am.input, 7.0 * s, t.line, 0.6)?;
-            self.stroke_round(am.input, 7.0 * s, t.text, 1.0, s)?;
+            self.fill_round(am.input, RADIUS_SM * s, t.line, 0.6)?;
+            self.stroke_round(am.input, RADIUS_SM * s, t.text, 1.0, s)?;
             self.text(
                 &format!("{}|", state.buffer),
-                Rect::new(am.input.x + px(10.0), am.input.y, am.input.w - px(20.0), am.input.h),
-                13.0,
+                Rect::new(am.input.x + px(12.0), am.input.y, am.input.w - px(24.0), am.input.h),
+                FONT_ROW,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 t.text,
                 1.0,
@@ -1353,13 +1334,12 @@ impl Renderer {
 
         // Remove-folder confirmation
         if let (Some(cm), Some(state)) = (&m.confirm_remove, &app.confirm_remove) {
-            self.fill_rect(Rect::new(0.0, 0.0, app.client_w, app.client_h), 0x000000, 0.35)?;
-            self.fill_round(cm.panel, 10.0 * s, t.bg, 1.0)?;
-            self.stroke_round(cm.panel, 10.0 * s, t.line, 1.0, s)?;
+            self.fill_rect(Rect::new(0.0, 0.0, app.client_w, app.client_h), 0x000000, scrim)?;
+            self.modal_panel(cm.panel, t, s)?;
             self.text(
                 "Remove folder",
-                Rect::new(cm.panel.x + px(18.0), cm.panel.y + px(10.0), cm.panel.w - px(36.0), px(30.0)),
-                15.0,
+                Rect::new(cm.panel.x + px(24.0), cm.panel.y + px(16.0), cm.panel.w - px(48.0), px(28.0)),
+                FONT_SECTION,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 t.text,
                 1.0,
@@ -1371,7 +1351,7 @@ impl Renderer {
             self.text(
                 &state.text,
                 cm.input,
-                11.5,
+                FONT_HELP,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 t.secondary,
                 1.0,
@@ -1386,9 +1366,8 @@ impl Renderer {
 
         // Edit tags dialog
         if let (Some(te), Some(state)) = (&m.tag_edit, &app.tag_edit) {
-            self.fill_rect(Rect::new(0.0, 0.0, app.client_w, app.client_h), 0x000000, 0.35)?;
-            self.fill_round(te.panel, 10.0 * s, t.bg, 1.0)?;
-            self.stroke_round(te.panel, 10.0 * s, t.line, 1.0, s)?;
+            self.fill_rect(Rect::new(0.0, 0.0, app.client_w, app.client_h), 0x000000, scrim)?;
+            self.modal_panel(te.panel, t, s)?;
             let name = state
                 .path
                 .file_name()
@@ -1396,8 +1375,8 @@ impl Renderer {
                 .unwrap_or_else(|| "Clip".to_string());
             self.text(
                 &format!("Edit tags: {name}"),
-                Rect::new(te.panel.x + px(18.0), te.panel.y + px(10.0), te.panel.w - px(36.0), px(28.0)),
-                14.5,
+                Rect::new(te.panel.x + px(24.0), te.panel.y + px(16.0), te.panel.w - px(48.0), px(28.0)),
+                FONT_SECTION,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 t.text,
                 1.0,
@@ -1409,8 +1388,8 @@ impl Renderer {
             if te.chips.is_empty() {
                 self.text(
                     "No tags yet. Type a tag and press Enter or comma.",
-                    Rect::new(te.panel.x + px(18.0), te.panel.y + px(46.0), te.panel.w - px(36.0), px(22.0)),
-                    11.0,
+                    Rect::new(te.panel.x + px(24.0), te.panel.y + px(60.0), te.panel.w - px(48.0), px(22.0)),
+                    FONT_HELP,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     t.dimmed,
                     1.0,
@@ -1429,7 +1408,7 @@ impl Renderer {
                 self.text(
                     &format!("{tag} ×"),
                     *rect,
-                    10.5,
+                    FONT_CAPTION,
                     DWRITE_FONT_WEIGHT_MEDIUM,
                     if hover { t.text } else { t.secondary },
                     1.0,
@@ -1439,12 +1418,12 @@ impl Renderer {
                     s,
                 )?;
             }
-            self.fill_round(te.input, 7.0 * s, t.line, 0.6)?;
-            self.stroke_round(te.input, 7.0 * s, t.text, 1.0, s)?;
+            self.fill_round(te.input, RADIUS_SM * s, t.line, 0.6)?;
+            self.stroke_round(te.input, RADIUS_SM * s, t.text, 1.0, s)?;
             self.text(
                 &format!("{}|", state.buffer),
-                Rect::new(te.input.x + px(10.0), te.input.y, te.input.w - px(20.0), te.input.h),
-                13.0,
+                Rect::new(te.input.x + px(12.0), te.input.y, te.input.w - px(24.0), te.input.h),
+                FONT_ROW,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 t.text,
                 1.0,
@@ -1455,8 +1434,8 @@ impl Renderer {
             )?;
             self.text(
                 "Existing tags:",
-                Rect::new(te.panel.x + px(18.0), te.panel.y + px(140.0), te.panel.w - px(36.0), px(18.0)),
-                10.5,
+                Rect::new(te.panel.x + px(24.0), te.panel.y + px(162.0), te.panel.w - px(48.0), px(18.0)),
+                FONT_CAPTION,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 t.dimmed,
                 1.0,
@@ -1468,12 +1447,12 @@ impl Renderer {
             for (tag, rect) in &te.suggestions {
                 let hover = rect.contains(mouse.0, mouse.1);
                 if hover {
-                    self.fill_round(*rect, 5.0 * s, t.text, 0.08)?;
+                    self.fill_round(*rect, RADIUS_SM * s, t.text, 0.08)?;
                 }
                 self.text(
                     tag,
                     Rect::new(rect.x + px(8.0), rect.y, rect.w - px(16.0), rect.h),
-                    11.5,
+                    FONT_HELP,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     if hover { t.text } else { t.secondary },
                     1.0,
@@ -1486,6 +1465,21 @@ impl Renderer {
             self.draw_button(te.cancel, "Close", false, te.cancel.contains(mouse.0, mouse.1), t, s)?;
             self.draw_button(te.ok, "Done", true, te.ok.contains(mouse.0, mouse.1), t, s)?;
         }
+        Ok(())
+    }
+
+    /// One dialog surface for every modal: same radius, border and shadow.
+    fn modal_panel(&self, r: Rect, t: &Theme, s: f32) -> Result<()> {
+        if !t.dark {
+            self.fill_round(
+                Rect::new(r.x, r.y + 2.0 * s, r.w, r.h),
+                RADIUS_LG * s,
+                0x000000,
+                0.08,
+            )?;
+        }
+        self.fill_round(r, RADIUS_LG * s, t.bg, 1.0)?;
+        self.stroke_round(r, RADIUS_LG * s, t.line, 1.0, s)?;
         Ok(())
     }
 
@@ -1537,7 +1531,7 @@ impl Renderer {
             self.text(
                 "No preview",
                 card.thumb,
-                12.0,
+                FONT_BODY,
                 DWRITE_FONT_WEIGHT_MEDIUM,
                 t.dimmed,
                 1.0,
@@ -1552,16 +1546,16 @@ impl Renderer {
             let label = format!("Session · {} parts", clip.parts.len());
             let w = px(12.0) + label.chars().count() as f32 * px(5.6);
             let r = Rect::new(
-                card.thumb.x + px(39.0),
-                card.thumb.y + px(32.0),
+                card.thumb.x + 40.0 * s,
+                card.thumb.y + 32.0 * s,
                 w,
                 px(18.0),
             );
-            self.fill_round(r, 5.0 * s, 0x000000, 0.62)?;
+            self.fill_round(r, RADIUS_SM * s, 0x000000, 0.62)?;
             self.text(
                 &label,
                 r,
-                9.5,
+                FONT_CAPTION,
                 DWRITE_FONT_WEIGHT_MEDIUM,
                 0xe9e9e9,
                 1.0,
@@ -1578,16 +1572,16 @@ impl Renderer {
             let label = "no audio";
             let w = px(12.0) + label.chars().count() as f32 * px(5.6);
             let r = Rect::new(
-                card.thumb.x + px(39.0),
-                card.thumb.y + px(10.0),
+                card.thumb.x + 40.0 * s,
+                card.thumb.y + SPACE_2 * s,
                 w,
                 px(18.0),
             );
-            self.fill_round(r, 5.0 * s, 0x000000, 0.62)?;
+            self.fill_round(r, RADIUS_SM * s, 0x000000, 0.62)?;
             self.text(
                 label,
                 r,
-                9.5,
+                FONT_CAPTION,
                 DWRITE_FONT_WEIGHT_MEDIUM,
                 0xe9e9e9,
                 1.0,
@@ -1609,16 +1603,16 @@ impl Renderer {
                 .unwrap_or_else(|| "–".to_string());
             let w = px(14.0) + chip_label.chars().count() as f32 * px(6.6);
             let chip = Rect::new(
-                card.thumb.right() - w - px(7.0),
-                card.thumb.bottom() - px(25.0),
+                card.thumb.right() - w - SPACE_2 * s,
+                card.thumb.bottom() - 24.0 * s,
                 w,
-                px(19.0),
+                20.0 * s,
             );
-            self.fill_round(chip, 5.0 * s, 0x000000, 0.62)?;
+            self.fill_round(chip, RADIUS_SM * s, 0x000000, 0.62)?;
             self.text(
                 &chip_label,
                 chip,
-                10.5,
+                FONT_CAPTION,
                 DWRITE_FONT_WEIGHT_MEDIUM,
                 0xe9e9e9,
                 1.0,
@@ -1637,7 +1631,7 @@ impl Renderer {
         self.text(
             if fav { "★" } else { "☆" },
             card.star,
-            14.0,
+            FONT_ROW,
             DWRITE_FONT_WEIGHT_NORMAL,
             if fav || star_hover { 0xe9e9e9 } else { 0xbfbfbf },
             1.0,
@@ -1650,7 +1644,7 @@ impl Renderer {
         // Small tag chips on the thumbnail (bottom left, next to duration).
         let tags = app.clip_tags(&clip.path);
         if !tags.is_empty() && !is_photo {
-            let mut tx = card.thumb.x + px(7.0);
+            let mut tx = card.thumb.x + SPACE_2 * s;
             let max_x = card.thumb.right() - chip_w - px(16.0);
             for tag in tags.iter().take(3) {
                 let label = format!("#{tag}");
@@ -1658,12 +1652,12 @@ impl Renderer {
                 if tx + tw > max_x {
                     break;
                 }
-                let r = Rect::new(tx, card.thumb.bottom() - px(25.0), tw, px(19.0));
-                self.fill_round(r, 5.0 * s, 0x000000, 0.58)?;
+                let r = Rect::new(tx, card.thumb.bottom() - 24.0 * s, tw, 20.0 * s);
+                self.fill_round(r, RADIUS_SM * s, 0x000000, 0.58)?;
                 self.text(
                     &label,
                     r,
-                    9.5,
+                    FONT_CAPTION,
                     DWRITE_FONT_WEIGHT_MEDIUM,
                     0xd0d0d0,
                     1.0,
@@ -1693,7 +1687,7 @@ impl Renderer {
                 self.text(
                     "✓",
                     box_rect,
-                    12.5,
+                    FONT_ROW,
                     DWRITE_FONT_WEIGHT_BOLD,
                     t.bg,
                     1.0,
@@ -1715,8 +1709,8 @@ impl Renderer {
         }
 
         // Name + meta
-        let tx = card.rect.x + px(2.0);
-        let tw = card.rect.w - px(4.0) - px(30.0);
+        let tx = card.rect.x;
+        let tw = (card.rect.w - px(36.0)).max(px(20.0));
         let name = if app.renaming_path().is_some_and(|p| p == clip.path) && app.rename.is_some() {
             format!("{} (renaming…)", clip.file_name)
         } else {
@@ -1724,8 +1718,8 @@ impl Renderer {
         };
         self.text(
             &name,
-            Rect::new(tx, card.thumb.bottom() + px(6.0), tw, px(20.0)),
-            12.5,
+            Rect::new(tx, card.thumb.bottom() + SPACE_2 * s, tw, px(20.0)),
+            FONT_ROW,
             DWRITE_FONT_WEIGHT_MEDIUM,
             t.text,
             1.0,
@@ -1741,8 +1735,8 @@ impl Renderer {
         );
         self.text(
             &meta,
-            Rect::new(tx, card.thumb.bottom() + px(25.0), tw, px(17.0)),
-            11.0,
+            Rect::new(tx, card.thumb.bottom() + 28.0 * s, tw, 17.0 * s),
+            FONT_HELP,
             DWRITE_FONT_WEIGHT_NORMAL,
             t.secondary,
             1.0,
@@ -1761,7 +1755,7 @@ impl Renderer {
             self.text(
                 "…",
                 card.more,
-                14.0,
+                FONT_ROW,
                 DWRITE_FONT_WEIGHT_BOLD,
                 if more_hover { t.text } else { t.secondary },
                 1.0,
@@ -1797,7 +1791,7 @@ impl Renderer {
         self.text(
             "saintclip",
             sl.logo,
-            18.0,
+            FONT_DISPLAY,
             DWRITE_FONT_WEIGHT_BOLD,
             t.text,
             1.0,
@@ -1808,12 +1802,12 @@ impl Renderer {
         )?;
         let back_hover = sl.back.contains(mouse.0, mouse.1);
         if back_hover {
-            self.fill_round(sl.back, 7.0 * s, t.text, 0.06)?;
+            self.fill_round(sl.back, RADIUS_MD * s, t.text, 0.06)?;
         }
         self.text(
             "‹  Library",
-            Rect::new(sl.back.x + px(12.0), sl.back.y, sl.back.w - px(24.0), sl.back.h),
-            12.5,
+            Rect::new(sl.back.x + SPACE_2 * s, sl.back.y, sl.back.w - px(16.0), sl.back.h),
+            FONT_ROW,
             DWRITE_FONT_WEIGHT_MEDIUM,
             if back_hover { t.text } else { t.secondary },
             1.0,
@@ -1823,10 +1817,10 @@ impl Renderer {
             s,
         )?;
         // Search settings
-        self.fill_round(sl.search, 7.0 * s, t.line, 0.55)?;
+        self.fill_round(sl.search, RADIUS_MD * s, t.line, 0.55)?;
         self.stroke_round(
             sl.search,
-            7.0 * s,
+            RADIUS_MD * s,
             if app.settings_search_focus { t.text } else { t.line },
             1.0,
             s,
@@ -1842,8 +1836,8 @@ impl Renderer {
         };
         self.text(
             &s_text,
-            Rect::new(sl.search.x + px(11.0), sl.search.y, sl.search.w - px(22.0), sl.search.h),
-            12.0,
+            Rect::new(sl.search.x + SPACE_3 * s, sl.search.y, sl.search.w - px(24.0), sl.search.h),
+            FONT_BODY,
             DWRITE_FONT_WEIGHT_NORMAL,
             if app.settings_search.is_empty() && !app.settings_search_focus {
                 t.dimmed
@@ -1861,7 +1855,7 @@ impl Renderer {
             self.text(
                 group,
                 *header,
-                9.5,
+                FONT_CAPTION,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 t.dimmed,
                 1.0,
@@ -1874,14 +1868,14 @@ impl Renderer {
                 let active = app.settings_section == *sec;
                 let hover = rect.contains(mouse.0, mouse.1);
                 if active {
-                    self.fill_round(*rect, 7.0 * s, t.text, 0.10)?;
+                    self.fill_round(*rect, RADIUS_MD * s, t.text, 0.10)?;
                 } else if hover {
-                    self.fill_round(*rect, 7.0 * s, t.text, 0.05)?;
+                    self.fill_round(*rect, RADIUS_MD * s, t.text, 0.05)?;
                 }
                 self.text(
                     super::layout::section_nav_title(*sec),
-                    Rect::new(rect.x + px(12.0), rect.y, rect.w - px(24.0), rect.h),
-                    12.5,
+                    Rect::new(rect.x + SPACE_2 * s, rect.y, rect.w - px(16.0), rect.h),
+                    FONT_ROW,
                     if active { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_MEDIUM },
                     if active { t.text } else { t.secondary },
                     1.0,
@@ -1896,7 +1890,7 @@ impl Renderer {
         self.text(
             &format!("v{}", env!("CARGO_PKG_VERSION")),
             sl.version,
-            11.0,
+            FONT_HELP,
             DWRITE_FONT_WEIGHT_NORMAL,
             if ver_hover { t.text } else { t.dimmed },
             1.0,
@@ -1906,11 +1900,31 @@ impl Renderer {
             s,
         )?;
 
+        if sl.nav_groups.is_empty() {
+            self.text(
+                "No settings match your search.",
+                Rect::new(
+                    sl.sidebar.x + px(16.0),
+                    sl.search.bottom() + px(12.0),
+                    sl.sidebar.w - px(32.0),
+                    px(20.0),
+                ),
+                FONT_HELP,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                t.dimmed,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+                true,
+                s,
+            )?;
+        }
+
         // Page heading
         self.text(
             super::layout::section_title(app.settings_section),
-            Rect::new(sl.content.x, px(16.0) + sl.scroll * 0.0, sl.content.w, px(34.0)),
-            22.0,
+            Rect::new(sl.content.x, px(16.0), sl.content.w, px(34.0)),
+            FONT_PAGE_TITLE,
             DWRITE_FONT_WEIGHT_BOLD,
             t.text,
             1.0,
@@ -1948,16 +1962,13 @@ impl Renderer {
         let r = wd.rect;
         let mouse = app.mouse;
         let px = move |v: f32| v * s;
-        let mut hover = r.contains(mouse.0, mouse.1) && sl_in_view(app, r);
-        if matches!(wd.kind, WKind::ToggleDisabled) {
-            hover = false;
-        }
+        let hover = r.contains(mouse.0, mouse.1) && !matches!(wd.kind, WKind::ToggleDisabled);
         match &wd.kind {
             WKind::Sub => {
                 self.text(
                     &wd.label,
                     r,
-                    14.5,
+                    FONT_SECTION,
                     DWRITE_FONT_WEIGHT_SEMI_BOLD,
                     t.text,
                     1.0,
@@ -1971,7 +1982,7 @@ impl Renderer {
                 self.text(
                     &wd.label,
                     Rect::new(r.x, r.y, r.w, r.h.max(px(18.0))),
-                    11.5,
+                    FONT_HELP,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     t.secondary,
                     1.0,
@@ -1985,7 +1996,7 @@ impl Renderer {
                 self.text(
                     &wd.label,
                     Rect::new(r.x, r.y, r.w, r.h.max(px(14.0))),
-                    10.5,
+                    FONT_CAPTION,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     t.dimmed,
                     1.0,
@@ -1996,14 +2007,14 @@ impl Renderer {
                 )?;
             }
             WKind::Divider => {
-                self.fill_rect(Rect::new(r.x, r.y + r.h * 0.5, r.w, 1.0_f32.max(s * 0.0 + 1.0)), t.line, 1.0)?;
+                self.fill_rect(Rect::new(r.x, r.y + r.h * 0.5, r.w, 1.0), t.line, 1.0)?;
             }
             WKind::Toggle => {
                 let on = wd.value == "on";
                 self.text(
                     &wd.label,
                     Rect::new(r.x, r.y, r.w - px(56.0), r.h),
-                    13.0,
+                    FONT_ROW,
                     DWRITE_FONT_WEIGHT_MEDIUM,
                     t.text,
                     1.0,
@@ -2027,7 +2038,7 @@ impl Renderer {
                 self.text(
                     &wd.label,
                     Rect::new(r.x, r.y, r.w - px(56.0), r.h),
-                    13.0,
+                    FONT_ROW,
                     DWRITE_FONT_WEIGHT_MEDIUM,
                     t.dimmed,
                     1.0,
@@ -2054,7 +2065,7 @@ impl Renderer {
                     self.text(
                         &wd.label,
                         label_rect,
-                        12.5,
+                        FONT_ROW,
                         DWRITE_FONT_WEIGHT_MEDIUM,
                         t.text,
                         1.0,
@@ -2066,7 +2077,7 @@ impl Renderer {
                 }
                 let seg_h = (r.bottom() - seg_y).min(px(32.0)).max(px(20.0));
                 let n = options.len().max(1) as f32;
-                let gap = px(5.0);
+                let gap = px(4.0);
                 let seg_w = ((r.w - gap * (n - 1.0)) / n).max(px(20.0));
                 for (i, opt) in options.iter().enumerate() {
                     let value = opt.value;
@@ -2076,17 +2087,17 @@ impl Renderer {
                     let active = enabled && wd.active == value;
                     let sh = enabled && hover && sr.contains(mouse.0, mouse.1);
                     if active {
-                        self.fill_round(sr, 6.0 * s, t.text, 1.0)?;
+                        self.fill_round(sr, RADIUS_SM * s, t.text, 1.0)?;
                     } else if !enabled {
-                        self.fill_round(sr, 6.0 * s, t.line, 0.35)?;
+                        self.fill_round(sr, RADIUS_SM * s, t.line, 0.5)?;
                     } else {
                         let bg = if sh { mix(t.line, t.text, 0.14) } else { t.line };
-                        self.fill_round(sr, 6.0 * s, bg, 1.0)?;
+                        self.fill_round(sr, RADIUS_SM * s, bg, 1.0)?;
                     }
                     self.text(
                         label,
-                        Rect::new(sr.x + px(3.0), sr.y, sr.w - px(6.0), sr.h),
-                        11.5,
+                        Rect::new(sr.x + px(4.0), sr.y, sr.w - px(8.0), sr.h),
+                        FONT_BODY,
                         if active { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_MEDIUM },
                         if active {
                             t.bg
@@ -2097,7 +2108,7 @@ impl Renderer {
                         } else {
                             t.secondary
                         },
-                        if enabled { 1.0 } else { 0.55 },
+                        if enabled { 1.0 } else { 0.8 },
                         DWRITE_TEXT_ALIGNMENT_CENTER,
                         false,
                         true,
@@ -2109,7 +2120,7 @@ impl Renderer {
                 self.text(
                     &wd.label,
                     Rect::new(r.x, r.y, r.w * 0.42, r.h),
-                    13.0,
+                    FONT_ROW,
                     DWRITE_FONT_WEIGHT_MEDIUM,
                     t.text,
                     1.0,
@@ -2120,11 +2131,11 @@ impl Renderer {
                 )?;
                 let box_r = Rect::new(r.x + r.w * 0.42, r.y + px(4.0), r.w * 0.58, r.h - px(8.0));
                 let bg = if hover { mix(t.line, t.text, 0.10) } else { t.line };
-                self.fill_round(box_r, 6.0 * s, bg, 1.0)?;
+                self.fill_round(box_r, RADIUS_SM * s, bg, 1.0)?;
                 self.text(
                     &wd.value,
                     Rect::new(box_r.x + px(11.0), box_r.y, box_r.w - px(42.0), box_r.h),
-                    12.0,
+                    FONT_BODY,
                     DWRITE_FONT_WEIGHT_MEDIUM,
                     t.text,
                     1.0,
@@ -2138,8 +2149,8 @@ impl Renderer {
             WKind::Slider { frac, enabled } => {
                 self.text(
                     &wd.label,
-                    Rect::new(r.x, r.y, r.w - px(130.0), px(22.0)),
-                    13.0,
+                    Rect::new(r.x, r.y, r.w - px(160.0), px(22.0)),
+                    FONT_ROW,
                     DWRITE_FONT_WEIGHT_MEDIUM,
                     if *enabled { t.text } else { t.dimmed },
                     1.0,
@@ -2151,7 +2162,7 @@ impl Renderer {
                 self.text(
                     &wd.value,
                     Rect::new(r.x + r.w - px(150.0), r.y, px(150.0), px(22.0)),
-                    12.0,
+                    FONT_BODY,
                     DWRITE_FONT_WEIGHT_MEDIUM,
                     if *enabled { t.text } else { t.dimmed },
                     1.0,
@@ -2167,7 +2178,7 @@ impl Renderer {
                 self.text(
                     &wd.label,
                     Rect::new(r.x, r.y, r.w * 0.42, r.h),
-                    13.0,
+                    FONT_ROW,
                     DWRITE_FONT_WEIGHT_MEDIUM,
                     t.text,
                     1.0,
@@ -2184,14 +2195,14 @@ impl Renderer {
                 } else {
                     t.line
                 };
-                self.fill_round(box_r, 6.0 * s, fill, 1.0)?;
-                self.stroke_round(box_r, 6.0 * s, if *capturing { t.text } else { t.line }, 1.0, s)?;
+                self.fill_round(box_r, RADIUS_SM * s, fill, 1.0)?;
+                self.stroke_round(box_r, RADIUS_SM * s, if *capturing { t.text } else { t.line }, 1.0, s)?;
                 self.text(
                     key,
                     Rect::new(box_r.x + px(11.0), box_r.y, box_r.w - px(22.0), box_r.h),
-                    12.0,
+                    FONT_BODY,
                     DWRITE_FONT_WEIGHT_MEDIUM,
-                    if *capturing { t.text } else { t.text },
+                    t.text,
                     1.0,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     false,
@@ -2207,7 +2218,7 @@ impl Renderer {
                 self.text(
                     &wd.label,
                     Rect::new(r.x, r.y, px(120.0), r.h),
-                    11.5,
+                    FONT_HELP,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     t.secondary,
                     1.0,
@@ -2287,7 +2298,7 @@ impl Renderer {
                         self.text(
                             &letter,
                             Rect::new(ix - px(9.0), iy - px(8.0), px(18.0), px(16.0)),
-                            10.0,
+                            FONT_CAPTION,
                             DWRITE_FONT_WEIGHT_BOLD,
                             t.secondary,
                             1.0,
@@ -2302,7 +2313,7 @@ impl Renderer {
                 self.text(
                     &wd.label,
                     Rect::new(r.x + px(68.0), r.y, (sr.x - r.x - px(76.0)).max(px(40.0)), r.h),
-                    13.0,
+                    FONT_ROW,
                     DWRITE_FONT_WEIGHT_MEDIUM,
                     if *checked { t.text } else { t.secondary },
                     1.0,
@@ -2314,8 +2325,8 @@ impl Renderer {
                 self.draw_slider(sr, *frac, *enabled && *checked, t, s)?;
                 self.text(
                     &wd.value,
-                    Rect::new(r.right() - px(60.0), r.y, px(52.0), r.h),
-                    12.0,
+                    Rect::new(r.right() - px(56.0), r.y, px(48.0), r.h),
+                    FONT_BODY,
                     DWRITE_FONT_WEIGHT_MEDIUM,
                     if *checked { t.text } else { t.dimmed },
                     1.0,
@@ -2351,16 +2362,18 @@ impl Renderer {
     fn draw_icon(&self, icon: Icon, r: Rect, hex: u32, alpha: f32, s: f32) -> Result<()> {
         let cx = r.x + r.w * 0.5;
         let cy = r.y + r.h * 0.5;
-        let z = (r.h * 0.46).clamp(12.0 * s, 19.0 * s);
+        // Same box and stroke for every glyph, independent of the button
+        // size, so the controls read as one icon set.
+        let z = 16.0 * s;
         let h = z * 0.5;
-        let sw = 1.7 * s;
+        let sw = 1.8 * s;
         match icon {
             Icon::Play => self.polyline(
                 &[
-                    (cx - h * 0.55, cy - h * 0.78),
-                    (cx + h * 0.78, cy),
-                    (cx - h * 0.55, cy + h * 0.78),
-                    (cx - h * 0.55, cy - h * 0.78),
+                    (cx - h * 0.40, cy - h * 0.74),
+                    (cx + h * 0.74, cy),
+                    (cx - h * 0.40, cy + h * 0.74),
+                    (cx - h * 0.40, cy - h * 0.74),
                 ],
                 hex,
                 alpha,
@@ -2368,7 +2381,7 @@ impl Renderer {
             ),
             Icon::Pause => {
                 for x in [cx - h * 0.34, cx + h * 0.34] {
-                    self.line(x, cy - h * 0.75, x, cy + h * 0.75, hex, alpha, sw * 1.5)?;
+                    self.line(x, cy - h * 0.72, x, cy + h * 0.72, hex, alpha, sw * 1.4)?;
                 }
                 Ok(())
             }
@@ -2411,7 +2424,7 @@ impl Renderer {
                 self.text(
                     "5",
                     Rect::new(cx - h * 0.5, cy - h * 0.5, h, h),
-                    8.5,
+                    FONT_ICON,
                     DWRITE_FONT_WEIGHT_SEMI_BOLD,
                     hex,
                     alpha,
@@ -2531,7 +2544,7 @@ impl Renderer {
     ) -> Result<()> {
         let hov = r.contains(mouse.0, mouse.1);
         if hov {
-            self.fill_round(r, 6.0 * s, t.text, 0.07)?;
+            self.fill_round(r, RADIUS_SM * s, t.text, 0.08)?;
         }
         self.draw_icon(
             icon,
@@ -2548,11 +2561,11 @@ impl Renderer {
 
     fn draw_button_rect(&self, r: Rect, label: &str, primary: bool, hover: bool, t: &Theme, s: f32) -> Result<()> {
         if primary {
-            self.fill_round(r, 7.0 * s, if hover { t.accent_hover } else { t.text }, 1.0)?;
+            self.fill_round(r, RADIUS_SM * s, if hover { t.accent_hover } else { t.text }, 1.0)?;
             self.text(
                 label,
                 r,
-                12.5,
+                FONT_ROW,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 t.bg,
                 1.0,
@@ -2562,14 +2575,14 @@ impl Renderer {
                 s,
             )
         } else {
-            self.stroke_round(r, 7.0 * s, if hover { t.text } else { t.line }, 1.0, s)?;
+            self.stroke_round(r, RADIUS_SM * s, if hover { t.text } else { t.line }, 1.0, s)?;
             if hover {
-                self.fill_round(r, 7.0 * s, t.text, 0.06)?;
+                self.fill_round(r, RADIUS_SM * s, t.text, 0.06)?;
             }
             self.text(
                 label,
                 Rect::new(r.x + 8.0 * s, r.y, r.w - 16.0 * s, r.h),
-                12.0,
+                FONT_ROW,
                 DWRITE_FONT_WEIGHT_MEDIUM,
                 if hover { t.text } else { t.secondary },
                 1.0,
@@ -2604,7 +2617,7 @@ impl Renderer {
             )?;
         }
         let kr = 6.0 * s;
-        self.fill_circle(kx, cy, kr + 2.5 * s, t.bg, 1.0)?;
+        self.fill_circle(kx, cy, kr + 2.0 * s, t.bg, 1.0)?;
         self.fill_circle(kx, cy, kr, if enabled { t.text } else { t.dimmed }, 1.0)?;
         Ok(())
     }
@@ -2660,7 +2673,7 @@ impl Renderer {
         self.text(
             &format!("Edit clip: {fname}"),
             e.title,
-            12.5,
+            FONT_ROW,
             DWRITE_FONT_WEIGHT_MEDIUM,
             t.secondary,
             1.0,
@@ -2681,7 +2694,7 @@ impl Renderer {
         self.text(
             if ed.saving { "Saving…" } else { "Save clip" },
             e.save,
-            12.5,
+            FONT_ROW,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             if ed.saving { t.secondary } else { t.text },
             1.0,
@@ -2693,7 +2706,7 @@ impl Renderer {
         self.text(
             "Space: play or pause. Arrows: move In/Out handle (Shift = 1 s). Click the preview, then arrows move text or sticker.",
             e.hint,
-            10.5,
+            FONT_CAPTION,
             DWRITE_FONT_WEIGHT_NORMAL,
             t.secondary,
             1.0,
@@ -2801,22 +2814,11 @@ impl Renderer {
             }
             // Position marker for text/sticker when focused.
             if ed.focus_text {
-                let r = Rect::new(cx - 7.0 * s, cy - 7.0 * s, 14.0 * s, 14.0 * s);
+                let r = Rect::new(cx - RADIUS_MD * s, cy - RADIUS_MD * s, 14.0 * s, 14.0 * s);
                 self.stroke_round(r, 3.0 * s, t.text, 0.85, 1.5 * s)?;
             }
         } else {
-            self.text(
-                "Loading …",
-                e.video,
-                13.0,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                t.secondary,
-                1.0,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                false,
-                false,
-                s,
-            )?;
+            self.empty_state(e.video, "Loading video…", "", t, s)?;
         }
 
         // --- Timeline with In/Out handles ---
@@ -2851,7 +2853,7 @@ impl Renderer {
                 self.fill_circle(hx, tl.y - 3.0 * s, kr * 0.45, t.bg, 1.0)?;
             }
             let lr = Rect::new(
-                if label == "In" { hx + 7.0 * s } else { hx - 39.0 * s },
+                if label == "In" { hx + RADIUS_MD * s } else { hx - 39.0 * s },
                 tl.bottom() + 4.0 * s,
                 32.0 * s,
                 14.0 * s,
@@ -2859,7 +2861,7 @@ impl Renderer {
             self.text(
                 label,
                 lr,
-                9.5,
+                FONT_CAPTION,
                 DWRITE_FONT_WEIGHT_MEDIUM,
                 t.secondary,
                 1.0,
@@ -2873,8 +2875,8 @@ impl Renderer {
         // --- Text row ---
         self.text(
             "Text",
-            Rect::new(tl.x, e.text_field.y, 40.0 * s, e.text_field.h),
-            11.5,
+            Rect::new(tl.x, e.text_field.y, e.text_field.x - tl.x - SPACE_2 * s, e.text_field.h),
+            FONT_HELP,
             DWRITE_FONT_WEIGHT_MEDIUM,
             t.secondary,
             1.0,
@@ -2905,11 +2907,11 @@ impl Renderer {
         if field_text.is_empty() {
             self.text(
                 "Enter text",
-                Rect::new(e.text_field.x + 8.0 * s, e.text_field.y, e.text_field.w - 16.0 * s, e.text_field.h),
-                11.0,
+                Rect::new(e.text_field.x + 12.0 * s, e.text_field.y, e.text_field.w - 24.0 * s, e.text_field.h),
+                FONT_HELP,
                 DWRITE_FONT_WEIGHT_NORMAL,
-                t.secondary,
-                0.7,
+                t.dimmed,
+                1.0,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 false,
                 true,
@@ -2918,8 +2920,8 @@ impl Renderer {
         } else {
             self.text(
                 &field_text,
-                Rect::new(e.text_field.x + 8.0 * s, e.text_field.y, e.text_field.w - 16.0 * s, e.text_field.h),
-                11.0,
+                Rect::new(e.text_field.x + 12.0 * s, e.text_field.y, e.text_field.w - 24.0 * s, e.text_field.h),
+                FONT_HELP,
                 DWRITE_FONT_WEIGHT_MEDIUM,
                 t.text,
                 1.0,
@@ -2954,8 +2956,8 @@ impl Renderer {
         // --- Sticker row ---
         self.text(
             "Sticker",
-            Rect::new(tl.x, e.sticker_btns[0].1.y, 60.0 * s, e.sticker_btns[0].1.h),
-            11.5,
+            Rect::new(tl.x, e.sticker_btns[0].1.y, e.sticker_btns[0].1.x - tl.x - SPACE_2 * s, e.sticker_btns[0].1.h),
+            FONT_HELP,
             DWRITE_FONT_WEIGHT_MEDIUM,
             t.secondary,
             1.0,
@@ -3014,7 +3016,7 @@ impl Renderer {
                 (tl.right() - (e.speed_btns.last().map(|x| x.1.right()).unwrap_or(e.play.right()) + 12.0 * s)).max(10.0),
                 e.play.h,
             ),
-            11.5,
+            FONT_HELP,
             DWRITE_FONT_WEIGHT_MEDIUM,
             t.secondary,
             1.0,
@@ -3041,7 +3043,7 @@ impl Renderer {
                 "Save clip: {method}. Original stays unchanged, new file gets _trim."
             ),
             e.info,
-            11.0,
+            FONT_HELP,
             DWRITE_FONT_WEIGHT_NORMAL,
             t.secondary,
             0.95,
@@ -3054,7 +3056,7 @@ impl Renderer {
             self.text(
                 notice,
                 e.status,
-                11.5,
+                FONT_HELP,
                 DWRITE_FONT_WEIGHT_MEDIUM,
                 if notice.starts_with("Saved") || notice == "Saving…" {
                     t.secondary
@@ -3092,7 +3094,7 @@ impl Renderer {
         self.text(
             label,
             r,
-            11.0,
+            FONT_BODY,
             if active {
                 DWRITE_FONT_WEIGHT_SEMI_BOLD
             } else {
@@ -3145,7 +3147,7 @@ impl Renderer {
         self.text(
             &title,
             p.title,
-            12.5,
+            FONT_ROW,
             DWRITE_FONT_WEIGHT_MEDIUM,
             t.secondary,
             1.0,
@@ -3167,7 +3169,7 @@ impl Renderer {
                 self.text(
                     &meta,
                     Rect::new(p.tags.x, p.tags.y, px(260.0), p.tags.h),
-                    11.0,
+                    FONT_HELP,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     t.secondary,
                     1.0,
@@ -3186,7 +3188,7 @@ impl Renderer {
             self.text(
                 label,
                 r,
-                10.5,
+                FONT_CAPTION,
                 DWRITE_FONT_WEIGHT_MEDIUM,
                 t.secondary,
                 1.0,
@@ -3195,7 +3197,7 @@ impl Renderer {
                 true,
                 s,
             )?;
-            tx += tw + px(5.0);
+            tx += tw + SPACE_1 * s;
         }
         if let Some(c) = clip {
             let tags = app.clip_tags(&c.path);
@@ -3209,7 +3211,7 @@ impl Renderer {
                 self.text(
                     tag,
                     r,
-                    10.5,
+                    FONT_CAPTION,
                     DWRITE_FONT_WEIGHT_MEDIUM,
                     t.secondary,
                     1.0,
@@ -3218,7 +3220,7 @@ impl Renderer {
                     true,
                     s,
                 )?;
-                tx += tw + px(5.0);
+                tx += tw + SPACE_1 * s;
             }
         }
         if !is_photo {
@@ -3231,7 +3233,7 @@ impl Renderer {
         self.text(
             if fav { "★" } else { "☆" },
             p.star,
-            14.0,
+            FONT_ROW,
             DWRITE_FONT_WEIGHT_NORMAL,
             if fav || star_hover { t.text } else { t.secondary },
             1.0,
@@ -3269,24 +3271,18 @@ impl Renderer {
                     None,
                 );
             }
-        } else {
-            let msg = match &snap.error {
-                Some(e) if e == "No clip open" => "No clip open".to_string(),
-                Some(_) => "Could not show this clip. The file may be damaged or unsupported.".to_string(),
-                None => "Loading …".to_string(),
-            };
-            self.text(
-                &msg,
+        } else if snap.error.as_deref() == Some("No clip open") {
+            self.empty_state(p.video, "No clip open", "Choose a clip in the library.", t, s)?;
+        } else if snap.error.is_some() {
+            self.empty_state(
                 p.video,
-                13.0,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                t.secondary,
-                1.0,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                false,
-                true,
+                "Could not play this clip",
+                "The file may be damaged or unsupported.",
+                t,
                 s,
             )?;
+        } else {
+            self.empty_state(p.video, "Loading…", "", t, s)?;
         }
 
         if is_photo {
@@ -3302,7 +3298,7 @@ impl Renderer {
             self.text(
                 &info,
                 p.photo_info,
-                12.0,
+                FONT_BODY,
                 DWRITE_FONT_WEIGHT_MEDIUM,
                 t.secondary,
                 1.0,
@@ -3328,15 +3324,24 @@ impl Renderer {
                     s,
                 )?;
             }
+            let photo_hint = if list.len() <= 1 {
+                "Esc closes. F11 fullscreen.".to_string()
+            } else if pos >= list.len() {
+                "Last image. Esc closes. ← previous. F11 fullscreen.".to_string()
+            } else if pos <= 1 {
+                "First image. Esc closes. → next. F11 fullscreen.".to_string()
+            } else {
+                "Esc closes. ← / → previous / next. F11 fullscreen.".to_string()
+            };
             self.text(
-                "Esc closes. ← / → previous / next. F11 fullscreen.",
+                &photo_hint,
                 Rect::new(
                     px(20.0),
                     p.prev.y - px(26.0),
                     (app.client_w - px(40.0)).max(10.0),
                     px(18.0),
                 ),
-                11.0,
+                FONT_HELP,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 t.dimmed,
                 1.0,
@@ -3402,7 +3407,7 @@ impl Renderer {
         self.text(
             &time_text,
             p.time,
-            11.5,
+            FONT_HELP,
             DWRITE_FONT_WEIGHT_NORMAL,
             t.secondary,
             1.0,
@@ -3428,7 +3433,7 @@ impl Renderer {
             self.text(
                 label,
                 p.audio_track,
-                11.5,
+                FONT_HELP,
                 DWRITE_FONT_WEIGHT_MEDIUM,
                 if trk_hover { t.text } else { t.secondary },
                 1.0,
@@ -3460,19 +3465,51 @@ impl Renderer {
         Ok(())
     }
 
+    /// Calm centered empty state: a quiet title and an optional one-line hint.
+    fn empty_state(&self, area: Rect, title: &str, hint: &str, t: &Theme, s: f32) -> Result<()> {
+        let title_y = area.y + area.h * 0.5 - 24.0 * s;
+        self.text(
+            title,
+            Rect::new(area.x, title_y, area.w, 24.0 * s),
+            FONT_ROW,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            t.secondary,
+            1.0,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+            true,
+            s,
+        )?;
+        if !hint.is_empty() {
+            self.text(
+                hint,
+                Rect::new(area.x, title_y + 28.0 * s, area.w, 20.0 * s),
+                FONT_HELP,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                t.dimmed,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+                true,
+                s,
+            )?;
+        }
+        Ok(())
+    }
+
     fn draw_popup(&self, popup: &super::Popup, t: &Theme, s: f32, app: &App) -> Result<()> {
-        self.fill_round(popup.panel, 8.0 * s, t.line, 1.0)?;
-        self.stroke_round(popup.panel, 8.0 * s, t.text, 0.10, s)?;
+        self.fill_round(popup.panel, RADIUS_MD * s, t.line, 1.0)?;
+        self.stroke_round(popup.panel, RADIUS_MD * s, t.text, 0.10, s)?;
         let mouse = app.mouse;
         for (rect, label, _value, selected) in &popup.items {
             let hovered = rect.contains(mouse.0, mouse.1);
             if hovered {
-                self.fill_round(*rect, 5.0 * s, t.text, 0.08)?;
+                self.fill_round(*rect, RADIUS_SM * s, t.text, 0.08)?;
             }
             self.text(
                 label,
-                Rect::new(rect.x + 11.0 * s, rect.y, rect.w - 22.0 * s, rect.h),
-                12.5,
+                Rect::new(rect.x + 12.0 * s, rect.y, rect.w - 24.0 * s, rect.h),
+                FONT_ROW,
                 if *selected {
                     DWRITE_FONT_WEIGHT_SEMI_BOLD
                 } else {
@@ -3488,10 +3525,6 @@ impl Renderer {
         }
         Ok(())
     }
-}
-
-fn sl_in_view(_app: &App, _r: Rect) -> bool {
-    true
 }
 
 // ----------------------------------------------------------------------
@@ -3562,9 +3595,4 @@ mod log {
     pub fn draw_error(e: &anyhow::Error) {
         crate::log::warn(&format!("Drawing failed: {e:#}"));
     }
-}
-
-#[allow(dead_code)]
-fn _frac() -> f32 {
-    frac_u32(0, 0, 1)
 }

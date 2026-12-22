@@ -110,7 +110,7 @@ impl Toast {
                 "bottom_left" => (work.left + margin, work.bottom - h - margin),
                 _ => (work.right - w - margin, work.bottom - h - margin),
             };
-            let radius = (10.0 * scale) as i32;
+            let radius = (12.0 * scale) as i32;
             let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius, radius);
             let _ = SetWindowRgn(self.hwnd, rgn, true);
             let _ = SetWindowPos(
@@ -193,8 +193,8 @@ unsafe extern "system" fn toast_proc(
                 rc.top + inset,
                 rc.right - inset,
                 rc.bottom - inset,
-                (10.0 * scale) as i32,
-                (10.0 * scale) as i32,
+                (12.0 * scale) as i32,
+                (12.0 * scale) as i32,
             );
             SelectObject(hdc, old_brush);
             SelectObject(hdc, old_pen);
@@ -205,7 +205,7 @@ unsafe extern "system" fn toast_proc(
             let text = String::from_utf16_lossy(&buf[..len.min(buf.len())]);
             let mut wide: Vec<u16> = text.encode_utf16().collect();
             let font: HFONT = CreateFontW(
-                -((14.0 * scale).round() as i32),
+                -((13.0 * scale).round() as i32),
                 0,
                 0,
                 0,

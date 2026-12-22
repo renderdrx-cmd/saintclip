@@ -780,6 +780,8 @@ impl App {
         let m = self.config.microphone.trim();
         if self.microphone_is_off() {
             "Off".to_string()
+        } else if self.mic_devices.is_empty() {
+            "No microphone found".to_string()
         } else if m.eq_ignore_ascii_case("default") || m.eq_ignore_ascii_case("standard") {
             "Default device".to_string()
         } else if let Some(n) = self.mic_devices.iter().find(|n| n.eq_ignore_ascii_case(m)) {
@@ -2439,6 +2441,13 @@ impl App {
             }
             return;
         }
+        // Confirm dialog: Enter or Space confirms (Esc cancels above).
+        if self.confirm_remove.is_some() {
+            if vk == 0x0D || vk == 0x20 {
+                self.confirm_remove_dir();
+            }
+            return;
+        }
         // Context menu: Up/Down moves the highlight, Enter/Space runs it.
         if self.ctx_menu.is_some() && self.view == View::Main {
             let n = compute(self)
@@ -3074,7 +3083,7 @@ impl App {
                     return;
                 }
                 if clip.parts.len() >= 2 {
-                    self.set_notice("Trim is not available for sessions");
+                    self.set_notice("Trim is not available for sessions.");
                     return;
                 }
                 self.open_player(&clip.path);
@@ -3083,7 +3092,7 @@ impl App {
                 }
             }
             Some(CtxAct::EditDisabled | CtxAct::Disabled) => {
-                self.set_notice("Trim is not available for sessions");
+                self.set_notice("Trim is not available for sessions.");
             }
             Some(CtxAct::EditTags) => self.open_tag_edit(index),
             None => {}
@@ -4104,9 +4113,6 @@ impl App {
                 }
             }
             "storage_limit_custom" => {
-                let cur = self.config.storage_limit_gb;
-                let next = if cur == 300 || cur < 1 { 300 } else { 300 };
-                let _ = next;
                 self.apply_full(|c| {
                     if c.storage_limit_gb <= 200 {
                         c.storage_limit_gb = 300;
@@ -4145,7 +4151,7 @@ impl App {
         } else if !photo_mode && p.edit.contains(x, y) {
             if let Some(clip) = self.current_clip() {
                 if self.clip_is_session(clip) {
-                    self.set_notice("Trim is not available for sessions");
+                    self.set_notice("Trim is not available for sessions.");
                 } else if let Some(path) = self.player_path.clone() {
                     self.open_editor(&path);
                 }
@@ -4442,7 +4448,7 @@ impl App {
         if self.clips.iter().any(|c| {
             c.parts.len() >= 2 && (c.path == path || c.parts.iter().any(|p| p.path == path))
         }) {
-            self.set_notice("Trim is not available for sessions");
+            self.set_notice("Trim is not available for sessions.");
             return;
         }
         let Some(player) = &self.player else {

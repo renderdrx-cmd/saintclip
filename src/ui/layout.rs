@@ -2,7 +2,6 @@
 //! hit testing, so both always agree.
 
 use super::{Act, CtxAct, Filter, HotkeyTarget, PopupKind, Section, SliderId};
-use crate::config::Config;
 use crate::gallery::SortOrder;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -27,6 +26,14 @@ impl Rect {
         px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
     }
 }
+
+/// Spacing scale in logical pixels: 4, 8, 12, 16, 24, 32.
+pub const SPACE_1: f32 = 4.0;
+pub const SPACE_2: f32 = 8.0;
+pub const SPACE_3: f32 = 12.0;
+pub const SPACE_4: f32 = 16.0;
+pub const SPACE_5: f32 = 24.0;
+pub const SPACE_6: f32 = 32.0;
 
 /// One gallery card.
 #[derive(Debug, Clone)]
@@ -240,8 +247,6 @@ pub struct SettingsLayout {
     pub widgets: Vec<Widget>,
     pub max_scroll: f32,
     pub scrollbar: Option<(Rect, Rect)>,
-    /// Vertical offset applied to all widget rects (scroll).
-    pub scroll: f32,
 }
 
 pub struct Layout {
@@ -351,30 +356,30 @@ pub fn compute(app: &super::App) -> Layout {
 }
 
 fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
-    let side_w = px(190.0, s);
+    let side_w = px(192.0, s);
     let sidebar = Rect::new(0.0, 0.0, side_w, h);
-    let logo = Rect::new(px(16.0, s), px(12.0, s), side_w - px(32.0, s), px(32.0, s));
-    let nav_library = Rect::new(px(10.0, s), px(58.0, s), side_w - px(20.0, s), px(36.0, s));
-    let nav_favorites = Rect::new(px(10.0, s), px(98.0, s), side_w - px(20.0, s), px(36.0, s));
-    let gear = Rect::new(px(10.0, s), h - px(46.0, s), side_w - px(20.0, s), px(36.0, s));
-    let version = Rect::new(px(18.0, s), h - px(74.0, s), side_w - px(36.0, s), px(22.0, s));
-    let storage = Rect::new(px(16.0, s), h - px(126.0, s), side_w - px(32.0, s), px(48.0, s));
+    let logo = Rect::new(px(SPACE_4, s), px(SPACE_3, s), side_w - px(32.0, s), px(32.0, s));
+    let nav_library = Rect::new(px(SPACE_2, s), px(56.0, s), side_w - px(16.0, s), px(36.0, s));
+    let nav_favorites = Rect::new(px(SPACE_2, s), px(96.0, s), side_w - px(16.0, s), px(36.0, s));
+    let gear = Rect::new(px(SPACE_2, s), h - px(48.0, s), side_w - px(16.0, s), px(36.0, s));
+    let version = Rect::new(px(SPACE_4, s), h - px(72.0, s), side_w - px(32.0, s), px(22.0, s));
+    let storage = Rect::new(px(SPACE_4, s), h - px(124.0, s), side_w - px(32.0, s), px(48.0, s));
 
-    let cx = side_w + px(22.0, s);
-    let cw = (w - cx - px(22.0, s)).max(px(200.0, s));
-    let content = Rect::new(cx, px(18.0, s), cw, h - px(36.0, s));
+    let cx = side_w + px(SPACE_5, s);
+    let cw = (w - cx - px(SPACE_5, s)).max(px(200.0, s));
+    let content = Rect::new(cx, px(SPACE_4, s), cw, h - px(SPACE_6, s));
 
     // Albums in the sidebar: "All clips" plus all named albums.
-    let albums_title = Rect::new(px(18.0, s), px(142.0, s), side_w - px(36.0, s), px(18.0, s));
-    let new_album = Rect::new(px(10.0, s), px(162.0, s), side_w - px(20.0, s), px(28.0, s));
+    let albums_title = Rect::new(px(SPACE_4, s), px(140.0, s), side_w - px(32.0, s), px(18.0, s));
+    let new_album = Rect::new(px(SPACE_2, s), px(160.0, s), side_w - px(16.0, s), px(28.0, s));
     let albums_area = Rect::new(
-        px(6.0, s),
+        px(SPACE_2, s),
         px(196.0, s),
-        side_w - px(12.0, s),
-        (storage.y - px(8.0, s) - px(196.0, s)).max(px(24.0, s)),
+        side_w - px(16.0, s),
+        (storage.y - px(SPACE_2, s) - px(196.0, s)).max(px(24.0, s)),
     );
     let row_h = px(28.0, s);
-    let row_gap = px(2.0, s);
+    let row_gap = px(SPACE_1, s);
     let row_step = row_h + row_gap;
     let mut album_names: Vec<(String, bool)> = vec![(crate::library::ALL_CLIPS.to_string(), true)];
     for name in app.library.album_names() {
@@ -412,7 +417,7 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
     let pad = px(16.0, s);
     let big_w = px(230.0, s);
     let left_w = (panel.w - 2.0 * pad - big_w - px(16.0, s)).max(px(120.0, s));
-    let big_clip = Rect::new(panel.right() - pad - big_w, panel.y + px(52.0, s), big_w, px(70.0, s));
+    let big_clip = Rect::new(panel.right() - pad - big_w, panel.y + px(48.0, s), big_w, px(72.0, s));
     let status = Rect::new(panel.x + pad, panel.y + px(12.0, s), left_w, px(26.0, s));
     let message = Rect::new(panel.x + pad, panel.y + px(38.0, s), left_w, px(18.0, s));
     let mic_label = Rect::new(panel.x + pad, panel.y + px(60.0, s), px(30.0, s), px(16.0, s));
@@ -424,12 +429,12 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
     let quick_shot = Rect::new(quick_long.right() + px(8.0, s), qy, px(100.0, s), qh);
 
     // Gallery header
-    let hy = panel.bottom() + px(16.0, s);
+    let hy = panel.bottom() + px(SPACE_4, s);
     let hh = px(32.0, s);
     let search = Rect::new(content.x, hy, px(210.0, s), hh);
     let sort = Rect::new(content.right() - px(128.0, s), hy, px(128.0, s), hh);
     let mut filters: Vec<(Filter, Rect)> = Vec::new();
-    let mut fx = search.right() + px(10.0, s);
+    let mut fx = search.right() + px(SPACE_2, s);
     for f in [
         Filter::All,
         Filter::Favorites,
@@ -440,40 +445,40 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         let label = filter_label(f);
         let fw = px(22.0, s) + label.chars().count() as f32 * px(6.3, s);
         let r = Rect::new(fx, hy, fw, hh);
-        if r.right() > sort.x - px(6.0, s) && !filters.is_empty() {
+        if r.right() > sort.x - px(SPACE_2, s) && !filters.is_empty() {
             // Not enough room: stop adding pills (min window width prevents this).
             break;
         }
         filters.push((f, r));
-        fx += fw + px(6.0, s);
+        fx += fw + px(SPACE_2, s);
     }
 
     // Library toolbar: import buttons and album actions.
-    let tool_y = hy + hh + px(8.0, s);
-    let tool_h = px(28.0, s);
+    let tool_y = hy + hh + px(SPACE_3, s);
+    let tool_h = px(32.0, s);
     let import_clips = Rect::new(content.x, tool_y, px(104.0, s), tool_h);
-    let import_medal = Rect::new(import_clips.right() + px(8.0, s), tool_y, px(142.0, s), tool_h);
+    let import_medal = Rect::new(import_clips.right() + px(SPACE_2, s), tool_y, px(142.0, s), tool_h);
     let mut album_select_all = Rect::default();
     let mut album_assign = Rect::default();
     let mut album_rename = Rect::default();
     let mut album_delete = Rect::default();
     if app.active_album.is_some() {
-        let mut ax = import_medal.right() + px(16.0, s);
+        let mut ax = import_medal.right() + px(SPACE_4, s);
         album_select_all = Rect::new(ax, tool_y, px(84.0, s), tool_h);
-        ax = album_select_all.right() + px(6.0, s);
+        ax = album_select_all.right() + px(SPACE_2, s);
         album_assign = Rect::new(ax, tool_y, px(132.0, s), tool_h);
-        ax = album_assign.right() + px(6.0, s);
+        ax = album_assign.right() + px(SPACE_2, s);
         album_rename = Rect::new(ax, tool_y, px(70.0, s), tool_h);
-        ax = album_rename.right() + px(6.0, s);
+        ax = album_rename.right() + px(SPACE_2, s);
         album_delete = Rect::new(ax, tool_y, px(64.0, s), tool_h);
     }
-    let mut body_y = tool_y + tool_h + px(8.0, s);
+    let mut body_y = tool_y + tool_h + px(SPACE_4, s);
 
     // Tag filter row (only tags that occur in the library).
     let mut tag_filters: Vec<(String, Rect)> = Vec::new();
     let all_tags = app.library.all_tags();
     if !all_tags.is_empty() {
-        let tag_h = px(22.0, s);
+        let tag_h = px(24.0, s);
         let mut tx = content.x;
         for tag in all_tags {
             let tw = px(18.0, s) + tag.chars().count() as f32 * px(6.0, s);
@@ -481,9 +486,9 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
                 break;
             }
             tag_filters.push((tag.clone(), Rect::new(tx, body_y, tw, tag_h)));
-            tx += tw + px(6.0, s);
+            tx += tw + px(SPACE_2, s);
         }
-        body_y += tag_h + px(8.0, s);
+        body_y += tag_h + px(SPACE_2, s);
     }
 
     // Import progress row.
@@ -506,7 +511,7 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
     if !app.selected_clips.is_empty() {
         let h = px(32.0, s);
         sel_bar = Rect::new(content.x, body_y, content.w, h);
-        let gap_b = px(6.0, s);
+        let gap_b = px(SPACE_2, s);
         let count_w = px(92.0, s);
         let mut bx = sel_bar.x + count_w;
         sel_select_all = Rect::new(bx, sel_bar.y, px(86.0, s), h);
@@ -526,16 +531,16 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
             sel_delete.x = sel_fav.right() + gap_b;
             sel_delete.w = scale_w;
         }
-        body_y += h + px(8.0, s);
+        body_y += h + px(SPACE_3, s);
     }
 
     // Cards grid
-    let gap = px(14.0, s);
+    let gap = px(SPACE_4, s);
     let cards_area = Rect::new(
         content.x,
         body_y,
         content.w,
-        (h - px(18.0, s) - body_y).max(px(60.0, s)),
+        (h - px(SPACE_4, s) - body_y).max(px(60.0, s)),
     );
     let min_card = px(226.0, s);
     let cols = (((cards_area.w + gap) / (min_card + gap)).floor() as usize).max(1);
@@ -559,9 +564,9 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         let y = cards_area.y - scroll + row as f32 * (card_h + gap);
         let rect = Rect::new(x, y, card_w, card_h);
         let thumb = Rect::new(x, y, card_w, thumb_h);
-        let star = Rect::new(thumb.right() - px(34.0, s), thumb.y + px(8.0, s), px(26.0, s), px(24.0, s));
-        let select = Rect::new(thumb.x + px(7.0, s), thumb.y + px(7.0, s), px(26.0, s), px(26.0, s));
-        let more = Rect::new(rect.right() - px(30.0, s), thumb.bottom() + px(17.0, s), px(26.0, s), px(26.0, s));
+        let star = Rect::new(thumb.right() - px(36.0, s), thumb.y + px(SPACE_2, s), px(28.0, s), px(24.0, s));
+        let select = Rect::new(thumb.x + px(SPACE_2, s), thumb.y + px(SPACE_2, s), px(26.0, s), px(26.0, s));
+        let more = Rect::new(rect.right() - px(SPACE_4, s) - px(24.0, s), thumb.bottom() + px(SPACE_4, s), px(24.0, s), px(24.0, s));
         cards.push(Card {
             index,
             rect,
@@ -572,7 +577,7 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         });
     }
     let scrollbar = if max_scroll > 0.5 {
-        let track = Rect::new(w - px(10.0, s), cards_area.y, px(3.0, s), cards_area.h);
+        let track = Rect::new(w - px(12.0, s), cards_area.y, px(4.0, s), cards_area.h);
         let thumb_h = ((cards_area.h / content_h) * track.h).max(px(24.0, s)).min(track.h);
         let thumb_y = track.y + (scroll / max_scroll) * (track.h - thumb_h);
         Some((track, Rect::new(track.x, thumb_y, track.w, thumb_h)))
@@ -582,15 +587,15 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
 
     // Context menu (right click on a card)
     let ctx = app.ctx_menu.as_ref().map(|m| {
-        let item_h = px(30.0, s);
-        let panel_w = px(170.0, s);
+        let item_h = px(32.0, s);
+        let panel_w = px(176.0, s);
         let mut entries: Vec<(&'static str, CtxAct)> = Vec::new();
         if let Some(clip) = app.clips.get(m.index) {
             entries.push(("Open", CtxAct::Play));
             if clip.kind != crate::gallery::MediaKind::Photo {
                 if clip.parts.len() >= 2 {
                     entries.push(("Edit", CtxAct::EditDisabled));
-                    entries.push(("Trim is not available for sessions", CtxAct::Disabled));
+                    entries.push(("Trim is not available for sessions.", CtxAct::Disabled));
                 } else {
                     entries.push(("Edit", CtxAct::Edit));
                 }
@@ -609,7 +614,7 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
             entries.push(("Edit tags…", CtxAct::EditTags));
             entries.push(("Delete", CtxAct::Delete));
         }
-        let panel_h = entries.len() as f32 * item_h + px(8.0, s);
+        let panel_h = entries.len() as f32 * item_h + px(SPACE_2, s);
         let mx = m.x;
         let my = m.y;
         let px0 = mx.clamp(px(6.0, s), (w - panel_w - px(6.0, s)).max(px(6.0, s)));
@@ -623,10 +628,10 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
                     *label,
                     *act,
                     Rect::new(
-                        panel.x + px(4.0, s),
-                        panel.y + px(4.0, s) + i as f32 * item_h,
-                        panel.w - px(8.0, s),
-                        item_h - px(2.0, s),
+                        panel.x + px(SPACE_1, s),
+                        panel.y + px(SPACE_1, s) + i as f32 * item_h,
+                        panel.w - px(SPACE_2, s),
+                        item_h - px(SPACE_1, s),
                     ),
                 )
             })
@@ -634,78 +639,98 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         CtxLayout { panel, items }
     });
 
+    let modal_frame = |pw: f32, ph: f32| -> Rect {
+        let pw = px(pw, s).min(w - px(48.0, s));
+        let ph = px(ph, s).min(h - px(24.0, s));
+        Rect::new(((w - pw) * 0.5).max(0.0), ((h - ph) * 0.5).max(0.0), pw, ph)
+    };
+    let modal_input = |panel: Rect, y: f32| {
+        Rect::new(
+            panel.x + px(24.0, s),
+            panel.y + px(y, s),
+            panel.w - px(48.0, s),
+            px(32.0, s),
+        )
+    };
+    // Confirm on the right, cancel on the left, same size and spacing in
+    // every dialog.
+    let modal_buttons = |panel: Rect| -> (Rect, Rect) {
+        let y = panel.bottom() - px(24.0 + 32.0, s);
+        let ok = Rect::new(
+            panel.right() - px(24.0 + 88.0, s),
+            y,
+            px(88.0, s),
+            px(32.0, s),
+        );
+        let cancel = Rect::new(ok.x - px(8.0, s) - px(88.0, s), y, px(88.0, s), px(32.0, s));
+        (ok, cancel)
+    };
+
     let rename = app.rename.as_ref().map(|_| {
-        let pw = px(420.0, s).min(w - px(40.0, s));
-        let ph = px(132.0, s);
-        let panel = Rect::new(((w - pw) * 0.5).max(0.0), ((h - ph) * 0.5).max(0.0), pw, ph);
-        let input = Rect::new(panel.x + px(18.0, s), panel.y + px(48.0, s), panel.w - px(36.0, s), px(32.0, s));
-        let ok = Rect::new(input.right() - px(160.0, s), panel.y + px(90.0, s), px(76.0, s), px(28.0, s));
-        let cancel = Rect::new(input.right() - px(78.0, s), panel.y + px(90.0, s), px(78.0, s), px(28.0, s));
+        let panel = modal_frame(440.0, 152.0);
+        let input = modal_input(panel, 56.0);
+        let (ok, cancel) = modal_buttons(panel);
         ModalLayout { panel, input, ok, cancel }
     });
 
     let album_modal = app.album_modal.as_ref().map(|_| {
-        let pw = px(420.0, s).min(w - px(40.0, s));
-        let ph = px(132.0, s);
-        let panel = Rect::new(((w - pw) * 0.5).max(0.0), ((h - ph) * 0.5).max(0.0), pw, ph);
-        let input = Rect::new(panel.x + px(18.0, s), panel.y + px(48.0, s), panel.w - px(36.0, s), px(32.0, s));
-        let ok = Rect::new(input.right() - px(160.0, s), panel.y + px(90.0, s), px(76.0, s), px(28.0, s));
-        let cancel = Rect::new(input.right() - px(78.0, s), panel.y + px(90.0, s), px(78.0, s), px(28.0, s));
+        let panel = modal_frame(440.0, 152.0);
+        let input = modal_input(panel, 56.0);
+        let (ok, cancel) = modal_buttons(panel);
         ModalLayout { panel, input, ok, cancel }
     });
 
     let confirm_remove = app.confirm_remove.as_ref().map(|_| {
-        let pw = px(480.0, s).min(w - px(40.0, s));
-        let ph = px(150.0, s);
-        let panel = Rect::new(((w - pw) * 0.5).max(0.0), ((h - ph) * 0.5).max(0.0), pw, ph);
-        let input = Rect::new(panel.x + px(18.0, s), panel.y + px(48.0, s), panel.w - px(36.0, s), px(42.0, s));
-        let ok = Rect::new(panel.right() - px(174.0, s), panel.y + px(102.0, s), px(90.0, s), px(28.0, s));
-        let cancel = Rect::new(panel.right() - px(78.0, s), panel.y + px(102.0, s), px(72.0, s), px(28.0, s));
+        let panel = modal_frame(440.0, 164.0);
+        let input = Rect::new(
+            panel.x + px(24.0, s),
+            panel.y + px(56.0, s),
+            panel.w - px(48.0, s),
+            px(56.0, s),
+        );
+        let (ok, cancel) = modal_buttons(panel);
         ModalLayout { panel, input, ok, cancel }
     });
 
     let tag_edit = app.tag_edit.as_ref().map(|state| {
-        let pw = px(520.0, s).min(w - px(40.0, s));
-        let ph = px(350.0, s).min(h - px(24.0, s));
-        let panel = Rect::new(
-            ((w - pw) * 0.5).max(0.0),
-            ((h - ph) * 0.5).max(0.0),
-            pw,
-            ph,
-        );
+        let panel = modal_frame(480.0, 404.0);
         let mut chips = Vec::new();
         let tags = app.clip_tags(&state.path);
-        let mut chip_x = panel.x + px(18.0, s);
-        let mut chip_y = panel.y + px(46.0, s);
+        let mut chip_x = panel.x + px(24.0, s);
+        let mut chip_y = panel.y + px(56.0, s);
         for tag in &tags {
             let cw = px(18.0, s) + tag.chars().count() as f32 * px(6.2, s);
-            if chip_x + cw > panel.right() - px(18.0, s) {
-                chip_x = panel.x + px(18.0, s);
-                chip_y += px(27.0, s);
+            if chip_x + cw > panel.right() - px(24.0, s) {
+                chip_x = panel.x + px(24.0, s);
+                chip_y += px(28.0, s);
             }
-            if chip_y + px(22.0, s) > panel.y + px(96.0, s) {
+            if chip_y + px(22.0, s) > panel.y + px(106.0, s) {
                 break;
             }
             chips.push((tag.clone(), Rect::new(chip_x, chip_y, cw, px(22.0, s))));
-            chip_x += cw + px(6.0, s);
+            chip_x += cw + px(SPACE_2, s);
         }
-        let input = Rect::new(panel.x + px(18.0, s), panel.y + px(104.0, s), panel.w - px(36.0, s), px(32.0, s));
+        let input = modal_input(panel, 116.0);
         let existing = app.library.all_tags();
         let suggestions = crate::library::suggest_tags(&state.buffer, &existing, &tags);
         let mut sug_rects = Vec::new();
-        let mut sy = panel.y + px(152.0, s);
+        let mut sy = panel.y + px(186.0, s);
         for tag in suggestions.into_iter().take(5) {
-            if sy + px(23.0, s) > panel.y + px(288.0, s) {
+            if sy + px(24.0, s) > panel.y + px(328.0, s) {
                 break;
             }
             sug_rects.push((
                 tag,
-                Rect::new(panel.x + px(18.0, s), sy, panel.w - px(36.0, s), px(23.0, s)),
+                Rect::new(
+                    panel.x + px(24.0, s),
+                    sy,
+                    panel.w - px(48.0, s),
+                    px(24.0, s),
+                ),
             ));
-            sy += px(25.0, s);
+            sy += px(28.0, s);
         }
-        let ok = Rect::new(panel.right() - px(174.0, s), panel.bottom() - px(40.0, s), px(76.0, s), px(28.0, s));
-        let cancel = Rect::new(panel.right() - px(92.0, s), panel.bottom() - px(40.0, s), px(74.0, s), px(28.0, s));
+        let (ok, cancel) = modal_buttons(panel);
         TagEditLayout {
             panel,
             input,
@@ -770,25 +795,31 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
 }
 
 fn compute_player(app: &super::App, s: f32, w: f32, h: f32) -> PlayerLayout {
-    let pad = px(20.0, s);
-    let top = px(14.0, s);
-    let back = Rect::new(pad, top, px(40.0, s), px(30.0, s));
-    let icon_btn = px(34.0, s);
-    let icon_gap = px(6.0, s);
-    let delete = Rect::new(w - pad - icon_btn, top, icon_btn, px(30.0, s));
-    let fullscreen = Rect::new(delete.x - icon_gap - icon_btn, top, icon_btn, px(30.0, s));
-    let folder = Rect::new(fullscreen.x - icon_gap - icon_btn, top, icon_btn, px(30.0, s));
-    let star = Rect::new(folder.x - icon_gap - icon_btn, top, icon_btn, px(30.0, s));
-    let edit = Rect::new(star.x - icon_gap - icon_btn, top, icon_btn, px(30.0, s));
-    let title = Rect::new(back.right() + px(12.0, s), top, (edit.x - px(10.0, s) - (back.right() + px(12.0, s))).max(10.0), px(30.0, s));
+    let pad = px(SPACE_5, s);
+    let top = px(SPACE_4, s);
+    let top_h = px(32.0, s);
+    let back = Rect::new(pad, top, px(40.0, s), top_h);
+    let icon_btn = px(32.0, s);
+    let icon_gap = px(SPACE_2, s);
+    let delete = Rect::new(w - pad - icon_btn, top, icon_btn, top_h);
+    let fullscreen = Rect::new(delete.x - icon_gap - icon_btn, top, icon_btn, top_h);
+    let folder = Rect::new(fullscreen.x - icon_gap - icon_btn, top, icon_btn, top_h);
+    let star = Rect::new(folder.x - icon_gap - icon_btn, top, icon_btn, top_h);
+    let edit = Rect::new(star.x - icon_gap - icon_btn, top, icon_btn, top_h);
+    let title = Rect::new(
+        back.right() + px(SPACE_3, s),
+        top,
+        (edit.x - px(SPACE_3, s) - (back.right() + px(SPACE_3, s))).max(10.0),
+        top_h,
+    );
 
-    let ctrl_h = px(38.0, s);
+    let ctrl_h = px(40.0, s);
     let ctrl_y = h - pad - ctrl_h;
     let play = Rect::new(pad, ctrl_y, px(56.0, s), ctrl_h);
-    let minus5 = Rect::new(play.right() + px(8.0, s), ctrl_y, px(52.0, s), ctrl_h);
-    let plus5 = Rect::new(minus5.right() + px(6.0, s), ctrl_y, px(52.0, s), ctrl_h);
+    let minus5 = Rect::new(play.right() + px(SPACE_2, s), ctrl_y, px(52.0, s), ctrl_h);
+    let plus5 = Rect::new(minus5.right() + px(SPACE_2, s), ctrl_y, px(52.0, s), ctrl_h);
     let mute = Rect::new(w - pad - px(56.0, s), ctrl_y, px(56.0, s), ctrl_h);
-    let time = Rect::new(mute.x - px(8.0, s) - px(112.0, s), ctrl_y, px(112.0, s), ctrl_h);
+    let time = Rect::new(mute.x - px(SPACE_2, s) - px(112.0, s), ctrl_y, px(112.0, s), ctrl_h);
     let show_track = app.photo.is_none()
         && app
             .player
@@ -797,28 +828,33 @@ fn compute_player(app: &super::App, s: f32, w: f32, h: f32) -> PlayerLayout {
             .unwrap_or(false);
     let track_w = px(150.0, s);
     let audio_track = if show_track {
-        Rect::new(time.x - px(8.0, s) - track_w, ctrl_y, track_w, ctrl_h)
+        Rect::new(time.x - px(SPACE_2, s) - track_w, ctrl_y, track_w, ctrl_h)
     } else {
         Rect::new(time.x, ctrl_y, 0.0, 0.0)
     };
     let tl_right = if show_track { audio_track.x } else { time.x };
     let timeline = Rect::new(
-        plus5.right() + px(10.0, s),
+        plus5.right() + px(SPACE_3, s),
         ctrl_y,
-        (tl_right - px(8.0, s) - (plus5.right() + px(10.0, s))).max(px(20.0, s)),
+        (tl_right - px(SPACE_3, s) - (plus5.right() + px(SPACE_3, s))).max(px(20.0, s)),
         ctrl_h,
     );
-    let tags = Rect::new(pad, top + px(34.0, s), (w - 2.0 * pad).max(10.0), px(22.0, s));
+    let tags = Rect::new(pad, top + px(40.0, s), (w - 2.0 * pad).max(10.0), px(22.0, s));
     let video = Rect::new(
         pad,
-        tags.bottom() + px(6.0, s),
+        tags.bottom() + px(SPACE_2, s),
         (w - 2.0 * pad).max(10.0),
-        (ctrl_y - px(12.0, s) - (tags.bottom() + px(6.0, s))).max(10.0),
+        (ctrl_y - px(SPACE_4, s) - (tags.bottom() + px(SPACE_2, s))).max(10.0),
     );
     let nav_w = px(64.0, s);
-    let nav_gap = px(10.0, s);
+    let nav_gap = px(SPACE_2, s);
     let prev = Rect::new((w * 0.5 - nav_gap - nav_w).max(pad), ctrl_y, nav_w, ctrl_h);
-    let next = Rect::new((w * 0.5 + nav_gap).min(w - pad - nav_w).max(prev.right() + nav_gap), ctrl_y, nav_w, ctrl_h);
+    let next = Rect::new(
+        (w * 0.5 + nav_gap).min(w - pad - nav_w).max(prev.right() + nav_gap),
+        ctrl_y,
+        nav_w,
+        ctrl_h,
+    );
     let photo_info = Rect::new(pad, ctrl_y, px(180.0, s), ctrl_h);
     PlayerLayout {
         back,
@@ -844,28 +880,33 @@ fn compute_player(app: &super::App, s: f32, w: f32, h: f32) -> PlayerLayout {
 }
 
 fn compute_editor(s: f32, w: f32, h: f32) -> EditorLayout {
-    let pad = px(20.0, s);
-    let top = px(14.0, s);
-    let back = Rect::new(pad, top, px(40.0, s), px(30.0, s));
-    let save = Rect::new(w - pad - px(110.0, s), top, px(110.0, s), px(30.0, s));
+    let pad = px(SPACE_5, s);
+    let top = px(SPACE_4, s);
+    let top_h = px(32.0, s);
+    let row_h = px(32.0, s);
+    let back = Rect::new(pad, top, px(40.0, s), top_h);
+    let save = Rect::new(w - pad - px(112.0, s), top, px(112.0, s), top_h);
     let title = Rect::new(
-        back.right() + px(12.0, s),
+        back.right() + px(SPACE_3, s),
         top,
-        (save.x - px(10.0, s) - (back.right() + px(12.0, s))).max(10.0),
-        px(30.0, s),
+        (save.x - px(SPACE_3, s) - (back.right() + px(SPACE_3, s))).max(10.0),
+        top_h,
     );
-    let status = Rect::new(pad, h - pad - px(24.0, s), w - 2.0 * pad, px(20.0, s));
-    let info = Rect::new(pad, h - pad - px(48.0, s), w - 2.0 * pad, px(20.0, s));
-    let row_play_y = h - pad - px(88.0, s);
-    let play = Rect::new(pad, row_play_y, px(44.0, s), px(30.0, s));
+    let hint = Rect::new(pad, top + top_h + px(SPACE_2, s), w - 2.0 * pad, px(22.0, s));
+
+    // Bottom rows, aligned to one 8 px rhythm from the bottom edge.
+    let status = Rect::new(pad, h - pad - px(20.0, s), w - 2.0 * pad, px(20.0, s));
+    let info = Rect::new(pad, status.y - px(SPACE_1 + 20.0, s), w - 2.0 * pad, px(20.0, s));
+    let row_play_y = info.y - px(SPACE_3 + 32.0, s);
+    let play = Rect::new(pad, row_play_y, px(44.0, s), row_h);
     let mut speed_btns = Vec::new();
-    let mut sx = play.right() + px(12.0, s);
+    let mut sx = play.right() + px(SPACE_3, s);
     for sp in [crate::editor::Speed::Normal, crate::editor::Speed::Half, crate::editor::Speed::Quarter] {
-        let r = Rect::new(sx, row_play_y, px(62.0, s), px(30.0, s));
+        let r = Rect::new(sx, row_play_y, px(62.0, s), row_h);
         speed_btns.push((sp, r));
         sx += px(68.0, s);
     }
-    let row_stick_y = h - pad - px(130.0, s);
+    let row_stick_y = row_play_y - px(SPACE_2 + 32.0, s);
     let mut sticker_btns = Vec::new();
     let mut sx = pad + px(64.0, s);
     for st in [
@@ -875,39 +916,38 @@ fn compute_editor(s: f32, w: f32, h: f32) -> EditorLayout {
         crate::editor::Sticker::Cross,
         crate::editor::Sticker::Star,
     ] {
-        let r = Rect::new(sx, row_stick_y, px(64.0, s), px(28.0, s));
+        let r = Rect::new(sx, row_stick_y, px(64.0, s), row_h);
         sticker_btns.push((st, r));
-        sx += px(70.0, s);
+        sx += px(68.0, s);
     }
-    let row_text_y = h - pad - px(170.0, s);
-    let text_field = Rect::new(pad + px(44.0, s), row_text_y, px(180.0, s), px(28.0, s));
-    let text_clear = Rect::new(text_field.right() + px(6.0, s), row_text_y, px(48.0, s), px(28.0, s));
+    let row_text_y = row_stick_y - px(SPACE_2 + 32.0, s);
+    let text_field = Rect::new(pad + px(48.0, s), row_text_y, px(180.0, s), row_h);
+    let text_clear = Rect::new(text_field.right() + px(SPACE_2, s), row_text_y, px(52.0, s), row_h);
     let mut size_btns = Vec::new();
-    let mut bx = text_clear.right() + px(14.0, s);
+    let mut bx = text_clear.right() + px(SPACE_3, s);
     for sz in [
         crate::editor::TextSize::Small,
         crate::editor::TextSize::Medium,
         crate::editor::TextSize::Large,
     ] {
-        let r = Rect::new(bx, row_text_y, px(62.0, s), px(28.0, s));
+        let r = Rect::new(bx, row_text_y, px(62.0, s), row_h);
         size_btns.push((sz, r));
         bx += px(68.0, s);
     }
     let mut color_btns = Vec::new();
-    bx += px(8.0, s);
+    bx += px(SPACE_1, s);
     for c in [crate::editor::TextColor::White, crate::editor::TextColor::Black] {
-        let r = Rect::new(bx, row_text_y, px(62.0, s), px(28.0, s));
+        let r = Rect::new(bx, row_text_y, px(62.0, s), row_h);
         color_btns.push((c, r));
         bx += px(68.0, s);
     }
-    let timeline = Rect::new(pad, h - pad - px(224.0, s), w - 2.0 * pad, px(30.0, s));
+    let timeline = Rect::new(pad, row_text_y - px(20.0 + 30.0, s), w - 2.0 * pad, px(30.0, s));
     let video = Rect::new(
         pad,
-        px(82.0, s),
+        hint.bottom() + px(SPACE_2, s),
         (w - 2.0 * pad).max(10.0),
-        (timeline.y - px(12.0, s) - px(82.0, s)).max(10.0),
+        (timeline.y - px(SPACE_4, s) - (hint.bottom() + px(SPACE_2, s))).max(10.0),
     );
-    let hint = Rect::new(pad, px(50.0, s), w - 2.0 * pad, px(22.0, s));
     EditorLayout {
         back,
         title,
@@ -928,15 +968,15 @@ fn compute_editor(s: f32, w: f32, h: f32) -> EditorLayout {
 }
 
 fn compute_settings(app: &super::App, s: f32, w: f32, h: f32) -> SettingsLayout {
-    let side_w = px(190.0, s);
+    let side_w = px(192.0, s);
     let sidebar = Rect::new(0.0, 0.0, side_w, h);
-    let logo = Rect::new(px(16.0, s), px(12.0, s), side_w - px(32.0, s), px(32.0, s));
-    let back = Rect::new(px(10.0, s), px(48.0, s), side_w - px(20.0, s), px(28.0, s));
-    let search = Rect::new(px(10.0, s), px(84.0, s), side_w - px(20.0, s), px(30.0, s));
-    let version = Rect::new(px(18.0, s), h - px(30.0, s), side_w - px(36.0, s), px(22.0, s));
+    let logo = Rect::new(px(SPACE_4, s), px(SPACE_3, s), side_w - px(32.0, s), px(32.0, s));
+    let back = Rect::new(px(SPACE_2, s), px(48.0, s), side_w - px(16.0, s), px(32.0, s));
+    let search = Rect::new(px(SPACE_2, s), px(88.0, s), side_w - px(16.0, s), px(32.0, s));
+    let version = Rect::new(px(SPACE_4, s), h - px(32.0, s), side_w - px(32.0, s), px(22.0, s));
     let query = app.settings_search.trim().to_lowercase();
     let mut nav_groups: Vec<(String, Rect, Vec<(Section, Rect)>)> = Vec::new();
-    let mut nav_y = px(120.0, s);
+    let mut nav_y = px(128.0, s);
     for (group, sections) in SETTINGS_GROUPS {
         let visible: Vec<Section> = sections
             .iter()
@@ -948,29 +988,28 @@ fn compute_settings(app: &super::App, s: f32, w: f32, h: f32) -> SettingsLayout 
         if visible.is_empty() {
             continue;
         }
-        let header = Rect::new(px(18.0, s), nav_y, side_w - px(36.0, s), px(16.0, s));
-        nav_y += px(17.0, s);
+        let header = Rect::new(px(SPACE_4, s), nav_y, side_w - px(32.0, s), px(16.0, s));
+        nav_y += px(20.0, s);
         let mut rows = Vec::new();
         for sec in visible {
             rows.push((
                 sec,
-                Rect::new(px(10.0, s), nav_y, side_w - px(20.0, s), px(24.0, s)),
+                Rect::new(px(SPACE_2, s), nav_y, side_w - px(16.0, s), px(28.0, s)),
             ));
-            nav_y += px(26.0, s);
+            nav_y += px(32.0, s);
         }
         nav_groups.push((group.to_string(), header, rows));
-        nav_y += px(6.0, s);
+        nav_y += px(SPACE_2, s);
     }
-    let cx = side_w + px(24.0, s);
-    let cw = (w - cx - px(24.0, s)).max(px(240.0, s));
-    let content = Rect::new(cx, px(16.0, s), cw, h - px(32.0, s));
-    let top = content.y + px(44.0, s); // below the page heading
+    let cx = side_w + px(SPACE_5, s);
+    let cw = (w - cx - px(SPACE_5, s)).max(px(240.0, s));
+    let content = Rect::new(cx, px(SPACE_4, s), cw, h - px(SPACE_6, s));
+    let top = content.y + px(48.0, s); // below the page heading
     let mut b = Builder::new(app, s, content.x, content.w, top);
-    b.section_start();
     build_section(&mut b, app);
     let total_h = b.y - top;
-    let view_h = (h - px(28.0, s) - top).max(px(40.0, s));
-    let max_scroll = (total_h - view_h + px(16.0, s)).max(0.0);
+    let view_h = (h - px(SPACE_5, s) - top).max(px(40.0, s));
+    let max_scroll = (total_h - view_h + px(SPACE_4, s)).max(0.0);
     let idx = app.settings_section.index();
     let scroll = app.settings_scroll[idx].clamp(0.0, max_scroll);
     let mut widgets = b.widgets;
@@ -979,8 +1018,8 @@ fn compute_settings(app: &super::App, s: f32, w: f32, h: f32) -> SettingsLayout 
     }
     let area = Rect::new(cx, top, cw, view_h);
     let scrollbar = if max_scroll > 0.5 {
-        let track = Rect::new(w - px(10.0, s), area.y, px(3.0, s), area.h);
-        let thumb_h = ((area.h / (total_h + px(16.0, s))) * track.h)
+        let track = Rect::new(w - px(12.0, s), area.y, px(4.0, s), area.h);
+        let thumb_h = ((area.h / (total_h + px(SPACE_4, s))) * track.h)
             .max(px(24.0, s))
             .min(track.h);
         let thumb_y = track.y + (scroll / max_scroll) * (track.h - thumb_h);
@@ -999,7 +1038,6 @@ fn compute_settings(app: &super::App, s: f32, w: f32, h: f32) -> SettingsLayout 
         widgets,
         max_scroll,
         scrollbar,
-        scroll,
     }
 }
 
@@ -1051,25 +1089,42 @@ impl<'a> Builder<'a> {
         self.y += px(h, self.s);
     }
 
+    /// Estimated line count for a wrapped text block at a given font size.
+    fn line_count(&self, text: &str, size: f32) -> f32 {
+        let cpl = (self.w / (size * 0.52 * self.s)).max(8.0);
+        text.split('\n')
+            .map(|p| ((p.chars().count() as f32) / cpl).ceil().max(1.0))
+            .sum()
+    }
+
+    fn wrapped_height(&self, text: &str, size: f32, line: f32) -> f32 {
+        (self.line_count(text, size) * line + 4.0).max(line + 2.0)
+    }
+
     fn sub(&mut self, t: &str, hint: &str) {
-        self.gap(6.0);
-        self.push(WKind::Sub, t, "", "", None, 26.0);
+        if !self.widgets.is_empty() {
+            self.gap(16.0);
+        }
+        self.push(WKind::Sub, t, "", "", None, 24.0);
         if !hint.is_empty() {
-            self.push(WKind::Text, hint, "", "", None, 20.0);
+            let h = self.wrapped_height(hint, 11.0, 16.0);
+            self.push(WKind::Text, hint, "", "", None, h);
         }
     }
 
     fn text(&mut self, t: &str) {
-        self.push(WKind::Text, t, "", "", None, 22.0);
+        let h = self.wrapped_height(t, 11.0, 17.0);
+        self.push(WKind::Text, t, "", "", None, h);
     }
 
     fn dim_text(&mut self, t: &str) {
-        self.push(WKind::DimText, t, "", "", None, 18.0);
+        let h = self.wrapped_height(t, 11.0, 16.0);
+        self.push(WKind::DimText, t, "", "", None, h);
     }
 
     fn divider(&mut self) {
-        self.gap(6.0);
-        self.push(WKind::Divider, "", "", "", None, 14.0);
+        self.gap(16.0);
+        self.push(WKind::Divider, "", "", "", None, 1.0);
     }
 
     fn toggle(&mut self, label: &str, on: bool, act: Act) {
@@ -1145,7 +1200,7 @@ impl<'a> Builder<'a> {
     }
 
     fn dropdown(&mut self, label: &str, value: &str, act: Act) {
-        self.push(WKind::Dropdown, label, value, "", Some(act), 42.0);
+        self.push(WKind::Dropdown, label, value, "", Some(act), 40.0);
     }
 
     fn slider(&mut self, label: &str, value: &str, frac: f32, enabled: bool, id: SliderId) {
@@ -1157,7 +1212,7 @@ impl<'a> Builder<'a> {
             Some(Act::Slider(id)),
             50.0,
         );
-        self.gap(2.0);
+        self.gap(4.0);
     }
 
     fn hotkey(&mut self, label: &str, key: &str, capturing: bool, target: HotkeyTarget) {
@@ -1172,7 +1227,7 @@ impl<'a> Builder<'a> {
             "",
             "",
             Some(Act::Hotkey(target)),
-            42.0,
+            40.0,
         );
     }
 
@@ -1181,7 +1236,7 @@ impl<'a> Builder<'a> {
     }
 
     fn meter(&mut self, label: &str, level: f32) {
-        self.push(WKind::Meter { level }, label, "", "", None, 30.0);
+        self.push(WKind::Meter { level }, label, "", "", None, 32.0);
     }
 
     fn audio_row(&mut self, label: &str, key: &str, checked: bool, frac: f32, icon: AudioIcon) {
@@ -1200,7 +1255,6 @@ impl<'a> Builder<'a> {
         });
     }
 
-    fn section_start(&mut self) {}
 }
 
 /// Shortens a long path for the game list, keeping the end of the path.
@@ -1282,7 +1336,7 @@ fn build_library(b: &mut Builder, app: &super::App) {
     if let Some(msg) = &app.notice {
         b.text(msg);
     }
-    b.gap(20.0);
+    b.gap(24.0);
 }
 
 fn build_capture_hotkeys(b: &mut Builder, app: &super::App) {
@@ -1341,7 +1395,7 @@ fn build_capture_hotkeys(b: &mut Builder, app: &super::App) {
         app.hotkey_target == Some(HotkeyTarget::Screenshot),
         HotkeyTarget::Screenshot,
     );
-    b.gap(20.0);
+    b.gap(24.0);
 }
 
 fn build_recorder_settings(b: &mut Builder, app: &super::App) {
@@ -1376,7 +1430,7 @@ fn build_recorder_settings(b: &mut Builder, app: &super::App) {
         );
     }
 
-    b.gap(20.0);
+    b.gap(24.0);
 }
 
 fn build_quality(b: &mut Builder, app: &super::App) {
@@ -1488,7 +1542,7 @@ fn build_quality(b: &mut Builder, app: &super::App) {
         true,
         SliderId::AudioBitrate,
     );
-    b.gap(20.0);
+    b.gap(24.0);
 }
 
 fn build_audio(b: &mut Builder, app: &super::App) {
@@ -1564,6 +1618,9 @@ fn build_audio(b: &mut Builder, app: &super::App) {
     b.divider();
     b.sub("Microphone", "Input device and live test");
     b.dropdown("Microphone device", &app.microphone_label(), Act::Popup(PopupKind::Microphone));
+    if app.microphone_label() == "No microphone found" {
+        b.dim_text("No microphone found. Connect a microphone in Windows and reopen Settings.");
+    }
     let test_on = app.mic_test;
     b.toggle("Mic test (live level)", test_on, Act::SetKey("mic_test", None));
     if test_on {
@@ -1625,7 +1682,7 @@ fn build_audio(b: &mut Builder, app: &super::App) {
         b.dim_text("Install a speech pack in Windows Settings → Language → Speech.");
     }
 
-    b.gap(20.0);
+    b.gap(24.0);
 }
 
 fn build_video_overlays(b: &mut Builder, app: &super::App) {
@@ -1708,7 +1765,7 @@ fn build_video_overlays(b: &mut Builder, app: &super::App) {
     b.toggle("Mouse clicks", c.input_mouse, Act::SetKey("input_mouse", None));
     b.dim_text("Shows up to 3 recent keys or clicks for about 1 s, then fades out. Nothing is stored or sent.");
 
-    b.gap(20.0);
+    b.gap(24.0);
 }
 
 fn build_screen_recording(b: &mut Builder, app: &super::App) {
@@ -1735,7 +1792,7 @@ fn build_screen_recording(b: &mut Builder, app: &super::App) {
         &c.aspect_ratio,
         "aspect_ratio",
     );
-    b.gap(20.0);
+    b.gap(24.0);
 }
 
 fn build_custom_games(b: &mut Builder, app: &super::App) {
@@ -1775,7 +1832,7 @@ fn build_custom_games(b: &mut Builder, app: &super::App) {
     if let Some(msg) = &app.notice {
         b.text(msg);
     }
-    b.gap(20.0);
+    b.gap(24.0);
 }
 
 fn build_storage(b: &mut Builder, app: &super::App) {
@@ -1832,13 +1889,13 @@ fn build_storage(b: &mut Builder, app: &super::App) {
         Act::SetKey("use_recycle_bin", None),
     );
     b.text("When on, Delete moves files to the Windows recycle bin.");
-    b.gap(20.0);
+    b.gap(24.0);
 }
 
 fn build_video_editor(b: &mut Builder, _app: &super::App) {
     b.sub("Video Editor", "");
     b.dim_text("The video editor has no separate settings. Trim, text, stickers and playback speed are in the clip editor.");
-    b.gap(20.0);
+    b.gap(24.0);
 }
 
 fn build_sound_alerts(b: &mut Builder, app: &super::App) {
@@ -1846,7 +1903,7 @@ fn build_sound_alerts(b: &mut Builder, app: &super::App) {
     b.sub("Sound Alerts", "Short quiet sound on clip, bookmark and screenshot");
     b.toggle("Sound alerts", c.sound_alerts, Act::SetKey("sound_alerts", None));
     b.dim_text("Volume and on/off for saintclip sounds in the clip are in Settings → Audio.");
-    b.gap(20.0);
+    b.gap(24.0);
 }
 
 fn build_overlay(b: &mut Builder, app: &super::App) {
@@ -1865,7 +1922,7 @@ fn build_overlay(b: &mut Builder, app: &super::App) {
         pos,
         "toast_pos",
     );
-    b.gap(20.0);
+    b.gap(24.0);
 }
 
 fn build_general(b: &mut Builder, app: &super::App) {
@@ -1880,7 +1937,15 @@ fn build_general(b: &mut Builder, app: &super::App) {
     } else {
         b.toggle_disabled("Show what I'm doing on Discord");
     }
-    b.text(&app.discord_status());
+    let discord_status = app.discord_status();
+    b.text(&discord_status);
+    if !crate::discord::app_id_configured() {
+        b.dim_text("Discord presence is not set up in this build.");
+    } else if !c.discord_presence {
+        b.dim_text("Discord presence is off. Turn it on to show your game in Discord.");
+    } else if discord_status != "Discord: connected" {
+        b.dim_text("Discord is not connected. Start Discord to show your activity.");
+    }
 
     b.sub("Settings backup", "Save all settings to a file, or load them from one");
     b.text("The file contains profiles, hotkeys, paths, audio and every other setting.");
@@ -1901,7 +1966,7 @@ fn build_general(b: &mut Builder, app: &super::App) {
         c.start_minimized,
         Act::SetKey("start_minimized", None),
     );
-    b.gap(20.0);
+    b.gap(24.0);
 }
 
 fn build_advanced(b: &mut Builder, app: &super::App) {
@@ -1923,7 +1988,7 @@ fn build_advanced(b: &mut Builder, app: &super::App) {
     }
     b.button("Open logs folder", false, Act::Button("open_logs"));
     b.button("Copy log", false, Act::Button("copy_log"));
-    b.gap(20.0);
+    b.gap(24.0);
 }
 
 fn build_updates(b: &mut Builder, app: &super::App) {
@@ -1948,7 +2013,7 @@ fn build_updates(b: &mut Builder, app: &super::App) {
         b.button("Install update", true, Act::Button("install_update"));
     }
     b.text("Updates are installed only when idle (no long recording, player closed).");
-    b.gap(20.0);
+    b.gap(24.0);
 }
 
 fn build_help_feedback(b: &mut Builder, _app: &super::App) {
@@ -1956,7 +2021,7 @@ fn build_help_feedback(b: &mut Builder, _app: &super::App) {
     b.button("Report a bug", false, Act::Button("report_bug"));
     b.button("Open logs", false, Act::Button("open_logs"));
     b.text("Report a bug opens an email to renderdrx@gmail.com.");
-    b.gap(20.0);
+    b.gap(24.0);
 }
 
 pub fn frac_u32(v: u32, min: u32, max: u32) -> f32 {
@@ -1978,15 +2043,4 @@ pub fn slider_fraction(rect: Rect, scale: f32, mx: f32) -> f32 {
 pub fn slider_knob_x(rect: Rect, scale: f32, frac: f32) -> f32 {
     let inset = 8.0 * scale;
     rect.x + inset + frac.clamp(0.0, 1.0) * (rect.w - 2.0 * inset).max(1.0)
-}
-
- /// Default settings hint text (kept small for callers that show config summaries).
-#[allow(dead_code)]
-pub fn config_summary(cfg: &Config) -> String {
-    format!(
-        "{}, {} fps, {}",
-        if cfg.resolution == "source" { "Source".to_string() } else { cfg.resolution.clone() },
-        cfg.fps,
-        cfg.encoder
-    )
 }
