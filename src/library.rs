@@ -29,6 +29,8 @@ pub struct ClipMeta {
     pub size_bytes: u64,
     /// True when the saved clip has no audible signal (silent AAC track).
     pub no_audio: bool,
+    /// Shared id of multi-part long recording segments (empty for old entries).
+    pub session_id: String,
 }
 
 impl Default for ClipMeta {
@@ -40,6 +42,7 @@ impl Default for ClipMeta {
             tags: Vec::new(),
             size_bytes: 0,
             no_audio: false,
+            session_id: String::new(),
         }
     }
 }
@@ -60,6 +63,30 @@ impl Default for Library {
             clips: Vec::new(),
         }
     }
+}
+
+/// Groups indices that share a non-empty session id. Only groups with at
+/// least two parts are returned; single entries and old clips without an id
+/// stay separate cards.
+pub fn session_group_indices(session_ids: &[String]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (i, raw) in session_ids.iter().enumerate() {
+        let id = raw.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let key = id.to_lowercase();
+        if let Some((_, list)) = groups.iter_mut().find(|(k, _)| *k == key) {
+            list.push(i);
+        } else {
+            groups.push((key, vec![i]));
+        }
+    }
+    groups
+        .into_iter()
+        .filter(|(_, list)| list.len() >= 2)
+        .map(|(_, list)| list)
+        .collect()
 }
 
 /// Key for matching file paths on Windows (case-insensitive).
@@ -291,6 +318,7 @@ impl Library {
             }
             c.albums = c_albums;
             c.tags = clean_tag_list(&c.tags);
+            c.session_id = c.session_id.trim().to_string();
             // Album assignments also define the album (after manual edits).
             for a in &c.albums {
                 if !albums.iter().any(|x| same_name(x, a)) {
@@ -300,6 +328,9 @@ impl Library {
             if let Some(existing) = clips.iter_mut().find(|x| path_key_str(&x.path) == path_key_str(&c.path)) {
                 existing.imported |= c.imported;
                 existing.size_bytes = existing.size_bytes.max(c.size_bytes);
+                if existing.session_id.is_empty() {
+                    existing.session_id = c.session_id;
+                }
                 for a in c.albums {
                     if !existing.albums.iter().any(|x| same_name(x, &a)) {
                         existing.albums.push(a);
@@ -445,6 +476,31 @@ impl Library {
             tags: clean_tags,
             size_bytes,
             no_audio: false,
+            session_id: String::new(),
+        });
+    }
+
+    /// Shared session id of a clip, or empty when it is a normal single clip.
+    pub fn session_id(&self, path: &Path) -> String {
+        self.clip(path).map(|c| c.session_id.clone()).unwrap_or_default()
+    }
+
+    /// Stores a session id for a saved long recording segment.
+    pub fn set_session_id(&mut self, path: &Path, session_id: &str) {
+        let id = session_id.trim();
+        if id.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.clip_mut(path) {
+            if existing.session_id.is_empty() {
+                existing.session_id = id.to_string();
+            }
+            return;
+        }
+        self.clips.push(ClipMeta {
+            path: path.to_string_lossy().into_owned(),
+            session_id: id.to_string(),
+            ..ClipMeta::default()
         });
     }
 
@@ -1099,5 +1155,24 @@ mod tests {
             medal_dir_for(Path::new(r"C:\Users\u")),
             PathBuf::from(r"C:\Users\u\Videos\Medal")
         );
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn session_groups_only_shared_nonempty_ids() {
+        let ids = vec![
+            "s1".to_string(),
+            "".to_string(),
+            "S1".to_string(),
+            "s2".to_string(),
+            "s3".to_string(),
+            "s3".to_string(),
+        ];
+        let groups = session_group_indices(&ids);
+        assert_eq!(groups, vec![vec![0, 2], vec![4, 5]]);
     }
 }

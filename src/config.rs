@@ -217,6 +217,8 @@ pub struct Config {
     pub clip_seconds: u32,
     /// Zielordner. Leer = `%USERPROFILE%\Videos\saintclip`.
     pub save_dir: String,
+    /// Overwatched library folders (one level, default `Videos\saintclip`).
+    pub watch_dirs: Vec<String>,
     /// Mikrofon: "off" = aus, "default" = Windows-Standardgeraet (Standard),
     /// sonst der Anzeigename des Aufnahmegeraets. Leer wird beim Laden zu "default".
     pub microphone: String,
@@ -329,6 +331,7 @@ impl Default for Config {
         Self {
             clip_seconds: DEFAULT_CLIP_SECONDS,
             save_dir: String::new(),
+            watch_dirs: vec![Self::default_save_dir().to_string_lossy().into_owned()],
             microphone: "default".to_string(),
             encoder: "auto".to_string(),
             quality: "medium".to_string(),
@@ -460,6 +463,16 @@ impl Config {
     /// Setzt Werte in gueltige Bereiche und normalisiert Textfelder.
     pub fn sanitize(&mut self) {
         self.clip_seconds = self.clip_seconds.clamp(MIN_CLIP_SECONDS, MAX_CLIP_SECONDS);
+        self.save_dir = self.save_dir.trim().to_string();
+        let default_dir = Self::default_save_dir().to_string_lossy().into_owned();
+        // Old configs had only `save_dir`: use it as the watched folder list.
+        if self.watch_dirs.is_empty() && !self.save_dir.is_empty() {
+            self.watch_dirs.push(self.save_dir.clone());
+        }
+        self.watch_dirs = normalize_watch_dirs(&self.watch_dirs, &default_dir);
+        if !self.save_dir.is_empty() && !self.watch_dirs.iter().any(|d| same_dir(d, &self.save_dir)) {
+            self.watch_dirs.push(self.save_dir.clone());
+        }
         self.fps = self.fps.clamp(MIN_FPS, MAX_FPS);
         for p in self.profiles.all_mut() {
             p.sanitize();
@@ -714,16 +727,60 @@ impl Config {
         }
     }
 
+    /// Standard folder `%USERPROFILE%\Videos\saintclip`.
+    pub fn default_save_dir() -> PathBuf {
+        let home = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        home.join("Videos").join(APP_NAME)
+    }
+
     /// Capture folder with environment variables resolved.
     pub fn resolved_save_dir(&self) -> PathBuf {
         if self.save_dir.trim().is_empty() {
-            let home = std::env::var_os("USERPROFILE")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("."));
-            home.join("Videos").join(APP_NAME)
+            Self::default_save_dir()
         } else {
             PathBuf::from(expand_env_vars(self.save_dir.trim()))
         }
+    }
+
+    /// Watched folder list with environment variables resolved.
+    pub fn resolved_watch_dirs(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = self
+            .watch_dirs
+            .iter()
+            .map(|d| PathBuf::from(expand_env_vars(d.trim())))
+            .filter(|d| !d.as_os_str().is_empty())
+            .collect();
+        if out.is_empty() {
+            out.push(self.resolved_save_dir());
+        }
+        out
+    }
+
+    /// Resolves the save folder. A missing or unwritable target falls back to
+    /// the default folder; the returned message explains the fallback.
+    pub fn resolve_target_dir(&self) -> (PathBuf, Option<String>) {
+        let desired = self.resolved_save_dir();
+        let default = Self::default_save_dir();
+        if let Err(e) = ensure_writable_dir(&desired, false) {
+            if same_dir_path(&desired, &default) {
+                return (default, Some(format!("Cannot write to {}: {e}", desired.display())));
+            }
+            let note = format!(
+                "Cannot save to {}: {e}. Using the default folder {}.",
+                desired.display(),
+                default.display()
+            );
+            if let Err(e2) = ensure_writable_dir(&default, true) {
+                return (
+                    default,
+                    Some(format!("{note} Default folder is not writable either: {e2}")),
+                );
+            }
+            return (default, Some(note));
+        }
+        (desired, None)
     }
 
     pub fn frame_duration_100ns(&self) -> i64 {
@@ -874,6 +931,69 @@ pub fn hotkey_label(key: &str) -> String {
         "Not set".to_string()
     } else {
         key.to_string()
+    }
+}
+
+fn same_dir(a: &str, b: &str) -> bool {
+    let clean = |s: &str| {
+        expand_env_vars(s.trim())
+            .trim_end_matches(['\\', '/'])
+            .to_lowercase()
+    };
+    clean(a) == clean(b)
+}
+
+fn same_dir_path(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().trim_end_matches(['\\', '/']).eq_ignore_ascii_case(
+        b.to_string_lossy().trim_end_matches(['\\', '/']),
+    )
+}
+
+/// Trims, expands `%VAR%`, removes duplicates (case-insensitive) and makes
+/// sure the list is never empty. Pure helper, unit-tested.
+pub fn normalize_watch_dirs(raw: &[String], default_dir: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in raw {
+        let expanded = expand_env_vars(item.trim());
+        let trimmed = expanded.trim().trim_end_matches(['\\', '/']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let clean = if trimmed.len() == 2 && trimmed.ends_with(':') {
+            format!("{trimmed}\\ ")
+                .trim_end()
+                .to_string()
+        } else {
+            trimmed.to_string()
+        };
+        if !out.iter().any(|d| d.eq_ignore_ascii_case(&clean)) {
+            out.push(clean);
+        }
+    }
+    if out.is_empty() {
+        let d = default_dir.trim().trim_end_matches(['\\', '/']);
+        if !d.is_empty() {
+            out.push(d.to_string());
+        }
+    }
+    out
+}
+
+/// Checks that `dir` is an existing folder and writable (with a tiny probe
+/// file when `create` is false, creating it when `create` is true).
+fn ensure_writable_dir(dir: &Path, create: bool) -> std::result::Result<(), String> {
+    if create {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    } else if !dir.is_dir() {
+        return Err("folder does not exist".to_string());
+    }
+    let probe = dir.join(format!(".saintclip_write_test_{}.tmp", std::process::id()));
+    match fs::write(&probe, b"x") {
+        Ok(()) => {
+            let _ = fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -1420,5 +1540,35 @@ mod tests {
         short.clip_seconds = 30;
         short.extra_hotkeys = vec![ExtraHotkey { key: "F10".into(), seconds: 999 }];
         assert_eq!(short.max_clip_seconds(), 120);
+    }
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+
+    #[test]
+    fn watch_dirs_normalize_dedupe_and_default() {
+        let default = "C:\\Users\\me\\Videos\\saintclip";
+        let raw = vec![
+            "  C:\\Clips  ".to_string(),
+            "c:\\clips\\".to_string(),
+            "   ".to_string(),
+            "D:\\More\\".to_string(),
+        ];
+        let out = normalize_watch_dirs(&raw, default);
+        assert_eq!(out, vec!["C:\\Clips", "D:\\More"]);
+        let empty = normalize_watch_dirs(&[], default);
+        assert_eq!(empty, vec![default]);
+    }
+
+    #[test]
+    fn old_config_with_single_folder_loads() {
+        let path = std::env::temp_dir().join(format!("saintclip_old_cfg_{}.json", std::process::id()));
+        fs::write(&path, r#"{"save_dir":"C:\\OldClips"}"#).unwrap();
+        let cfg = Config::load_from(&path).unwrap();
+        assert_eq!(cfg.save_dir, "C:\\OldClips");
+        assert!(cfg.watch_dirs.iter().any(|d| d.eq_ignore_ascii_case("C:\\OldClips")));
+        let _ = fs::remove_file(&path);
     }
 }

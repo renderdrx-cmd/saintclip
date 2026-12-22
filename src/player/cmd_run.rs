@@ -59,7 +59,7 @@ impl Worker {
                             w.stop();
                         } else if was_playing {
                             if let Some(pcm) = &self.pcm {
-                                w.play_from(&pcm.bytes, pos_now);
+                                w.play_from(&pcm.bytes, (pos_now - self.session_offset).max(0.0));
                             }
                         }
                     }
@@ -114,12 +114,23 @@ impl Worker {
                 }
             };
             let Some((ts, bgra)) = next else {
-                self.finish();
-                continue;
+                match self.advance_part() {
+                    Ok(true) => continue,
+                    Ok(false) => {
+                        self.finish();
+                        continue;
+                    }
+                    Err(e) => {
+                        self.set_error(format!("{e:#}"));
+                        continue;
+                    }
+                }
             };
             let rel_secs = ((ts - self.origin_pts).max(0) as f64) / 10_000_000.0;
+            let global_secs = self.session_offset + rel_secs;
             let clock = self.clock_start.unwrap_or_else(Instant::now);
-            let due = clock + Duration::from_secs_f64(rel_secs);
+            let due = clock
+                + Duration::from_secs_f64((global_secs - self.pos_at_clock).max(0.0));
 
             // Bis zum Anzeigezeitpunkt warten, dabei Befehle annehmen.
             let mut skip_frame = false;

@@ -30,7 +30,15 @@ pub struct ClipEntry {
     pub duration_secs: Option<f64>,
     pub size_bytes: u64,
     pub kind: MediaKind,
+    /// Shared session id from library.json (empty for normal clips).
+    pub session_id: String,
+    /// All parts of a multi-part session, first segment first. Empty for a
+    /// normal card or a one-part session.
+    pub parts: Vec<ClipEntry>,
 }
+
+/// Maximum directory entries read per watched folder and rescan pass.
+pub const MAX_FOLDER_ENTRIES: usize = 2000;
 
 /// Long recordings use the file prefix `saintclip_long_`.
 pub fn is_long_recording(file_name: &str) -> bool {
@@ -65,11 +73,24 @@ pub fn sort_clips(clips: &mut [ClipEntry], order: SortOrder) {
 
 /// Listet alle MP4- und PNG-Dateien im Ordner, neueste zuerst.
 pub fn list_clips(dir: &Path) -> Vec<ClipEntry> {
+    list_clips_limited(dir, MAX_FOLDER_ENTRIES).0
+}
+
+/// Lists one folder (one level only) and stops after `limit` directory
+/// entries. Returns `(clips, capped)` where `capped` means more entries exist.
+pub fn list_clips_limited(dir: &Path, limit: usize) -> (Vec<ClipEntry>, bool) {
     let mut out = Vec::new();
     let Ok(rd) = fs::read_dir(dir) else {
-        return out;
+        return (out, false);
     };
+    let mut seen = 0usize;
+    let mut capped = false;
     for entry in rd.flatten() {
+        seen += 1;
+        if seen > limit {
+            capped = true;
+            break;
+        }
         let path = entry.path();
         if !path.is_file() {
             continue;
@@ -104,10 +125,126 @@ pub fn list_clips(dir: &Path) -> Vec<ClipEntry> {
             duration_secs,
             size_bytes,
             kind,
+            session_id: String::new(),
+            parts: Vec::new(),
         });
     }
     sort_clips(&mut out, SortOrder::Newest);
+    (out, capped)
+}
+
+/// Lists clips from all watched folders (one level each, capped per folder),
+/// removes duplicate paths and returns the folders that hit the cap.
+pub fn list_from_dirs(dirs: &[PathBuf], limit: usize) -> (Vec<ClipEntry>, Vec<PathBuf>) {
+    let mut out = Vec::new();
+    let mut capped = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for dir in dirs {
+        let (mut list, hit) = list_clips_limited(dir, limit);
+        if hit {
+            capped.push(dir.clone());
+        }
+        for clip in list.drain(..) {
+            if seen.insert(crate::library::path_key(&clip.path)) {
+                out.push(clip);
+            }
+        }
+    }
+    (out, capped)
+}
+
+/// Cheap 1-Hz fingerprint of the watched folders (max `limit` entries each)
+/// used to detect external new/removed/changed files without rescanning on
+/// every tick when nothing changed.
+pub fn watch_fingerprint(dirs: &[PathBuf], limit: usize) -> Vec<(String, u64, u128)> {
+    let mut out = Vec::new();
+    for dir in dirs {
+        let Ok(rd) = fs::read_dir(dir) else {
+            out.push((format!("{}|<missing>", crate::library::path_key(dir)), 0, 0));
+            continue;
+        };
+        let mut seen = 0usize;
+        for entry in rd.flatten() {
+            seen += 1;
+            if seen > limit {
+                out.push((format!("{}|<capped>", crate::library::path_key(dir)), 0, 0));
+                break;
+            }
+            let path = entry.path();
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase());
+            if !matches!(
+                ext.as_deref(),
+                Some("mp4" | "mkv" | "mov" | "webm" | "avi" | "m4v" | "png")
+            ) {
+                continue;
+            }
+            let meta = entry.metadata().ok();
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let modified = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            out.push((crate::library::path_key(&path), size, modified));
+        }
+    }
+    out.sort();
     out
+}
+
+/// Groups clips that share a non-empty session id into one card. The first
+/// segment (oldest by modification time, then name) supplies thumbnail/name;
+/// duration and size are summed. Entries without an id or with only one part
+/// stay single cards.
+pub fn group_sessions(mut clips: Vec<ClipEntry>) -> Vec<ClipEntry> {
+    let ids: Vec<String> = clips.iter().map(|c| c.session_id.clone()).collect();
+    let groups = crate::library::session_group_indices(&ids);
+    let mut grouped: Vec<(usize, ClipEntry)> = clips
+        .drain(..)
+        .enumerate()
+        .map(|(i, c)| (i, c))
+        .collect();
+    let mut result = Vec::new();
+    for group in groups {
+        let mut parts: Vec<(usize, ClipEntry)> = Vec::new();
+        for idx in group {
+            if let Some(pos) = grouped.iter().position(|(i, _)| *i == idx) {
+                let (_, clip) = grouped.remove(pos);
+                parts.push((idx, clip));
+            }
+        }
+        parts.sort_by(|(_, a), (_, b)| {
+            a.modified
+                .cmp(&b.modified)
+                .then_with(|| a.file_name.cmp(&b.file_name))
+        });
+        let order = parts.first().map(|(i, _)| *i).unwrap_or(0);
+        let all_parts: Vec<ClipEntry> = parts.into_iter().map(|(_, c)| c).collect();
+        let first = all_parts[0].clone();
+        let duration_secs = if all_parts.iter().any(|p| p.duration_secs.is_some()) {
+            Some(all_parts.iter().filter_map(|p| p.duration_secs).sum())
+        } else {
+            None
+        };
+        let size_bytes = all_parts.iter().map(|p| p.size_bytes).sum();
+        let mut card = first.clone();
+        card.modified = all_parts
+            .iter()
+            .map(|p| p.modified)
+            .max()
+            .unwrap_or(first.modified);
+        card.duration_secs = duration_secs;
+        card.size_bytes = size_bytes;
+        card.parts = all_parts;
+        result.push((order, card));
+    }
+    result.extend(grouped);
+    result.sort_by_key(|(i, _)| *i);
+    result.into_iter().map(|(_, c)| c).collect()
 }
 
 /// Liest die Dauer aus dem `mvhd`-Box der MP4-Datei, ohne die Datei komplett
@@ -338,5 +475,42 @@ mod tests {
     fn missing_dir_is_empty() {
         let clips = list_clips(Path::new("Z:\\gibt_es_nicht_saintclip"));
         assert!(clips.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod session_group_tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn clip(name: &str, secs: f64, id: &str, t: u64) -> ClipEntry {
+        ClipEntry {
+            path: PathBuf::from(format!("C:\\Clips\\{name}")),
+            file_name: name.to_string(),
+            modified: UNIX_EPOCH + Duration::from_secs(t),
+            duration_secs: Some(secs),
+            size_bytes: 100,
+            kind: MediaKind::Video,
+            session_id: id.to_string(),
+            parts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn groups_parts_and_keeps_old_entries_single() {
+        let clips = vec![
+            clip("saintclip_long_b.mp4", 20.0, "s1", 200),
+            clip("old.mp4", 5.0, "", 50),
+            clip("saintclip_long_a.mp4", 10.0, "s1", 100),
+            clip("one.mp4", 7.0, "solo", 300),
+        ];
+        let out = group_sessions(clips);
+        let session = out.iter().find(|c| c.session_id == "s1").unwrap();
+        assert_eq!(session.file_name, "saintclip_long_a.mp4");
+        assert_eq!(session.parts.len(), 2);
+        assert_eq!(session.duration_secs, Some(30.0));
+        assert_eq!(session.size_bytes, 200);
+        assert!(out.iter().any(|c| c.file_name == "old.mp4" && c.parts.is_empty()));
+        assert!(out.iter().any(|c| c.file_name == "one.mp4" && c.parts.is_empty()));
     }
 }

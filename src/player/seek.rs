@@ -1,16 +1,123 @@
 //! Springen, Starten, Pause und Ende der Wiedergabe.
 
+use super::audio::PcmInfo;
 use super::frame::read_video_frame;
 use super::mf_reader::{create_video_reader, video_dimensions};
 use super::prelude::*;
+use super::session::{open_best, Session};
+use super::wave::WaveOut;
 use super::worker::Worker;
 use super::PlayerFrame;
 
 impl Worker {
+    /// Index of the part that contains global timeline position `pos`.
+    pub(crate) fn part_index_at(&self, pos: f64) -> usize {
+        if self.paths.len() <= 1 {
+            return 0;
+        }
+        for i in 0..self.paths.len() {
+            let start = self.part_offsets[i];
+            let next = self
+                .part_offsets
+                .get(i + 1)
+                .copied()
+                .unwrap_or(self.duration);
+            if pos < next || i + 1 == self.paths.len() {
+                let _ = start;
+                return i;
+            }
+        }
+        0
+    }
+
+    /// Opens part `idx` and installs its reader/audio into the worker. The
+    /// caller sets the local position (`origin_pts`, `clock_start`).
+    pub(crate) unsafe fn switch_to_part(&mut self, idx: usize, _want_play: bool) -> Result<()> {
+        let path = self
+            .paths
+            .get(idx)
+            .cloned()
+            .ok_or_else(|| anyhow!("part not found"))?;
+        let session = open_best(&path, self.hw_decode)?;
+        let Session {
+            reader,
+            keep,
+            vw,
+            vh,
+            duration,
+            pcm,
+            hw,
+            first: _,
+        } = session;
+        // Drop the old wave output before replacing the PCM buffer: its
+        // prepared headers point into the old buffer.
+        self.wave = None;
+        self.reader = reader;
+        self._keep = keep;
+        self.vw = vw;
+        self.vh = vh;
+        self.hw_decode = hw;
+        self.part_index = idx;
+        self.session_offset = self.part_offsets.get(idx).copied().unwrap_or(0.0);
+        self.current_part_duration = duration.max(0.0);
+        let has_audio = pcm.as_ref().is_some_and(|p| p.has_signal);
+        let wave = if has_audio {
+            let p: &PcmInfo = pcm.as_ref().unwrap();
+            match WaveOut::new(p) {
+                Ok(w) => Some(w),
+                Err(e) => {
+                    log::warn(&format!("Player: audio not available ({e:#})."));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let has_audio = has_audio && wave.is_some();
+        self.pcm = if has_audio { pcm } else { None };
+        self.wave = if has_audio { wave } else { None };
+        self.origin_pts = 0;
+        self.finished = false;
+        self.playing = false;
+        self.clock_start = None;
+        Ok(())
+    }
+
+    /// Moves from the current part to the next one at the same playback
+    /// clock. Returns false when the session ended.
+    pub(crate) fn advance_part(&mut self) -> Result<bool> {
+        let next = self.part_index + 1;
+        if next >= self.paths.len() {
+            return Ok(false);
+        }
+        let was_playing = self.playing;
+        let muted = self.muted;
+        unsafe {
+            self.switch_to_part(next, was_playing)?;
+        }
+        self.pos_at_clock = self.session_offset;
+        if was_playing {
+            self.playing = true;
+            self.clock_start = Some(Instant::now());
+            if !muted {
+                if let (Some(w), Some(pcm)) = (self.wave.as_mut(), self.pcm.as_ref()) {
+                    unsafe { w.play_from(&pcm.bytes, 0.0) };
+                }
+            }
+        }
+        self.sync_shared();
+        Ok(true)
+    }
+
     /// Baut den Reader neu auf (Fallback, wenn der Source Reader nicht
     /// springen kann). Der Aufrufer liest danach bis zur Zielzeit vor.
     pub(crate) unsafe fn rebuild_reader(&mut self) -> Result<()> {
-        let (reader, _hw, keep) = create_video_reader(&self.path, self.hw_decode)?;
+        let path = self
+            .paths
+            .get(self.part_index)
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from("clip.mp4"));
+        let (reader, _hw, keep) = create_video_reader(&path, self.hw_decode)?;
         let (vw, vh) = video_dimensions(&reader)?;
         self.reader = reader;
         self._keep = keep;
@@ -22,12 +129,18 @@ impl Worker {
     /// Startet Wiedergabe an `pos` (seek + flush + Audiospur ab Position).
     /// Bei `want_play == false` wird nur das Bild an dieser Stelle gezeigt.
     pub(crate) fn start_at(&mut self, pos: f64, want_play: bool) -> Result<()> {
-        let pos = pos.clamp(0.0, self.duration.max(0.0));
-        if want_play && self.duration > 0.0 && pos >= self.duration - 0.01 {
+        let global = pos.clamp(0.0, self.duration.max(0.0));
+        if want_play && self.duration > 0.0 && global >= self.duration - 0.01 {
             // Am Ende: von vorn beginnen.
             return self.start_at(0.0, true);
         }
-        let pts = (pos * 10_000_000.0).round().max(0.0) as i64;
+        let idx = self.part_index_at(global);
+        if idx != self.part_index {
+            unsafe { self.switch_to_part(idx, want_play)? };
+        }
+        let offset = self.part_offsets.get(idx).copied().unwrap_or(0.0);
+        let local = (global - offset).clamp(0.0, self.current_part_duration.max(0.0));
+        let pts = (local * 10_000_000.0).round().max(0.0) as i64;
         // SetCurrentPosition verlangt VT_I8 (i64) in 100-ns-Einheiten.
         unsafe {
             let pv = PROPVARIANT::from(pts);
@@ -45,7 +158,8 @@ impl Worker {
                 }
             }
         }
-        self.pos_at_clock = pos;
+        self.session_offset = offset;
+        self.pos_at_clock = offset + local;
         self.origin_pts = pts;
         self.finished = false;
         self.playing = false;
@@ -80,7 +194,7 @@ impl Worker {
             unsafe {
                 if want_play && !self.muted {
                     if let Some(pcm) = &self.pcm {
-                        w.play_from(&pcm.bytes, pos);
+                        w.play_from(&pcm.bytes, local);
                     }
                 } else {
                     w.stop();

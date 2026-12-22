@@ -68,6 +68,8 @@ pub struct Status {
     pub last_no_audio: bool,
     /// Name of the game detected when the last item was saved (auto tag).
     pub last_game: Option<String>,
+    /// Session id of the last saved long recording segment.
+    pub last_session_id: Option<String>,
     /// Live audio statistics of the running audio pipeline (mic test meter).
     pub mic_stats: Option<Arc<AudioStats>>,
     /// Webcam overlay state of the active video pipeline.
@@ -93,6 +95,7 @@ impl Default for Status {
             last_event: 0,
             last_no_audio: false,
             last_game: None,
+            last_session_id: None,
             mic_stats: None,
             webcam: crate::webcam::WebcamStatus::Off,
         }
@@ -701,6 +704,8 @@ fn run_engine(
     // State of the per-game override scene: "off" | "session" | "clips".
     let mut scene: String;
     let mut rule_session = false;
+    let mut rule_session_key: Option<(Option<String>, String)> = None;
+    let mut screenshot_note: Option<String> = None;
     let mut scene_quality: Option<(String, String, u32, u32)>;
     let needs_game_check = |cfg: &Config| {
         cfg.game_detection && (cfg.game_mode == "games" || !cfg.custom_games.is_empty())
@@ -854,6 +859,7 @@ fn run_engine(
                                 finalize_long(l, &config, status);
                             }
                             rule_session = false;
+                            rule_session_key = None;
                         }
                         if video.is_some() || audio.is_some() {
                             log::info("Scene: capture paused.");
@@ -924,6 +930,14 @@ fn run_engine(
                                         "Game session recording started: {}x{} @ max. {} fps",
                                         width, height, fps
                                     ));
+                                    let session_id = match &rule_session_key {
+                                        Some((g, id)) if g == &game_name => id.clone(),
+                                        _ => {
+                                            let id = new_long_session_id();
+                                            rule_session_key = Some((game_name.clone(), id.clone()));
+                                            id
+                                        }
+                                    };
                                     long = Some(LongRec {
                                         video: v,
                                         audio: audio_state,
@@ -939,6 +953,7 @@ fn run_engine(
                                         video_gen: l_vg,
                                         audio_gen_id: l_ag,
                                         game: game_name.clone(),
+                                        session_id,
                                     });
                                     long_control.activate();
                                     if let Some(l) = long.as_mut() {
@@ -971,6 +986,7 @@ fn run_engine(
                                 finalize_long(l, &config, status);
                             }
                             rule_session = false;
+                            rule_session_key = None;
                         }
                         if video.is_none() || paused || quality_changed {
                             if let Some(v) = video.take() {
@@ -1383,8 +1399,9 @@ fn run_engine(
             }
             EngineEvent::Screenshot => {
                 if let Some(v) = video.as_ref() {
-                    let dir = config.resolved_save_dir();
+                    let (dir, note) = config.resolve_target_dir();
                     let _ = std::fs::create_dir_all(&dir);
+                    screenshot_note = note;
                     let path = crate::screenshot::unique_png_path(&dir, SystemTime::now());
                     log::info(&format!("Screenshot requested: {}", path.display()));
                     v.shot.request(path);
@@ -1404,7 +1421,11 @@ fn run_engine(
                     s.clip_count = s.clip_count.saturating_add(1);
                     s.last_kind = "screenshot".to_string();
                     s.last_game = game_at_save;
-                    s.message = "Screenshot saved".to_string();
+                    s.last_session_id = None;
+                    s.message = match &screenshot_note {
+                        Some(note) => format!("Screenshot saved · {note}"),
+                        None => "Screenshot saved".to_string(),
+                    };
                     s.error = None;
                 });
             }
@@ -1464,6 +1485,7 @@ fn run_engine(
                                 video_gen: l_vg,
                                 audio_gen_id: l_ag,
                                 game: detect_auto_tag(),
+                                session_id: new_long_session_id(),
                             });
                             long_control.activate();
                             if let Some(l) = long.as_mut() {
@@ -1890,6 +1912,19 @@ struct LongRec {
     audio_gen_id: u32,
     /// Game detected when the recording started (fallback for the auto tag).
     game: Option<String>,
+    /// Shared id of all segments that belong to this long recording session.
+    session_id: String,
+}
+
+fn new_long_session_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("long-{nanos:x}-{n:x}")
 }
 
 /// One cheap automatic tag detection at save time: a detected game wins
@@ -1956,6 +1991,7 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
         fps,
         marks,
         game,
+        session_id,
         ..
     } = long;
     let game_at_save = detect_auto_tag().or(game);
@@ -1964,7 +2000,7 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
     audio.stop();
     let audio_measure = ClipAudioMeasure::from_samples(&audio_samples);
     let no_audio = audio_samples.is_empty() || !audio_measure.has_signal();
-    let result = (|| -> Result<Option<(PathBuf, f64)>> {
+    let result = (|| -> Result<Option<(PathBuf, f64, Option<String>)>> {
         let avc = avc.ok_or_else(|| anyhow!("no video data yet (SPS/PPS missing)"))?;
         if video_samples.is_empty() {
             bail!("no video data recorded");
@@ -1990,7 +2026,7 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
             audio_bitrate_bps: config.audio_bitrate_bps(),
             audio_channels: config.audio_channels(),
         })?;
-        let save_dir = config.resolved_save_dir();
+        let (save_dir, dir_note) = config.resolve_target_dir();
         let path = write_long_clip(&save_dir, &bytes, SystemTime::now())?;
         shot.request_thumb(thumbs::thumb_path_for(&path));
         storage::enforce_limit(config);
@@ -2014,7 +2050,7 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
             Some(sp) => ((end_pts - sp).max(0)) as f64 / 10_000_000.0,
             None => 0.0,
         };
-        Ok(Some((path, secs)))
+        Ok(Some((path, secs, dir_note)))
     })();
     match result {
         Ok(None) => {
@@ -2030,7 +2066,7 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
                 s.error = None;
             });
         }
-        Ok(Some((path, secs))) => {
+        Ok(Some((path, secs, dir_note))) => {
             log::info(&format!(
                 "Long recording saved: {} ({:.1} s, {:.2} MB)",
                 path.display(),
@@ -2050,7 +2086,11 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
                 s.last_kind = "long".to_string();
                 s.last_no_audio = no_audio;
                 s.last_game = game_at_save;
-                s.message = format!("Long recording saved · {:.1} s", secs);
+                s.last_session_id = Some(session_id.clone());
+                s.message = match &dir_note {
+                    Some(note) => format!("Long recording saved · {:.1} s · {note}", secs),
+                    None => format!("Long recording saved · {:.1} s", secs),
+                };
                 s.error = None;
             });
         }
@@ -2106,6 +2146,7 @@ fn handle_save(
         f64,
         ClipAudioMeasure,
         bool,
+        Option<String>,
     )>> {
         let avc = avc.ok_or_else(|| anyhow!("no video data yet (SPS/PPS missing)"))?;
         let (video_samples, range) = video_ring
@@ -2142,7 +2183,7 @@ fn handle_save(
         let video_count = video_samples.len();
         let audio_count = audio_samples.len();
         let audio_seconds = audio_count as f64 * 1024.0 / 48_000.0;
-        let save_dir = config.resolved_save_dir();
+        let (save_dir, dir_note) = config.resolve_target_dir();
         let path = write_clip(&save_dir, &bytes, SystemTime::now())?;
         shot.request_thumb(thumbs::thumb_path_for(&path));
         storage::enforce_limit(config);
@@ -2156,6 +2197,7 @@ fn handle_save(
             audio_seconds,
             audio_measure,
             partial_audio,
+            dir_note,
         )))
     })();
 
@@ -2182,6 +2224,7 @@ fn handle_save(
             audio_seconds,
             audio_measure,
             partial_audio,
+            dir_note,
         ))) => {
             // A clip shorter than requested means the ring was still filling
             // (for example right after a profile switch or app start).
@@ -2260,10 +2303,15 @@ fn handle_save(
                 s.last_kind = "clip".to_string();
                 s.last_no_audio = !has_audio;
                 s.last_game = game_at_save;
-                s.message = if ring_full {
+                s.last_session_id = None;
+                let base = if ring_full {
                     format!("Saved · {:.1} s", seconds)
                 } else {
                     format!("Ring not full yet · {:.1} s of {} s", seconds, requested_secs)
+                };
+                s.message = match &dir_note {
+                    Some(note) => format!("{base} · {note}"),
+                    None => base,
                 };
                 s.error = None;
             });

@@ -1236,9 +1236,10 @@ impl Renderer {
             self.fill_round(ctx.panel, 8.0 * s, t.line, 1.0)?;
             self.stroke_round(ctx.panel, 8.0 * s, t.text, 0.10, s)?;
             let kb_item = app.ctx_menu.as_ref().and_then(|m| m.focus);
-            for (i, (label, _, rect)) in ctx.items.iter().enumerate() {
-                let hover = rect.contains(mouse.0, mouse.1);
-                let active = hover || kb_item == Some(i);
+            for (i, (label, act, rect)) in ctx.items.iter().enumerate() {
+                let disabled = matches!(act, super::CtxAct::EditDisabled | super::CtxAct::Disabled);
+                let hover = !disabled && rect.contains(mouse.0, mouse.1);
+                let active = hover || (!disabled && kb_item == Some(i));
                 if active {
                     self.fill_round(*rect, 6.0 * s, t.text, 0.10)?;
                 }
@@ -1247,7 +1248,13 @@ impl Renderer {
                     Rect::new(rect.x + px(10.0), rect.y, rect.w - px(20.0), rect.h),
                     12.5,
                     DWRITE_FONT_WEIGHT_MEDIUM,
-                    if active { t.text } else { t.secondary },
+                    if disabled {
+                        t.dimmed
+                    } else if active {
+                        t.text
+                    } else {
+                        t.secondary
+                    },
                     1.0,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     false,
@@ -1330,6 +1337,39 @@ impl Renderer {
             )?;
             self.draw_button(am.cancel, "Cancel", false, am.cancel.contains(mouse.0, mouse.1), t, s)?;
             self.draw_button(am.ok, "Save", true, am.ok.contains(mouse.0, mouse.1), t, s)?;
+        }
+
+        // Remove-folder confirmation
+        if let (Some(cm), Some(state)) = (&m.confirm_remove, &app.confirm_remove) {
+            self.fill_rect(Rect::new(0.0, 0.0, app.client_w, app.client_h), 0x000000, 0.35)?;
+            self.fill_round(cm.panel, 10.0 * s, t.bg, 1.0)?;
+            self.stroke_round(cm.panel, 10.0 * s, t.line, 1.0, s)?;
+            self.text(
+                "Remove folder",
+                Rect::new(cm.panel.x + px(18.0), cm.panel.y + px(10.0), cm.panel.w - px(36.0), px(30.0)),
+                15.0,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                t.text,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+                false,
+                s,
+            )?;
+            self.text(
+                &state.text,
+                cm.input,
+                11.5,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                t.secondary,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+                true,
+                s,
+            )?;
+            self.draw_button(cm.cancel, "Cancel", false, cm.cancel.contains(mouse.0, mouse.1), t, s)?;
+            self.draw_button(cm.ok, "Remove", true, cm.ok.contains(mouse.0, mouse.1), t, s)?;
         }
 
         // Edit tags dialog
@@ -1495,6 +1535,31 @@ impl Renderer {
                 s,
             )?;
         }
+        // Session badge (multi-part long recording) at the top left.
+        if clip.parts.len() >= 2 {
+            let label = format!("Session · {} parts", clip.parts.len());
+            let w = px(12.0) + label.chars().count() as f32 * px(5.6);
+            let r = Rect::new(
+                card.thumb.x + px(39.0),
+                card.thumb.y + px(32.0),
+                w,
+                px(18.0),
+            );
+            self.fill_round(r, 5.0 * s, 0x000000, 0.62)?;
+            self.text(
+                &label,
+                r,
+                9.5,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                0xe9e9e9,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+                true,
+                s,
+            )?;
+        }
+
         // "no audio" chip at top left when the saved clip has no signal.
         // It sits right of the checkbox so both stay readable.
         if !is_photo && app.library.has_no_audio(&clip.path) {
@@ -1544,7 +1609,7 @@ impl Renderer {
         )?;
 
         // Star chip on the thumbnail.
-        let fav = app.favorites.contains(&clip.file_name);
+        let fav = app.clip_favorite(clip);
         let star_hover = card.star.contains(mouse.0, mouse.1) && app.ctx_menu.is_none();
         self.fill_round(card.star, 6.0 * s, 0x000000, if fav || star_hover { 0.62 } else { 0.42 })?;
         self.text(
@@ -2680,7 +2745,7 @@ impl Renderer {
             },
         };
         let clip = app.current_clip();
-        let fav = clip.is_some_and(|c| app.favorites.contains(&c.file_name));
+        let fav = clip.is_some_and(|c| app.clip_favorite(c));
         let is_photo = app.photo.is_some();
 
         // Header

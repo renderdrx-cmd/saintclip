@@ -38,8 +38,8 @@ pub struct Player {
 }
 
 impl Player {
-    /// Oeffnet die MP4-Datei, dekodiert das erste Bild und die Audiospur.
-    pub fn open(path: &Path, notify_hwnd: HWND, muted: bool) -> Result<Player> {
+    /// Opens one clip or all parts of a session as one continuous video.
+    pub fn open_parts(paths: &[PathBuf], notify_hwnd: HWND, muted: bool) -> Result<Player> {
         let (tx, rx) = channel::<Cmd>();
         let (init_tx, init_rx) =
             channel::<Result<(f64, bool, bool, u32, u32, Option<PlayerFrame>)>>();
@@ -57,7 +57,8 @@ impl Player {
             next_seq: 1,
         }));
         let shared_thread = shared.clone();
-        let path_buf: PathBuf = path.to_path_buf();
+        let path_bufs: Vec<PathBuf> = paths.to_vec();
+        let first_path = path_bufs.first().cloned().unwrap_or_default();
         let notify_raw = notify_hwnd.0 as isize;
         let join = thread::Builder::new()
             .name("saintclip-player".into())
@@ -74,7 +75,7 @@ impl Player {
                     },
                     || {
                         let notify_hwnd = HWND(notify_raw as *mut core::ffi::c_void);
-                        worker_main(path_buf, notify_hwnd, muted, shared_thread, rx, init_tx);
+                        worker_main(path_bufs, notify_hwnd, muted, shared_thread, rx, init_tx);
                     },
                 );
             })
@@ -89,7 +90,7 @@ impl Player {
                         s.frame = Some(f);
                     }
                 }
-                let file = path
+                let file = first_path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();

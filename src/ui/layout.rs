@@ -122,6 +122,7 @@ pub struct MainLayout {
     pub rename: Option<ModalLayout>,
     pub tag_edit: Option<TagEditLayout>,
     pub album_modal: Option<ModalLayout>,
+    pub confirm_remove: Option<ModalLayout>,
 }
 
 pub struct EditorLayout {
@@ -247,6 +248,7 @@ pub fn section_title(sec: Section) -> &'static str {
     match sec {
         Section::Recording => "Recording",
         Section::Storage => "Storage",
+        Section::Library => "Library",
         Section::App => "App",
     }
 }
@@ -510,15 +512,21 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         if let Some(clip) = app.clips.get(m.index) {
             entries.push(("Open", CtxAct::Play));
             if clip.kind != crate::gallery::MediaKind::Photo {
-                entries.push(("Edit", CtxAct::Edit));
+                if clip.parts.len() >= 2 {
+                    entries.push(("Edit", CtxAct::EditDisabled));
+                    entries.push(("Trim is not available for sessions", CtxAct::Disabled));
+                } else {
+                    entries.push(("Edit", CtxAct::Edit));
+                }
             }
             entries.push(("Open folder", CtxAct::Folder));
+            entries.push(("Copy path", CtxAct::CopyPath));
             entries.push(("Rename", CtxAct::Rename));
             entries.push(("Add to album", CtxAct::AddToAlbum));
             if app
                 .active_album
                 .as_ref()
-                .is_some_and(|a| app.library.clip_in_album(&clip.path, a))
+                .is_some_and(|a| app.clip_in_album(clip, a))
             {
                 entries.push(("Remove from album", CtxAct::RemoveFromAlbum));
             }
@@ -570,6 +578,16 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         ModalLayout { panel, input, ok, cancel }
     });
 
+    let confirm_remove = app.confirm_remove.as_ref().map(|_| {
+        let pw = px(480.0, s).min(w - px(40.0, s));
+        let ph = px(150.0, s);
+        let panel = Rect::new(((w - pw) * 0.5).max(0.0), ((h - ph) * 0.5).max(0.0), pw, ph);
+        let input = Rect::new(panel.x + px(18.0, s), panel.y + px(48.0, s), panel.w - px(36.0, s), px(42.0, s));
+        let ok = Rect::new(panel.right() - px(174.0, s), panel.y + px(102.0, s), px(90.0, s), px(28.0, s));
+        let cancel = Rect::new(panel.right() - px(78.0, s), panel.y + px(102.0, s), px(72.0, s), px(28.0, s));
+        ModalLayout { panel, input, ok, cancel }
+    });
+
     let tag_edit = app.tag_edit.as_ref().map(|state| {
         let pw = px(520.0, s).min(w - px(40.0, s));
         let ph = px(350.0, s).min(h - px(24.0, s));
@@ -580,10 +598,10 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
             ph,
         );
         let mut chips = Vec::new();
-        let tags = app.library.tags_for(&state.path);
+        let tags = app.clip_tags(&state.path);
         let mut chip_x = panel.x + px(18.0, s);
         let mut chip_y = panel.y + px(46.0, s);
-        for tag in tags {
+        for tag in &tags {
             let cw = px(18.0, s) + tag.chars().count() as f32 * px(6.2, s);
             if chip_x + cw > panel.right() - px(18.0, s) {
                 chip_x = panel.x + px(18.0, s);
@@ -597,7 +615,7 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         }
         let input = Rect::new(panel.x + px(18.0, s), panel.y + px(104.0, s), panel.w - px(36.0, s), px(32.0, s));
         let existing = app.library.all_tags();
-        let suggestions = crate::library::suggest_tags(&state.buffer, &existing, tags);
+        let suggestions = crate::library::suggest_tags(&state.buffer, &existing, &tags);
         let mut sug_rects = Vec::new();
         let mut sy = panel.y + px(152.0, s);
         for tag in suggestions.into_iter().take(5) {
@@ -671,6 +689,7 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         rename,
         tag_edit,
         album_modal,
+        confirm_remove,
     }
 }
 
@@ -821,7 +840,7 @@ fn compute_settings(app: &super::App, s: f32, w: f32, h: f32) -> SettingsLayout 
     let back = Rect::new(px(10.0, s), px(56.0, s), side_w - px(20.0, s), px(34.0, s));
     let version = Rect::new(px(18.0, s), h - px(34.0, s), side_w - px(36.0, s), px(22.0, s));
     let mut nav = Vec::new();
-    for (i, sec) in [Section::Recording, Section::Storage, Section::App].into_iter().enumerate() {
+    for (i, sec) in [Section::Recording, Section::Storage, Section::Library, Section::App].into_iter().enumerate() {
         nav.push((
             sec,
             Rect::new(
@@ -845,7 +864,8 @@ fn compute_settings(app: &super::App, s: f32, w: f32, h: f32) -> SettingsLayout 
     let idx = match app.settings_section {
         Section::Recording => 0,
         Section::Storage => 1,
-        Section::App => 2,
+        Section::Library => 2,
+        Section::App => 3,
     };
     let scroll = app.settings_scroll[idx].clamp(0.0, max_scroll);
     let mut widgets = b.widgets;
@@ -1083,8 +1103,33 @@ fn build_section(b: &mut Builder, app: &super::App) {
     match b.app.settings_section {
         Section::Recording => build_recording(b, app),
         Section::Storage => build_storage(b, app),
+        Section::Library => build_library(b, app),
         Section::App => build_app(b, app),
     }
+}
+
+fn build_library(b: &mut Builder, app: &super::App) {
+    let c = &app.config;
+    b.sub("Watched folders", "The gallery shows clips, screenshots and long recordings from these folders");
+    let dirs = c.resolved_watch_dirs();
+    for (i, dir) in dirs.iter().enumerate() {
+        b.text(&dir.to_string_lossy());
+        b.button("Remove", false, Act::RemoveWatchDir(i));
+    }
+    b.button("Add folder…", false, Act::Button("add_watch_dir"));
+    b.dim_text("One folder level only, maximum 2000 entries per folder. Files stay on disk when a folder is removed.");
+    b.gap(8.0);
+    b.sub("Save clips to:", "Target folder for new clips, screenshots and long recordings");
+    let target = c.resolved_save_dir().to_string_lossy().into_owned();
+    b.dropdown("Save clips to:", &target, Act::Popup(PopupKind::SaveDir));
+    b.dim_text("If the target folder is missing or not writable, the clip is saved to the default folder with a message.");
+    if let Some(note) = &app.folder_notice {
+        b.text(note);
+    }
+    if let Some(msg) = &app.notice {
+        b.text(msg);
+    }
+    b.gap(20.0);
 }
 
 fn build_recording(b: &mut Builder, app: &super::App) {

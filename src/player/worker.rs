@@ -16,7 +16,16 @@ pub(crate) enum Flow {
 }
 
 pub(crate) struct Worker {
-    pub(crate) path: PathBuf,
+    /// All parts of the current clip/session in playback order.
+    pub(crate) paths: Vec<PathBuf>,
+    /// Index of the currently open part.
+    pub(crate) part_index: usize,
+    /// Global start time of every part on the session timeline.
+    pub(crate) part_offsets: Vec<f64>,
+    /// Global timeline offset of the current part.
+    pub(crate) session_offset: f64,
+    /// Length of the current part in seconds.
+    pub(crate) current_part_duration: f64,
     pub(crate) reader: IMFSourceReader,
     pub(crate) _keep: ReaderKeep,
     pub(crate) vw: u32,
@@ -25,6 +34,7 @@ pub(crate) struct Worker {
     pub(crate) shared: Arc<Mutex<Shared>>,
     pub(crate) pcm: Option<PcmInfo>,
     pub(crate) wave: Option<WaveOut>,
+    /// Total duration of all parts in seconds.
     pub(crate) duration: f64,
     pub(crate) playing: bool,
     pub(crate) muted: bool,

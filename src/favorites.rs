@@ -46,6 +46,34 @@ impl Favorites {
         self.names.contains(&file_name.to_lowercase())
     }
 
+    fn clip_key(path: &Path) -> String {
+        path.to_string_lossy().to_lowercase()
+    }
+
+    /// True when the clip path is a favourite. Old favorites.json entries
+    /// store only the file name and still match as fallback.
+    pub fn contains_clip(&self, path: &Path, file_name: &str) -> bool {
+        self.names.contains(&Self::clip_key(path)) || self.contains(file_name)
+    }
+
+    /// Sets a favourite on/off for the full path; also clears an old
+    /// file-name entry when switching off.
+    pub fn set_clip(&mut self, path: &Path, file_name: &str, on: bool) -> bool {
+        let key = Self::clip_key(path);
+        let changed = if on {
+            self.names.insert(key)
+        } else {
+            self.names.remove(&key)
+        };
+        let old_removed = if !on {
+            self.names.remove(&file_name.to_lowercase())
+        } else {
+            false
+        };
+        changed || old_removed
+    }
+
+
     /// Drops all favourites whose name is not kept. Returns true on change.
     pub fn retain_names<F: Fn(&str) -> bool>(&mut self, keep: F) -> bool {
         let before = self.names.len();
@@ -64,6 +92,7 @@ impl Favorites {
     }
 
     /// Schaltet den Favorit um und liefert den neuen Zustand.
+    #[allow(dead_code)]
     pub fn toggle(&mut self, file_name: &str) -> bool {
         let key = file_name.to_lowercase();
         if self.names.remove(&key) {

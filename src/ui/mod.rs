@@ -107,6 +107,7 @@ pub enum Tab {
 pub enum Section {
     Recording,
     Storage,
+    Library,
     App,
 }
 
@@ -164,6 +165,7 @@ pub enum PopupKind {
     Resolution,
     WebcamDevice,
     AlbumPick,
+    SaveDir,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +178,9 @@ pub enum CtxAct {
     RemoveFromAlbum,
     EditTags,
     Edit,
+    EditDisabled,
+    Disabled,
+    CopyPath,
 }
 
 enum UpdateMsg {
@@ -212,6 +217,7 @@ pub enum Act {
     AddExtraHotkey,
     RemoveExtraHotkey(usize),
     RemoveGame(usize),
+    RemoveWatchDir(usize),
 }
 
 pub struct Popup {
@@ -253,7 +259,14 @@ pub struct RenameState {
 
 pub struct TagEditState {
     path: PathBuf,
+    /// Other parts of a session: tags apply to the whole session.
+    extra_paths: Vec<PathBuf>,
     buffer: String,
+}
+
+pub struct ConfirmState {
+    pub(crate) text: String,
+    pub(crate) dir_index: usize,
 }
 
 pub struct EditorState {
@@ -324,7 +337,7 @@ pub struct App {
     cameras: Vec<String>,
     audio_apps: Vec<String>,
     gallery_scroll: f32,
-    settings_scroll: [f32; 3],
+    settings_scroll: [f32; 4],
     last_clip_count: u32,
     last_event: u32,
     last_status: Status,
@@ -353,6 +366,9 @@ pub struct App {
     tag_edit: Option<TagEditState>,
     album_modal: Option<AlbumModalState>,
     album_pick: Option<AlbumPickState>,
+    confirm_remove: Option<ConfirmState>,
+    folder_notice: Option<String>,
+    watch_snapshot: Vec<(String, u64, u128)>,
     sort_order: SortOrder,
     filter: Filter,
     tab: Tab,
@@ -601,8 +617,95 @@ impl App {
         self.clips.iter().find(|c| &c.path == path)
     }
 
-    pub(crate) fn clip_tags(&self, path: &Path) -> &[String] {
-        self.library.tags_for(path)
+    /// Combined tags of a card: for a session the tags of all parts.
+    pub(crate) fn clip_tags(&self, path: &Path) -> Vec<String> {
+        if let Some(clip) = self.clips.iter().find(|c| c.path == path) {
+            let mut out: Vec<String> = Vec::new();
+            if clip.parts.is_empty() {
+                out.extend(self.library.tags_for(&clip.path).iter().cloned());
+            } else {
+                for part in &clip.parts {
+                    for t in self.library.tags_for(&part.path) {
+                        if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
+                            out.push(t.clone());
+                        }
+                    }
+                }
+            }
+            out.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+            out
+        } else {
+            self.library.tags_for(path).to_vec()
+        }
+    }
+
+    pub(crate) fn clip_is_session(&self, clip: &ClipEntry) -> bool {
+        clip.parts.len() >= 2
+    }
+
+    pub(crate) fn clip_favorite(&self, clip: &ClipEntry) -> bool {
+        self.favorites.contains_clip(&clip.path, &clip.file_name)
+    }
+
+    pub(crate) fn clip_in_album(&self, clip: &ClipEntry, album: &str) -> bool {
+        if clip.parts.is_empty() {
+            self.library.clip_in_album(&clip.path, album)
+        } else {
+            clip.parts
+                .iter()
+                .any(|p| self.library.clip_in_album(&p.path, album))
+        }
+    }
+
+    fn clip_paths(clip: &ClipEntry) -> Vec<PathBuf> {
+        if clip.parts.is_empty() {
+            vec![clip.path.clone()]
+        } else {
+            clip.parts.iter().map(|p| p.path.clone()).collect()
+        }
+    }
+
+    fn selected_expanded_paths(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for path in &self.selected_clips {
+            if let Some(clip) = self.clips.iter().find(|c| &c.path == path) {
+                for p in Self::clip_paths(clip) {
+                    if seen.insert(library::path_key(&p)) {
+                        out.push(p);
+                    }
+                }
+            } else if seen.insert(library::path_key(path)) {
+                out.push(path.clone());
+            }
+        }
+        out
+    }
+
+    fn toggle_card_favorite(&mut self, index: usize) {
+        let Some(clip) = self.clips.get(index).cloned() else {
+            return;
+        };
+        let new_state = !self.clip_favorite(&clip);
+        let mut changed = false;
+        if clip.parts.is_empty() {
+            changed |= self.favorites.set_clip(&clip.path, &clip.file_name, new_state);
+        } else {
+            for part in &clip.parts {
+                changed |= self.favorites.set_clip(&part.path, &part.file_name, new_state);
+            }
+        }
+        if let Err(e) = self.favorites.save() {
+            self.set_notice(format!("Could not save favorites: {e}"));
+        } else if changed {
+            log::info(&format!(
+                "Favorite {}: {}",
+                if new_state { "+" } else { "-" },
+                clip.file_name
+            ));
+        }
+        self.refresh_shown();
+        self.invalidate();
     }
 
     fn microphone_is_off(&self) -> bool {
@@ -805,14 +908,45 @@ impl App {
         }
         let old_cfg = self.config.clone();
         let old_dir = self.config.resolved_save_dir();
+        let old_watch = self.config.resolved_watch_dirs();
         self.config = cfg;
         self.check_buffer_warning(&old_cfg);
         self.save_config();
         self.sync_engine_config();
-        if self.config.resolved_save_dir() != old_dir {
+        if self.config.resolved_save_dir() != old_dir
+            || self.config.resolved_watch_dirs() != old_watch
+        {
             self.reload_gallery();
         }
         self.update_tray_tip();
+        self.invalidate();
+    }
+
+    fn confirm_remove_dir(&mut self) {
+        let Some(state) = self.confirm_remove.take() else {
+            return;
+        };
+        let dirs = self.config.resolved_watch_dirs();
+        let Some(dir) = dirs.get(state.dir_index).cloned() else {
+            return;
+        };
+        let dir_key = library::path_key(&dir);
+        let remaining: Vec<PathBuf> = dirs
+            .iter()
+            .filter(|d| library::path_key(d) != dir_key)
+            .cloned()
+            .collect();
+        self.apply_full(|c| {
+            c.watch_dirs = remaining
+                .iter()
+                .map(|d| d.to_string_lossy().into_owned())
+                .collect();
+            if library::path_key(&c.resolved_save_dir()) == dir_key {
+                c.save_dir = String::new();
+            }
+        });
+        log::info(&format!("Library folder removed: {} (files kept)", dir.display()));
+        self.set_notice(format!("Folder removed: {} (files are kept).", dir.display()));
         self.invalidate();
     }
 
@@ -892,19 +1026,21 @@ impl App {
             .filter(|(_, c)| {
                 let pass_kind = match filter {
                     Filter::All => true,
-                    Filter::Favorites => self.favorites.contains(&c.file_name),
+                    Filter::Favorites => self.clip_favorite(c),
                     Filter::Clips => c.kind == MediaKind::Video && !gallery::is_long_recording(&c.file_name),
                     Filter::Screenshots => c.kind == MediaKind::Photo,
                     Filter::Long => c.kind == MediaKind::Video && gallery::is_long_recording(&c.file_name),
                 };
                 let pass_album = album
                     .as_ref()
-                    .map(|a| self.library.clip_in_album(&c.path, a))
+                    .map(|a| self.clip_in_album(c, a))
                     .unwrap_or(true);
-                let tags = self.library.tags_for(&c.path);
-                let pass_tags = library::matches_tag_filter(tags, &tag_filter);
+                let tags = self.clip_tags(&c.path);
+                let pass_tags = library::matches_tag_filter(&tags, &tag_filter);
+                let names_match = c.file_name.to_lowercase().contains(&q)
+                    || c.parts.iter().any(|p| p.file_name.to_lowercase().contains(&q));
                 let pass_search = q.is_empty()
-                    || c.file_name.to_lowercase().contains(&q)
+                    || names_match
                     || tags.iter().any(|t| t.contains(&q));
                 pass_kind && pass_album && pass_tags && pass_search
             })
@@ -926,11 +1062,25 @@ impl App {
     }
 
     fn reload_gallery(&mut self) {
-        let dir = self.config.resolved_save_dir();
+        let dirs = self.config.resolved_watch_dirs();
+        let target_dir = self.config.resolved_save_dir();
         let old_clips = std::mem::take(&mut self.clips);
-        self.clips = gallery::list_clips(&dir);
-        // Merge library metadata entries: existing files outside the current
-        // folder stay visible. Entries whose file is gone disappear completely:
+        let (mut raw, capped) = gallery::list_from_dirs(&dirs, gallery::MAX_FOLDER_ENTRIES);
+        self.folder_notice = if capped.is_empty() {
+            None
+        } else {
+            let names: Vec<String> = capped
+                .iter()
+                .map(|d| d.to_string_lossy().into_owned())
+                .collect();
+            Some(format!(
+                "Entry limit reached ({} per folder): {}",
+                gallery::MAX_FOLDER_ENTRIES,
+                names.join(", ")
+            ))
+        };
+        // Merge library metadata entries: existing files outside the watched
+        // folders stay visible. Entries whose file is gone disappear completely:
         // from the library file, albums, tags, favorites and the thumbnail cache.
         let mut lib_changed = false;
         let mut fav_removed = false;
@@ -942,11 +1092,7 @@ impl App {
             .collect();
         for (path, meta_size) in meta_entries {
             let key = library::path_key(&path);
-            if self
-                .clips
-                .iter()
-                .any(|c| library::path_key(&c.path) == key)
-            {
+            if raw.iter().any(|c| library::path_key(&c.path) == key) {
                 continue;
             }
             let meta = fs::metadata(&path).ok().filter(|m| m.is_file());
@@ -954,9 +1100,9 @@ impl App {
                 self.library.remove_clip(&path);
                 thumbs::remove_thumb(&path);
                 if let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
-                    if self.favorites.set(&name, false) {
-                        fav_removed = true;
-                    }
+                    let _ = self.favorites.set(&name, false);
+                    let _ = self.favorites.set_clip(&path, &name, false);
+                    fav_removed = true;
                 }
                 log::info(&format!("Removed missing file from library: {}", path.display()));
                 lib_changed = true;
@@ -984,33 +1130,89 @@ impl App {
             } else {
                 None
             };
-            self.clips.push(ClipEntry {
+            raw.push(ClipEntry {
                 path,
                 file_name,
                 modified,
                 duration_secs,
                 size_bytes,
                 kind,
+                session_id: String::new(),
+                parts: Vec::new(),
             });
         }
+        for clip in &mut raw {
+            clip.session_id = self.library.session_id(&clip.path);
+        }
+        self.clips = gallery::group_sessions(raw);
         gallery::sort_clips(&mut self.clips, self.sort_order);
-        let keys: HashSet<String> = self
-            .clips
+        let mut keys: HashSet<String> = HashSet::new();
+        for clip in &self.clips {
+            if clip.parts.is_empty() {
+                keys.insert(library::path_key(&clip.path));
+            } else {
+                for part in &clip.parts {
+                    keys.insert(library::path_key(&part.path));
+                }
+            }
+        }
+        let old_keys: HashSet<String> = old_clips
             .iter()
-            .map(|c| library::path_key(&c.path))
+            .flat_map(|c| {
+                if c.parts.is_empty() {
+                    vec![library::path_key(&c.path)]
+                } else {
+                    c.parts.iter().map(|p| library::path_key(&p.path)).collect()
+                }
+            })
             .collect();
         // Remove thumbnails of files that disappeared since the last reload.
         for old in &old_clips {
-            if !keys.contains(&library::path_key(&old.path)) {
-                thumbs::remove_thumb(&old.path);
+            if old.parts.is_empty() {
+                if !keys.contains(&library::path_key(&old.path)) {
+                    thumbs::remove_thumb(&old.path);
+                }
+            } else {
+                for part in &old.parts {
+                    if !keys.contains(&library::path_key(&part.path)) {
+                        thumbs::remove_thumb(&part.path);
+                    }
+                }
             }
         }
-        let names: HashSet<String> = self
-            .clips
-            .iter()
-            .map(|c| c.file_name.to_lowercase())
-            .collect();
-        let fav_changed = fav_removed || self.favorites.retain_names(|n| names.contains(n));
+        // Convert old file-name favorites to full-path keys and keep all live
+        // entries. New external videos get a shell thumbnail queued once.
+        let mut fav_changed = fav_removed;
+        let mut live_names: HashSet<String> = HashSet::new();
+        let clips_snapshot = self.clips.clone();
+        for clip in &clips_snapshot {
+            if clip.parts.is_empty() {
+                fav_changed |= self.migrate_favorite(clip);
+                live_names.insert(clip.file_name.to_lowercase());
+                if clip.kind == MediaKind::Video
+                    && !old_keys.contains(&library::path_key(&clip.path))
+                    && thumbs::preview_for(&clip.path, false).is_none()
+                    && self.thumb_queue.len() < gallery::MAX_FOLDER_ENTRIES
+                {
+                    self.thumb_queue.push_back(clip.path.clone());
+                }
+            } else {
+                for part in &clip.parts {
+                    fav_changed |= self.migrate_favorite(part);
+                    live_names.insert(part.file_name.to_lowercase());
+                }
+                if clip.kind == MediaKind::Video
+                    && !old_keys.contains(&library::path_key(&clip.path))
+                    && thumbs::preview_for(&clip.path, false).is_none()
+                    && self.thumb_queue.len() < gallery::MAX_FOLDER_ENTRIES
+                {
+                    self.thumb_queue.push_back(clip.path.clone());
+                }
+            }
+        }
+        fav_changed |= self
+            .favorites
+            .retain_names(|n| keys.contains(n) || live_names.contains(n));
         if fav_changed {
             if let Err(e) = self.favorites.save() {
                 log::warn(&format!("Could not save favorites: {e}"));
@@ -1021,8 +1223,13 @@ impl App {
                 log::warn(&format!("Could not save library: {e}"));
             }
         }
+        let primary_keys: HashSet<String> = self
+            .clips
+            .iter()
+            .map(|c| library::path_key(&c.path))
+            .collect();
         self.selected_clips
-            .retain(|p| keys.contains(&library::path_key(p)));
+            .retain(|p| primary_keys.contains(&library::path_key(p)));
         if self
             .player_path
             .as_ref()
@@ -1033,13 +1240,23 @@ impl App {
         let all_tags = self.library.all_tags();
         self.tag_filter
             .retain(|t| all_tags.iter().any(|x| x.eq_ignore_ascii_case(t)));
-        self.used_bytes = storage::dir_size(&dir);
-        self.drive = storage::drive_space(&dir);
+        let dir_set = self.config.resolved_watch_dirs();
+        self.used_bytes = dir_set.iter().map(|d| storage::dir_size(d)).sum();
+        let drive_dir = if target_dir.is_dir() { target_dir } else { dirs.first().cloned().unwrap_or_default() };
+        self.drive = storage::drive_space(&drive_dir);
+        self.watch_snapshot = gallery::watch_fingerprint(&dirs, gallery::MAX_FOLDER_ENTRIES);
         self.refresh_shown();
         self.ctx_menu = None;
         let max = compute(self).main.max_scroll;
         self.gallery_scroll = self.gallery_scroll.clamp(0.0, max);
         self.invalidate();
+    }
+
+    fn migrate_favorite(&mut self, clip: &ClipEntry) -> bool {
+        if self.favorites.contains(&clip.file_name) {
+            return self.favorites.set_clip(&clip.path, &clip.file_name, true);
+        }
+        false
     }
 
     // ------------------------------------------------------------------
@@ -1457,7 +1674,9 @@ impl App {
         self.check_buffer_warning(&old_cfg);
         self.save_config();
         self.sync_engine_config();
-        if self.config.resolved_save_dir() != old_dir {
+        if self.config.resolved_save_dir() != old_dir
+            || self.config.resolved_watch_dirs() != old_cfg.resolved_watch_dirs()
+        {
             self.reload_gallery();
         }
         if old_toast && !self.config.toast {
@@ -1626,6 +1845,20 @@ impl App {
                     .collect();
                 self.build_popup(PopupKind::WebcamDevice, anchor, options);
             }
+            PopupKind::SaveDir => {
+                let cur = self.config.resolved_save_dir();
+                let options: Vec<(String, String, bool)> = self
+                    .config
+                    .resolved_watch_dirs()
+                    .iter()
+                    .map(|d| {
+                        let text = d.to_string_lossy().into_owned();
+                        let selected = library::path_key(d) == library::path_key(&cur);
+                        (text.clone(), text, selected)
+                    })
+                    .collect();
+                self.build_popup(PopupKind::SaveDir, anchor, options);
+            }
             PopupKind::AlbumPick => {}
         }
     }
@@ -1663,6 +1896,7 @@ impl App {
                     c.active_profile = "custom".to_string();
                 }),
                 PopupKind::WebcamDevice => self.apply_full(|c| c.webcam_device = value),
+                PopupKind::SaveDir => self.apply_full(|c| c.save_dir = value),
                 PopupKind::AlbumPick => {
                     if let Some(state) = self.album_pick.take() {
                         if value == "__new__" {
@@ -2604,7 +2838,8 @@ impl App {
             self.open_photo(&clip.path);
             return;
         }
-        self.open_player(&clip.path);
+        let paths = Self::clip_paths(&clip);
+        self.open_player_parts(&paths, &clip.path);
     }
 
     fn handle_ctx_click(&mut self, x: f32, y: f32) {
@@ -2634,9 +2869,28 @@ impl App {
         let Some(clip) = self.clips.get(index).cloned() else {
             return;
         };
+        let action_paths = |this: &Self| -> Vec<PathBuf> {
+            if this.selected_clips.contains(&clip.path) {
+                this.selected_expanded_paths()
+            } else {
+                Self::clip_paths(&clip)
+            }
+        };
         match action {
             Some(CtxAct::Play) => self.open_clip(index),
             Some(CtxAct::Folder) => self.reveal_in_explorer(&clip.path),
+            Some(CtxAct::CopyPath) => {
+                let paths = action_paths(self);
+                let text = paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("\r\n");
+                match copy_to_clipboard(self.hwnd, &text) {
+                    Ok(()) => self.notice = Some("Path copied.".to_string()),
+                    Err(e) => self.set_notice(format!("Could not copy the path: {e}")),
+                }
+            }
             Some(CtxAct::Rename) => {
                 self.rename = Some(RenameState {
                     path: clip.path.clone(),
@@ -2650,29 +2904,28 @@ impl App {
             }
             Some(CtxAct::Delete) => self.delete_clip(index),
             Some(CtxAct::AddToAlbum) => {
-                let paths: Vec<PathBuf> = if self.selected_clips.contains(&clip.path) {
-                    self.selected_clips.iter().cloned().collect()
-                } else {
-                    vec![clip.path.clone()]
-                };
+                let paths = action_paths(self);
                 self.open_album_picker(Rect::new(x, y, 1.0, 1.0), paths);
             }
             Some(CtxAct::RemoveFromAlbum) => {
-                let paths: Vec<PathBuf> = if self.selected_clips.contains(&clip.path) {
-                    self.selected_clips.iter().cloned().collect()
-                } else {
-                    vec![clip.path.clone()]
-                };
+                let paths = action_paths(self);
                 self.remove_paths_from_active_album(&paths);
             }
             Some(CtxAct::Edit) => {
                 if clip.kind == MediaKind::Photo {
                     return;
                 }
+                if clip.parts.len() >= 2 {
+                    self.set_notice("Trim is not available for sessions");
+                    return;
+                }
                 self.open_player(&clip.path);
                 if self.player.is_some() {
                     self.open_editor(&clip.path);
                 }
+            }
+            Some(CtxAct::EditDisabled | CtxAct::Disabled) => {
+                self.set_notice("Trim is not available for sessions");
             }
             Some(CtxAct::EditTags) => self.open_tag_edit(index),
             None => {}
@@ -2689,7 +2942,7 @@ impl App {
                 self.clips
                     .iter()
                     .find(|c| &c.path == p)
-                    .is_some_and(|c| self.favorites.contains(&c.file_name))
+                    .is_some_and(|c| self.clip_favorite(c))
             })
     }
 
@@ -2716,7 +2969,7 @@ impl App {
         match act {
             BulkAct::SelectAll => self.select_all_shown(),
             BulkAct::AddToAlbum => {
-                let paths: Vec<PathBuf> = self.selected_clips.iter().cloned().collect();
+                let paths = self.selected_expanded_paths();
                 if paths.is_empty() {
                     return;
                 }
@@ -2726,19 +2979,22 @@ impl App {
             }
             BulkAct::Favourite => {
                 let target = !self.all_selected_favorite();
-                let names: Vec<String> = self
+                let clips: Vec<ClipEntry> = self
                     .selected_clips
                     .iter()
-                    .filter_map(|p| {
-                        self.clips
-                            .iter()
-                            .find(|c| &c.path == p)
-                            .map(|c| c.file_name.clone())
-                    })
+                    .filter_map(|p| self.clips.iter().find(|c| &c.path == p).cloned())
                     .collect();
                 let mut changed = 0usize;
-                for name in &names {
-                    if self.favorites.set(name, target) {
+                for clip in &clips {
+                    let mut any = false;
+                    if clip.parts.is_empty() {
+                        any |= self.favorites.set_clip(&clip.path, &clip.file_name, target);
+                    } else {
+                        for part in &clip.parts {
+                            any |= self.favorites.set_clip(&part.path, &part.file_name, target);
+                        }
+                    }
+                    if any {
                         changed += 1;
                     }
                 }
@@ -2764,32 +3020,51 @@ impl App {
     }
 
     fn bulk_delete(&mut self) {
-        let paths: Vec<PathBuf> = self.selected_clips.iter().cloned().collect();
-        let mut deleted = 0usize;
+        let selected_primary: Vec<PathBuf> = self.selected_clips.iter().cloned().collect();
+        let mut all_paths: Vec<PathBuf> = Vec::new();
+        let mut seen = HashSet::new();
+        for path in &selected_primary {
+            if let Some(clip) = self.clips.iter().find(|c| &c.path == path).cloned() {
+                for p in Self::clip_paths(&clip) {
+                    if seen.insert(library::path_key(&p)) {
+                        all_paths.push(p);
+                    }
+                }
+            } else if seen.insert(library::path_key(path)) {
+                all_paths.push(path.clone());
+            }
+        }
         let mut failed = 0usize;
         let mut current_gone = false;
-        for path in &paths {
-            let Some(clip) = self.clips.iter().find(|c| &c.path == path).cloned() else {
-                self.library.remove_clip(path);
-                continue;
-            };
-            match storage::delete_file(&clip.path, self.config.use_recycle_bin) {
+        for path in &all_paths {
+            let file_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match storage::delete_file(path, self.config.use_recycle_bin) {
                 Ok(()) => {
-                    log::info(&format!("Deleted: {}", clip.path.display()));
-                    self.library.remove_clip(&clip.path);
-                    self.favorites.set(&clip.file_name, false);
-                    thumbs::remove_thumb(&clip.path);
-                    deleted += 1;
-                    if self.player_path.as_ref() == Some(&clip.path) {
+                    log::info(&format!("Deleted: {}", path.display()));
+                    self.library.remove_clip(path);
+                    self.favorites.set_clip(path, &file_name, false);
+                    thumbs::remove_thumb(path);
+                    if self.player_path.as_ref() == Some(path) {
+                        current_gone = true;
+                    } else if self.player_path.as_ref().is_some_and(|pp| {
+                        self.clips
+                            .iter()
+                            .find(|c| &c.path == pp)
+                            .is_some_and(|c| c.parts.iter().any(|p| &p.path == path))
+                    }) {
                         current_gone = true;
                     }
                 }
                 Err(e) => {
                     failed += 1;
-                    log::error(&format!("Delete failed: {}: {e}", clip.path.display()));
+                    log::error(&format!("Delete failed: {}: {e}", path.display()));
                 }
             }
         }
+        let deleted_sessions = selected_primary.len().min(all_paths.len());
         self.save_library();
         let _ = self.favorites.save();
         if current_gone {
@@ -2800,13 +3075,13 @@ impl App {
             self.kb_focus = None;
         }
         self.reload_gallery();
-        if deleted > 0 {
-            log::info(&format!("Deleted {deleted} selected clip(s)"));
+        if deleted_sessions > 0 {
+            log::info(&format!("Deleted {deleted_sessions} selected card(s)"));
         }
         self.notice = if failed > 0 {
-            Some(format!("Delete failed for {failed} clip(s)."))
-        } else if deleted > 0 {
-            Some(format!("Deleted {deleted} clip(s)."))
+            Some(format!("Delete failed for {failed} file(s)."))
+        } else if deleted_sessions > 0 {
+            Some(format!("Deleted {deleted_sessions} item(s)."))
         } else {
             None
         };
@@ -2817,22 +3092,44 @@ impl App {
         let Some(clip) = self.clips.get(index).cloned() else {
             return;
         };
-        match storage::delete_file(&clip.path, self.config.use_recycle_bin) {
-            Ok(()) => {
-                log::info(&format!("Deleted: {}", clip.path.display()));
-                self.library.remove_clip(&clip.path);
-                self.favorites.set(&clip.file_name, false);
-                let _ = self.favorites.save();
-                thumbs::remove_thumb(&clip.path);
-                self.selected_clips.remove(&clip.path);
-                self.save_library();
-                if self.player_path.as_ref() == Some(&clip.path) {
-                    self.close_player();
+        let paths = Self::clip_paths(&clip);
+        let mut failed = 0usize;
+        let mut deleted_any = false;
+        let mut current_gone = false;
+        for path in &paths {
+            let file_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match storage::delete_file(path, self.config.use_recycle_bin) {
+                Ok(()) => {
+                    log::info(&format!("Deleted: {}", path.display()));
+                    self.library.remove_clip(path);
+                    self.favorites.set_clip(path, &file_name, false);
+                    thumbs::remove_thumb(path);
+                    deleted_any = true;
+                    if self.player_path.as_ref() == Some(path) {
+                        current_gone = true;
+                    }
                 }
-                self.notice = None;
-                self.reload_gallery();
+                Err(e) => {
+                    failed += 1;
+                    log::error(&format!("Delete failed: {}: {e}", path.display()));
+                    self.set_notice(format!("Delete failed: {e}"));
+                }
             }
-            Err(e) => self.set_notice(format!("Delete failed: {e}")),
+        }
+        if deleted_any {
+            let _ = self.favorites.save();
+            self.selected_clips.remove(&clip.path);
+            self.save_library();
+            if current_gone {
+                self.close_player();
+            }
+            if failed == 0 {
+                self.notice = None;
+            }
+            self.reload_gallery();
         }
     }
 
@@ -2945,6 +3242,18 @@ impl App {
         self.mouse = (x, y);
         let l = compute(self);
 
+        // Remove-folder confirmation is modal.
+        if self.confirm_remove.is_some() {
+            if let Some(cm) = l.main.confirm_remove {
+                if cm.ok.contains(x, y) {
+                    self.confirm_remove_dir();
+                } else if cm.cancel.contains(x, y) {
+                    self.confirm_remove = None;
+                    self.invalidate();
+                }
+            }
+            return;
+        }
         // Edit tags dialog is modal.
         if self.tag_edit.is_some() {
             if let Some(te) = l.main.tag_edit.clone() {
@@ -3153,7 +3462,7 @@ impl App {
                 return;
             }
             if m.album_assign.contains(x, y) {
-                let paths: Vec<PathBuf> = self.selected_clips.iter().cloned().collect();
+                let paths = self.selected_expanded_paths();
                 if paths.is_empty() {
                     self.set_notice("Select clips first.");
                 } else {
@@ -3221,20 +3530,7 @@ impl App {
                     return;
                 }
                 if card.star.contains(x, y) {
-                    if let Some(clip) = self.clips.get(index) {
-                        let fav = self.favorites.toggle(&clip.file_name);
-                        if let Err(e) = self.favorites.save() {
-                            self.set_notice(format!("Could not save favorites: {e}"));
-                        } else {
-                            log::info(&format!(
-                                "Favorite {}: {}",
-                                if fav { "+" } else { "-" },
-                                clip.file_name
-                            ));
-                        }
-                        self.refresh_shown();
-                        self.invalidate();
-                    }
+                    self.toggle_card_favorite(index);
                     return;
                 }
                 if key_down(VK_CONTROL.0) {
@@ -3359,6 +3655,19 @@ impl App {
                     }
                 });
             }
+            Act::RemoveWatchDir(i) => {
+                let dirs = self.config.resolved_watch_dirs();
+                if let Some(dir) = dirs.get(i) {
+                    self.confirm_remove = Some(ConfirmState {
+                        text: format!(
+                            "Remove this folder from the library?\n{}\nFiles stay on disk.",
+                            dir.display()
+                        ),
+                        dir_index: i,
+                    });
+                    self.invalidate();
+                }
+            }
             Act::Button(name) => self.run_button(name),
             Act::SetKey(key, value) => match &wd.kind {
                 layout::WKind::Dropdown if key == "app_volume" => {
@@ -3411,7 +3720,35 @@ impl App {
             "change_folder" => {
                 if let Some(path) = self.choose_folder() {
                     let text = path.to_string_lossy().into_owned();
-                    self.apply_full(|c| c.save_dir = text);
+                    self.apply_full(|c| {
+                        if !c.watch_dirs.iter().any(|d| library::path_key(Path::new(d)) == library::path_key(&path)) {
+                            c.watch_dirs.push(text.clone());
+                        }
+                        c.save_dir = text;
+                    });
+                }
+            }
+            "add_watch_dir" => {
+                if let Some(path) = self.choose_folder() {
+                    let text = path.to_string_lossy().into_owned();
+                    let key = library::path_key(&path);
+                    if self
+                        .config
+                        .resolved_watch_dirs()
+                        .iter()
+                        .any(|d| library::path_key(d) == key)
+                    {
+                        self.set_notice("This folder is already in the library.");
+                    } else {
+                        self.apply_full(|c| {
+                            c.watch_dirs.push(text);
+                            if c.save_dir.trim().is_empty() {
+                                c.save_dir = path.to_string_lossy().into_owned();
+                            }
+                        });
+                        log::info(&format!("Library folder added: {}", path.display()));
+                        self.set_notice(format!("Folder added: {}", path.display()));
+                    }
                 }
             }
             "open_folder" => self.open_folder(),
@@ -3615,8 +3952,12 @@ impl App {
         if p.back.contains(x, y) {
             self.close_player();
         } else if !photo_mode && p.edit.contains(x, y) {
-            if let Some(path) = self.player_path.clone() {
-                self.open_editor(&path);
+            if let Some(clip) = self.current_clip() {
+                if self.clip_is_session(clip) {
+                    self.set_notice("Trim is not available for sessions");
+                } else if let Some(path) = self.player_path.clone() {
+                    self.open_editor(&path);
+                }
             }
         } else if photo_mode && p.prev.contains(x, y) {
             self.photo_step(-1);
@@ -3633,22 +3974,21 @@ impl App {
         } else if !photo_mode && p.mute.contains(x, y) {
             self.player_toggle_mute();
         } else if p.star.contains(x, y) {
-            if let Some(name) = self.current_clip().map(|c| c.file_name.clone()) {
-                self.favorites.toggle(&name);
-                if let Err(e) = self.favorites.save() {
-                    self.set_notice(format!("Could not save favorites: {e}"));
-                }
-                self.refresh_shown();
-                self.invalidate();
+            if let Some(index) = self
+                .current_clip()
+                .and_then(|c| self.clips.iter().position(|x| x.path == c.path))
+            {
+                self.toggle_card_favorite(index);
             }
         } else if p.folder.contains(x, y) {
             if let Some(path) = self.current_clip().map(|c| c.path.clone()) {
                 self.reveal_in_explorer(&path);
             }
         } else if p.delete.contains(x, y) {
-            if let Some(index) = self.current_clip().and_then(|c| {
-                self.clips.iter().position(|x| x.path == c.path)
-            }) {
+            if let Some(index) = self
+                .current_clip()
+                .and_then(|c| self.clips.iter().position(|x| x.path == c.path))
+            {
                 self.delete_clip(index);
             }
         }
@@ -3728,7 +4068,8 @@ impl App {
                 let idx = match self.settings_section {
                     Section::Recording => 0,
                     Section::Storage => 1,
-                    Section::App => 2,
+                    Section::Library => 2,
+                    Section::App => 3,
                 };
                 let step = 64.0 * self.scale;
                 self.settings_scroll[idx] = (self.settings_scroll[idx]
@@ -3745,6 +4086,10 @@ impl App {
     // ------------------------------------------------------------------
 
     fn open_player(&mut self, path: &Path) {
+        self.open_player_parts(&[path.to_path_buf()], path);
+    }
+
+    fn open_player_parts(&mut self, paths: &[PathBuf], primary: &Path) {
         self.popup = None;
         self.ctx_menu = None;
         self.selected_clips.clear();
@@ -3754,12 +4099,12 @@ impl App {
         self.photo = None;
         self.player_frame = None;
         self.player_path = None;
-        match Player::open(path, self.hwnd, self.player_muted) {
+        match Player::open_parts(paths, self.hwnd, self.player_muted) {
             Ok(player) => {
-                log::info(&format!("Player opened: {}", path.display()));
+                log::info(&format!("Player opened: {} ({} part(s))", primary.display(), paths.len()));
                 self.player_frame = player.take_frame();
                 self.player = Some(player);
-                self.player_path = Some(path.to_path_buf());
+                self.player_path = Some(primary.to_path_buf());
                 self.view = View::Player;
                 self.invalidate();
             }
@@ -3888,6 +4233,12 @@ impl App {
     // ------------------------------------------------------------------
 
     fn open_editor(&mut self, path: &Path) {
+        if self.clips.iter().any(|c| {
+            c.parts.len() >= 2 && (c.path == path || c.parts.iter().any(|p| p.path == path))
+        }) {
+            self.set_notice("Trim is not available for sessions");
+            return;
+        }
         let Some(player) = &self.player else {
             return;
         };
@@ -4487,8 +4838,18 @@ impl App {
         let Some(clip) = self.clips.get(index) else {
             return;
         };
+        let extra_paths = if clip.parts.len() >= 2 {
+            clip.parts
+                .iter()
+                .filter(|p| p.path != clip.path)
+                .map(|p| p.path.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.tag_edit = Some(TagEditState {
             path: clip.path.clone(),
+            extra_paths,
             buffer: String::new(),
         });
         self.album_modal = None;
@@ -4498,12 +4859,19 @@ impl App {
         self.invalidate();
     }
 
-    fn commit_tag_buffer(&mut self) {
-        let Some((path, buffer)) = self
-            .tag_edit
+    fn tag_edit_paths(&self) -> Vec<PathBuf> {
+        self.tag_edit
             .as_ref()
-            .map(|s| (s.path.clone(), s.buffer.clone()))
-        else {
+            .map(|s| {
+                let mut paths = vec![s.path.clone()];
+                paths.extend(s.extra_paths.iter().cloned());
+                paths
+            })
+            .unwrap_or_default()
+    }
+
+    fn commit_tag_buffer(&mut self) {
+        let Some(buffer) = self.tag_edit.as_ref().map(|s| s.buffer.clone()) else {
             return;
         };
         let additions = library::parse_tags(&buffer);
@@ -4514,46 +4882,46 @@ impl App {
             self.invalidate();
             return;
         }
-        let mut tags = self.library.tags_for(&path).to_vec();
-        for tag in additions {
-            if !tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
-                tags.push(tag);
+        for path in self.tag_edit_paths() {
+            let mut tags = self.library.tags_for(&path).to_vec();
+            for tag in &additions {
+                if !tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                    tags.push(tag.clone());
+                }
             }
+            self.library.set_tags(&path, &tags);
         }
-        self.library.set_tags(&path, &tags);
         self.save_library();
         self.refresh_shown();
         self.invalidate();
     }
 
     fn add_tag_to_edit(&mut self, tag: &str) {
-        let Some(path) = self.tag_edit.as_ref().map(|s| s.path.clone()) else {
-            return;
-        };
-        let mut tags = self.library.tags_for(&path).to_vec();
         if let Some(tag) = library::normalize_tag(tag) {
-            if !tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
-                tags.push(tag);
-                self.library.set_tags(&path, &tags);
-                self.save_library();
-                self.refresh_shown();
+            for path in self.tag_edit_paths() {
+                let mut tags = self.library.tags_for(&path).to_vec();
+                if !tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+                    tags.push(tag.clone());
+                    self.library.set_tags(&path, &tags);
+                }
             }
+            self.save_library();
+            self.refresh_shown();
         }
         self.invalidate();
     }
 
     fn remove_tag_in_edit(&mut self, tag: &str) {
-        let Some(path) = self.tag_edit.as_ref().map(|s| s.path.clone()) else {
-            return;
-        };
-        let tags: Vec<String> = self
-            .library
-            .tags_for(&path)
-            .iter()
-            .filter(|t| !t.eq_ignore_ascii_case(tag))
-            .cloned()
-            .collect();
-        self.library.set_tags(&path, &tags);
+        for path in self.tag_edit_paths() {
+            let tags: Vec<String> = self
+                .library
+                .tags_for(&path)
+                .iter()
+                .filter(|t| !t.eq_ignore_ascii_case(tag))
+                .cloned()
+                .collect();
+            self.library.set_tags(&path, &tags);
+        }
         let all_tags = self.library.all_tags();
         self.tag_filter
             .retain(|t| all_tags.iter().any(|x| x.eq_ignore_ascii_case(t)));
@@ -5313,10 +5681,19 @@ impl App {
                 }
             } else {
                 self.notice = None;
+                if st.last_kind != "error" && st.message.contains("default folder") {
+                    self.notice = Some(st.message.clone());
+                }
                 let mut lib_dirty = false;
                 if matches!(st.last_kind.as_str(), "clip" | "long") {
                     if let Some(path) = &st.last_clip {
                         self.library.set_no_audio(path, st.last_no_audio);
+                        lib_dirty = true;
+                    }
+                }
+                if st.last_kind == "long" {
+                    if let (Some(path), Some(sid)) = (&st.last_clip, &st.last_session_id) {
+                        self.library.set_session_id(path, sid);
                         lib_dirty = true;
                     }
                 }
@@ -5369,19 +5746,26 @@ impl App {
 
         // Refresh stored drive space about every 5 s (cheap Win32 call).
         self.tick = self.tick.wrapping_add(1);
-        // Once per second check visible cards and the open player/photo file:
-        // a file that disappeared is removed from library, albums, favorites
-        // and thumbnails at once, also while the player or photo view is open.
-        if self.tick % 5 == 0 && !self.clips.is_empty() {
-            let mut any_missing = self
-                .player_path
-                .as_ref()
-                .is_some_and(|p| !p.is_file())
-                || self
-                    .photo
+        // Once per second check watched folders for external changes (one
+        // level, max 2000 entries each) and visible cards/player file. A new
+        // or removed file reloads the gallery; a missing file is cleaned up.
+        if self.tick % 5 == 0 {
+            let dirs = self.config.resolved_watch_dirs();
+            let snap = gallery::watch_fingerprint(&dirs, gallery::MAX_FOLDER_ENTRIES);
+            if snap != self.watch_snapshot {
+                self.reload_gallery();
+                changed = true;
+            }
+            let mut any_missing = !self.clips.is_empty()
+                && (self
+                    .player_path
                     .as_ref()
-                    .is_some_and(|p| !p.path.is_file());
-            if !any_missing {
+                    .is_some_and(|p| !p.is_file())
+                    || self
+                        .photo
+                        .as_ref()
+                        .is_some_and(|p| !p.path.is_file()));
+            if !any_missing && !self.clips.is_empty() {
                 let l = compute(self);
                 let area = l.main.cards_area;
                 for card in &l.main.cards {
@@ -5461,7 +5845,7 @@ impl App {
         }
         let l = compute(self);
         self.gallery_scroll = self.gallery_scroll.clamp(0.0, l.main.max_scroll);
-        for i in 0..3 {
+        for i in 0..4 {
             self.settings_scroll[i] = self.settings_scroll[i].clamp(0.0, l.settings.max_scroll);
         }
         self.popup = None;
@@ -5883,9 +6267,29 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
     }
     let audio_apps = list_audio_apps();
     let save_dir = config.resolved_save_dir();
-    let mut clips = gallery::list_clips(&save_dir);
-    gallery::sort_clips(&mut clips, SortOrder::Newest);
+    let watch_dirs = config.resolved_watch_dirs();
     let library = Library::load();
+    let (mut raw_clips, capped) = gallery::list_from_dirs(&watch_dirs, gallery::MAX_FOLDER_ENTRIES);
+    for clip in &mut raw_clips {
+        clip.session_id = library.session_id(&clip.path);
+    }
+    let mut clips = gallery::group_sessions(raw_clips);
+    gallery::sort_clips(&mut clips, SortOrder::Newest);
+    let folder_notice = if capped.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "Entry limit reached ({} per folder): {}",
+            gallery::MAX_FOLDER_ENTRIES,
+            capped
+                .iter()
+                .map(|d| d.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    };
+    let watch_snapshot = gallery::watch_fingerprint(&watch_dirs, gallery::MAX_FOLDER_ENTRIES);
+    let used_bytes: u64 = watch_dirs.iter().map(|d| storage::dir_size(d)).sum();
 
     let voice_lang = voice::detect_language();
     match &voice_lang {
@@ -5919,7 +6323,7 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         cameras,
         audio_apps,
         gallery_scroll: 0.0,
-        settings_scroll: [0.0; 3],
+        settings_scroll: [0.0; 4],
         last_clip_count: 0,
         last_event: 0,
         last_status: Status::default(),
@@ -5946,6 +6350,9 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         tag_edit: None,
         album_modal: None,
         album_pick: None,
+        confirm_remove: None,
+        folder_notice,
+        watch_snapshot,
         sort_order: SortOrder::Newest,
         filter: Filter::All,
         tab: Tab::Library,
@@ -5962,7 +6369,7 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         player_muted: false,
         editor: None,
         editor_rx: None,
-        used_bytes: storage::dir_size(&save_dir),
+        used_bytes,
         drive: storage::drive_space(&save_dir),
         fullscreen: false,
         saved_placement: None,

@@ -10,20 +10,20 @@ use super::worker::Worker;
 use super::PlayerFrame;
 
 /// Eine geoeffnete Datei: Videoreader, Groesse, Dauer, Ton und erstes Bild.
-struct Session {
-    reader: IMFSourceReader,
-    keep: ReaderKeep,
-    vw: u32,
-    vh: u32,
-    duration: f64,
-    pcm: Option<PcmInfo>,
-    hw: bool,
-    first: Option<PlayerFrame>,
+pub(super) struct Session {
+    pub(super) reader: IMFSourceReader,
+    pub(super) keep: ReaderKeep,
+    pub(super) vw: u32,
+    pub(super) vh: u32,
+    pub(super) duration: f64,
+    pub(super) pcm: Option<PcmInfo>,
+    pub(super) hw: bool,
+    pub(super) first: Option<PlayerFrame>,
 }
 
 /// Oeffnet die Datei komplett (Video, Dauer, Ton, erstes Bild). Jeder Fehler
 /// hier fuehrt im Aufrufer zum Software-Fallback.
-unsafe fn open_session(path: &Path, with_d3d: bool) -> Result<Session> {
+pub(super) unsafe fn open_session(path: &Path, with_d3d: bool) -> Result<Session> {
     let (reader, hw, keep) = create_video_reader(path, with_d3d)?;
     let (vw, vh) = video_dimensions(&reader)
         .with_context(|| format!("read frame size (with_d3d={with_d3d})"))?;
@@ -59,8 +59,25 @@ unsafe fn open_session(path: &Path, with_d3d: bool) -> Result<Session> {
     })
 }
 
+/// Opens one part, trying hardware decode first and falling back to software.
+pub(super) unsafe fn open_best(path: &Path, prefer_hw: bool) -> Result<Session> {
+    if prefer_hw {
+        match open_session(path, true) {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                log::warn(&format!(
+                    "Player: hardware decode not available ({e:#}); falling back to software."
+                ));
+                open_session(path, false)
+            }
+        }
+    } else {
+        open_session(path, false)
+    }
+}
+
 pub fn worker_main(
-    path: PathBuf,
+    paths: Vec<PathBuf>,
     notify: HWND,
     muted: bool,
     shared: Arc<Mutex<Shared>>,
@@ -78,24 +95,20 @@ pub fn worker_main(
         return;
     }
 
-    // Erst Hardware-Decode versuchen; jeder Fehler (Reader, Media-Type, erstes
-    // Bild) faellt sauber auf Software-Decode zurueck statt abzubrechen.
-    let opened = match unsafe { open_session(&path, true) } {
-        Ok(s) => Ok(s),
-        Err(e) => {
-            log::warn(&format!(
-                "Player: hardware decode not available ({e:#}); falling back to software."
-            ));
-            unsafe { open_session(&path, false) }
-        }
-    };
+    let first_path = paths
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("clip.mp4"));
+    // Erst Hardware-Decode versuchen; jeder Fehler faellt sauber auf
+    // Software-Decode zurueck statt abzubrechen.
+    let opened = unsafe { open_best(&first_path, true) };
 
     let Session {
         reader,
         keep,
         vw,
         vh,
-        duration,
+        duration: first_duration,
         pcm,
         hw,
         first,
@@ -123,8 +136,38 @@ pub fn worker_main(
     };
     let has_audio = pcm.as_ref().is_some_and(|p| p.has_signal) && wave.is_some();
 
+    // Duration per part for the continuous session timeline. Long recording
+    // segments are MP4; the first part falls back to the Media Foundation
+    // duration when the fast MP4 header read returns nothing.
+    let mut part_durations: Vec<f64> = paths
+        .iter()
+        .map(|p| crate::gallery::mp4_duration_secs(p).unwrap_or(0.0))
+        .collect();
+    if part_durations.first().copied().unwrap_or(0.0) <= 0.0 {
+        if let Some(d) = part_durations.first_mut() {
+            *d = first_duration;
+        }
+    }
+    let mut part_offsets = Vec::with_capacity(paths.len());
+    let mut total_duration = 0.0;
+    for d in &part_durations {
+        part_offsets.push(total_duration);
+        total_duration += d.max(0.0);
+    }
+    if total_duration <= 0.0 {
+        total_duration = first_duration;
+    }
+    let current_part_duration = part_durations.first().copied().unwrap_or(first_duration).max(0.0);
     let mut worker = Worker {
-        path,
+        paths,
+        part_index: 0,
+        part_offsets,
+        session_offset: 0.0,
+        current_part_duration: if current_part_duration > 0.0 {
+            current_part_duration
+        } else {
+            first_duration
+        },
         reader,
         _keep: keep,
         vw,
@@ -133,7 +176,7 @@ pub fn worker_main(
         shared,
         pcm: if has_audio { pcm } else { None },
         wave: if has_audio { wave } else { None },
-        duration,
+        duration: total_duration,
         playing: false,
         muted,
         finished: false,
@@ -144,7 +187,7 @@ pub fn worker_main(
     };
     worker.sync_shared();
     if init_tx
-        .send(Ok((duration, has_audio, hw, vw, vh, first)))
+        .send(Ok((total_duration, has_audio, hw, vw, vh, first)))
         .is_err()
     {
         unsafe {

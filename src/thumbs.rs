@@ -17,13 +17,20 @@ pub fn thumbs_dir() -> PathBuf {
     crate::config::Config::app_data_dir().join("thumbs")
 }
 
-/// Cached thumbnail path for a clip file (`thumbs\<clip file name>.jpg`).
+/// Stable 64-bit FNV-1a hash of the full path (case-insensitive), so equal
+/// file names in two watched folders never collide.
+pub fn path_hash(clip: &Path) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in clip.to_string_lossy().to_lowercase().bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Cached thumbnail path for a clip file (`thumbs\<path hash>.jpg`).
 pub fn thumb_path_for(clip: &Path) -> PathBuf {
-    let name = clip
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "clip".to_string());
-    thumbs_dir().join(format!("{name}.jpg"))
+    thumbs_dir().join(format!("{:016x}.jpg", path_hash(clip)))
 }
 
 /// Preview image for a card: screenshots use the picture itself, videos the
@@ -232,9 +239,11 @@ mod tests {
 
     #[test]
     fn thumb_path_is_in_cache_dir() {
-        let p = thumb_path_for(Path::new("C:\\Videos\\saintclip_20261219_120000.mp4"));
-        assert_eq!(p.file_name().unwrap(), "saintclip_20261219_120000.mp4.jpg");
-        assert!(p.to_string_lossy().contains("thumbs"));
+        let a = thumb_path_for(Path::new("C:\\Videos\\saintclip_20261219_120000.mp4"));
+        let b = thumb_path_for(Path::new("D:\\Clips\\saintclip_20261219_120000.mp4"));
+        assert_ne!(a, b);
+        assert!(a.to_string_lossy().contains("thumbs"));
+        assert_eq!(thumb_path_for(Path::new("C:\\Videos\\saintclip_20261219_120000.mp4")), a);
         assert_eq!(
             preview_for(Path::new("C:\\Videos\\shot.png"), true),
             Some(PathBuf::from("C:\\Videos\\shot.png"))
