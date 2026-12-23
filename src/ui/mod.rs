@@ -3174,7 +3174,7 @@ impl App {
                 } else if changed > 0 {
                     log::info(&format!(
                         "{}: {} clip(s)",
-                        if target { "Favourite" } else { "Unfavourite" },
+                        if target { "Favorite" } else { "Unfavorite" },
                         changed
                     ));
                 }

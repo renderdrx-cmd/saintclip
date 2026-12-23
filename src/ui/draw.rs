@@ -1140,9 +1140,9 @@ impl Renderer {
                 s,
             )?;
             let fav_label = if app.all_selected_favorite() {
-                "Unfavourite"
+                "Unfavorite"
             } else {
-                "Favourite"
+                "Favorite"
             };
             for (act, rect, label) in [
                 (super::BulkAct::SelectAll, m.sel_select_all, "Select all"),

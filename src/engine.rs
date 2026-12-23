@@ -1387,7 +1387,7 @@ fn run_engine(
                     }
                     continue;
                 }
-                log::error(&format!("Video-Encoder: {message}"));
+                log::error(&format!("Video encoder: {message}"));
                 let msg = "Recording stopped because the encoder failed. Try again or choose CPU in Settings → Quality.".to_string();
                 set_status(status, |s| {
                     s.encoder = "Error".to_string();

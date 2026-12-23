@@ -119,7 +119,7 @@ impl Player {
             }
             Err(_) => {
                 let _ = join.join();
-                Err(anyhow!("Player-Thread antwortet nicht"))
+                Err(anyhow!("Player thread does not respond"))
             }
         }
     }
@@ -163,7 +163,7 @@ impl Player {
                     audio_track: 0,
                     hw_decode: false,
                     finished: true,
-                    error: Some("Player-Zustand nicht lesbar".into()),
+                    error: Some("Player state could not be read".into()),
                 }
             }
         };
