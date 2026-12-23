@@ -436,6 +436,7 @@ pub struct VideoEncoder {
     config_dirty: bool,
     frame_duration: i64,
     drain_done: bool,
+    first_input_logged: bool,
 }
 
 impl VideoEncoder {
@@ -482,6 +483,31 @@ impl VideoEncoder {
         }
         unsafe { transform.SetInputType(0, &in_type, 0) }
             .with_context(|| format!("{name}: NV12 input type {}x{} is not accepted", params.width, params.height))?;
+
+        // Log what the MFT really accepted for the input (size, stride) so a
+        // size/stride mismatch between the sample buffer and the encoder is
+        // visible in the log instead of only showing up as a ProcessOutput error.
+        {
+            let calc = unsafe { MFCalculateImageSize(&MFVideoFormat_NV12, params.width, params.height) };
+            let mut accepted = String::from("not readable");
+            if let Ok(acc) = unsafe { transform.GetInputCurrentType(0) } {
+                let fs = unsafe { acc.GetUINT64(&MF_MT_FRAME_SIZE) }.unwrap_or(0);
+                let stride = unsafe { acc.GetUINT32(&MF_MT_DEFAULT_STRIDE) }.unwrap_or(0) as i32;
+                accepted = format!("{}x{}, stride {}", fs >> 32, fs & 0xFFFF_FFFF, stride);
+            }
+            let d3d11 = unsafe { attrs.GetUINT32(&MF_SA_D3D11_AWARE) }.unwrap_or(0) != 0;
+            log::info(&format!(
+                "Video encoder input check {}: NV12 {}x{} stride {} -> MFCalculateImageSize {:?}, accepted {}, D3D11-aware {}, sample buffer {} bytes",
+                name,
+                params.width,
+                params.height,
+                params.width,
+                calc,
+                accepted,
+                d3d11,
+                params.width as usize * params.height as usize * 3 / 2
+            ));
+        }
 
         // --- Codec properties (if supported) ---
         if let Ok(api) = transform.cast::<ICodecAPI>() {
@@ -534,6 +560,7 @@ impl VideoEncoder {
             config_dirty: false,
             frame_duration,
             drain_done: false,
+            first_input_logged: false,
         };
         enc.refresh_sequence_header();
         guard.disarm();
@@ -592,6 +619,11 @@ impl VideoEncoder {
                 Ok(t) => match unsafe { self.transform.SetOutputType(0, &t, 0) } {
                     Ok(()) => {
                         self.refresh_sequence_header();
+                        log::info(&format!(
+                            "Video encoder {}: new output type #{i} set after stream change, sequence header {}",
+                            self.label,
+                            if self.config.is_some() { "present" } else { "missing" }
+                        ));
                         return Ok(());
                     }
                     Err(e) => last_err = Some(e),
@@ -605,7 +637,12 @@ impl VideoEncoder {
         })
     }
 
-    fn process_one_output(&mut self) -> Result<OutputStep> {
+    /// `drain_cont`: this call continues draining the output of an event that
+    /// already delivered a sample. Async MFTs such as the Intel QSV encoder
+    /// answer such a call (no pending METransformHaveOutput) with E_UNEXPECTED
+    /// (0x8000FFFF) instead of MF_E_TRANSFORM_NEED_MORE_INPUT. That is not an
+    /// error: the output is drained and the next event is awaited.
+    fn process_one_output(&mut self, drain_cont: bool) -> Result<OutputStep> {
         let owned_sample = if self.output_provided_by_mft {
             None
         } else {
@@ -643,6 +680,9 @@ impl VideoEncoder {
             }
             Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(OutputStep::NeedMoreInput),
             Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => Ok(OutputStep::StreamChanged),
+            Err(e) if drain_cont && self.is_async && e.code().0 == 0x8000FFFFu32 as i32 => {
+                Ok(OutputStep::NeedMoreInput)
+            }
             Err(e) => Err(anyhow!("ProcessOutput failed: {e}")),
         }
     }
@@ -722,16 +762,29 @@ impl VideoEncoder {
             } else if ev_type == METransformHaveOutput.0 as u32 {
                 // An async MFT may queue more than one output sample behind one
                 // event. Drain ProcessOutput until the MFT needs more input.
+                let mut first = true;
                 loop {
-                    match self.process_one_output()? {
+                    match self.process_one_output(!first)? {
                         OutputStep::Sample { data, pts, duration } => {
                             self.handle_output_data(data, pts, duration, outputs)?
                         }
                         OutputStep::NeedMoreInput => break,
                         OutputStep::StreamChanged => {
+                            // The first ProcessOutput of QSV/Intel MFTs answers with
+                            // a stream change (the real output type arrives here).
+                            // Do NOT call ProcessOutput again right away: an async
+                            // MFT returns E_UNEXPECTED (0x8000FFFF = "Catastrophic
+                            // failure") without a new METransformHaveOutput event.
+                            // Set the new output type and go back to the event loop.
+                            log::info(&format!(
+                                "Video encoder {}: output type changed (stream change), waiting for the next output event",
+                                self.label
+                            ));
                             self.renegotiate_output()?;
+                            break;
                         }
                     }
+                    first = false;
                 }
             } else if ev_type == METransformDrainComplete.0 as u32 {
                 self.drain_done = true;
@@ -744,6 +797,14 @@ impl VideoEncoder {
 
     fn submit(&mut self, frame: RawVideoFrame) -> Result<()> {
         let duration = frame.duration.max(1);
+        if !self.first_input_logged {
+            self.first_input_logged = true;
+            let len = unsafe { frame.sample.0.GetTotalLength() }.unwrap_or(0);
+            log::info(&format!(
+                "Video encoder {} first input sample: {} bytes, pts {}, duration {}",
+                self.label, len, frame.pts, duration
+            ));
+        }
         unsafe {
             frame.sample.0.SetSampleTime(frame.pts)?;
             frame.sample.0.SetSampleDuration(duration)?;
@@ -759,7 +820,7 @@ impl VideoEncoder {
     fn feed_sync(&mut self, frame: RawVideoFrame, outputs: &mut Vec<RawEncodedVideo>) -> Result<()> {
         self.submit(frame)?;
         loop {
-            match self.process_one_output()? {
+            match self.process_one_output(false)? {
                 OutputStep::Sample { data, pts, duration } => {
                     // Software encoders may first deliver a stream change.
                     self.handle_output_data(data, pts, duration, outputs)?;
@@ -832,12 +893,24 @@ impl VideoEncoder {
     /// sync and async MFTs; stops when the MFT needs more input.
     fn drain_available_outputs(&mut self, outputs: &mut Vec<RawEncodedVideo>) -> Result<()> {
         loop {
-            match self.process_one_output()? {
+            // No output event is pending here, so an async MFT may answer the
+            // first call with E_UNEXPECTED: that means "no more output now".
+            match self.process_one_output(true)? {
                 OutputStep::Sample { data, pts, duration } => {
                     self.handle_output_data(data, pts, duration, outputs)?;
                 }
                 OutputStep::NeedMoreInput => break,
-                OutputStep::StreamChanged => self.renegotiate_output()?,
+                OutputStep::StreamChanged => {
+                    log::info(&format!(
+                        "Video encoder {}: output type changed (stream change) while draining",
+                        self.label
+                    ));
+                    self.renegotiate_output()?;
+                    if self.is_async {
+                        // Wait for the next METransformHaveOutput event.
+                        break;
+                    }
+                }
             }
         }
         Ok(())

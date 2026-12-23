@@ -1992,6 +1992,12 @@ fn run_engine(
                     if !only_separate_changed {
                         audio_ring.clear();
                         audio_mic_ring.clear();
+                    } else if config.separate_audio_tracks {
+                        // Separate tracks switched on: the old mixed track is the
+                        // only history before the switch. Start the microphone
+                        // track with the same history so a clip saved right after
+                        // the switch has two full-length tracks.
+                        audio_mic_ring = audio_ring.clone();
                     }
                     audio_gen = audio_gen.wrapping_add(1).max(1);
                     audio = Some(start_audio_state(

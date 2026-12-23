@@ -98,13 +98,14 @@ impl Player {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 log::info(&format!(
-                    "Player: '{}' {}x{}, {:.1} s, Hardware-Decode {}, Audio {}",
+                    "Player: '{}' {}x{}, {:.1} s, Hardware-Decode {}, Audio {} ({} track(s))",
                     file,
                     w,
                     h,
                     duration,
                     if hw_decode { "yes" } else { "no" },
-                    if has_audio { "yes" } else { "no" }
+                    if audio_tracks > 0 { "yes" } else { "no" },
+                    audio_tracks
                 ));
                 Ok(Player {
                     tx,

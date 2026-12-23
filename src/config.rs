@@ -1129,6 +1129,8 @@ pub fn prepare_game_dir(base: &Path, game: Option<&str>) -> (PathBuf, Option<Str
     }
     match fs::create_dir(&dir) {
         Ok(()) => (dir, None),
+        // Already there (created by another save in the meantime): use it.
+        Err(_) if dir.is_dir() => (dir, None),
         Err(e) => (
             base.to_path_buf(),
             Some(format!(

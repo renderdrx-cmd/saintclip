@@ -38,6 +38,7 @@ pub struct ClipRange {
     pub wanted_start_pts: i64,
 }
 
+#[derive(Clone)]
 pub struct SampleRing {
     samples: VecDeque<EncodedSample>,
     /// Maximum retention time in 100 ns from the newest packet.
