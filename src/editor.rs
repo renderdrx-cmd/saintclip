@@ -592,6 +592,19 @@ fn track_pts_us(track: &Track) -> Vec<i64> {
     out
 }
 
+/// Presentation times in 100 ns units, taken directly from the track's own
+/// time base (mdhd timescale and sample durations). The MP4 writer works in
+/// 100 ns, so times in microseconds must never be passed as 100 ns.
+fn track_pts_100ns(track: &Track) -> Vec<i64> {
+    let mut out = Vec::with_capacity(track.durations.len());
+    let mut t: u64 = 0;
+    for &d in &track.durations {
+        out.push(((t as u128 * 10_000_000) / track.timescale as u128) as i64);
+        t += d as u64;
+    }
+    out
+}
+
 /// Reads duration and keyframe times (seconds) for the editor timeline.
 /// Returns `None` when the file is not a readable H.264/AAC MP4.
 pub fn read_clip_meta(path: &Path) -> Option<ClipMeta> {
@@ -633,8 +646,9 @@ pub fn remux_trim(bytes: &[u8], start_us: i64, end_us: i64) -> Result<Vec<u8>> {
         video.sps.len() >= 4 && video.pps.len() >= 2 && video.width >= 2 && video.height >= 2,
         "H.264 parameter sets missing"
     );
-    let v_pts = track_pts_us(video);
-    let (vs, ve) = trim_indices(&v_pts, &video.keys, start_us, end_us)
+    let v_pts_us = track_pts_us(video);
+    let v_pts_100ns = track_pts_100ns(video);
+    let (vs, ve) = trim_indices(&v_pts_us, &video.keys, start_us, end_us)
         .ok_or_else(|| anyhow!("trim start is not on a keyframe"))?;
     ensure!(
         video.keys.get(vs).copied().unwrap_or(false),
@@ -650,14 +664,14 @@ pub fn remux_trim(bytes: &[u8], start_us: i64, end_us: i64) -> Result<Vec<u8>> {
     let default_dur_100ns = (10_000_000 / fps.max(1) as i64).max(1);
 
     let mut v_samples = Vec::with_capacity(ve - vs);
-    let base_pts = v_pts[vs];
+    let base_pts_100ns = v_pts_100ns[vs];
     for i in vs..ve {
         let off = video.offsets[i] as usize;
         let size = video.sizes[i] as usize;
         ensure!(off + size <= bytes.len(), "sample outside file");
-        let pts = (v_pts[i] - base_pts).max(0);
+        let pts = (v_pts_100ns[i] - base_pts_100ns).max(0);
         let dur = if i + 1 < ve {
-            (v_pts[i + 1] - v_pts[i]).max(1)
+            (v_pts_100ns[i + 1] - v_pts_100ns[i]).max(1)
         } else {
             default_dur_100ns
         };
@@ -694,20 +708,23 @@ pub fn remux_trim(bytes: &[u8], start_us: i64, end_us: i64) -> Result<Vec<u8>> {
             None
         };
         if let Some((channels, asc)) = layout {
-            let a_pts = track_pts_us(audio);
+            let a_pts_us = track_pts_us(audio);
+            let a_pts_100ns = track_pts_100ns(audio);
             let frame_us = (AAC_SAMPLES_PER_FRAME as i64 * 1_000_000) / 48_000;
+            let frame_100ns =
+                ((AAC_SAMPLES_PER_FRAME as i64 * 10_000_000) / 48_000).max(1);
             let mut a_samples = Vec::new();
-            for (i, &p) in a_pts.iter().enumerate() {
-                if p + frame_us <= start_us || p >= end_us {
+            for (i, &p_us) in a_pts_us.iter().enumerate() {
+                if p_us + frame_us <= start_us || p_us >= end_us {
                     continue;
                 }
                 let off = audio.offsets[i] as usize;
                 let size = audio.sizes[i] as usize;
                 ensure!(off + size <= bytes.len(), "audio sample outside file");
-                let pts = (p - base_pts).max(0);
+                let pts = (a_pts_100ns[i] - base_pts_100ns).max(0);
                 a_samples.push(crate::buffer::EncodedSample {
                     pts,
-                    duration: frame_us,
+                    duration: frame_100ns,
                     data: bytes[off..off + size].to_vec(),
                     keyframe: true,
                     audio_system_peak: 0.0,
@@ -1159,7 +1176,7 @@ pub fn save_edit(req: &SaveRequest) -> Result<SaveDone> {
             crate::log::info(&format!("Editor: re-encode needed: {reason}."));
         }
     }
-    let (out, label) = reencode(&req)?;
+    let (out, label) = reencode(req)?;
     let path = write_atomic(&req.save_dir, &out, now)?;
     let method = format!("reencode:{label}");
     crate::log::info(&format!(
@@ -1873,6 +1890,104 @@ mod tests {
             }
             other => panic!("expected remux, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn remux_trim_keeps_source_length_and_frame_timing() {
+        let mk = |pts: i64, data: Vec<u8>, key: bool, dur: i64| EncodedSample {
+            pts,
+            duration: dur,
+            data,
+            keyframe: key,
+            audio_system_peak: 0.0,
+            audio_mic_peak: 0.0,
+            black: false,
+        };
+        let fps = 60i64;
+        let frame = 10_000_000 / fps;
+        // 10 s at 60 fps: remux must stay 10 s, not 1 s.
+        let video: Vec<EncodedSample> = (0..600i64)
+            .map(|i| {
+                mk(
+                    i * frame,
+                    vec![0, 0, 0, 2, if i % 60 == 0 { 0x65 } else { 0x41 }, i as u8],
+                    i % 60 == 0,
+                    frame,
+                )
+            })
+            .collect();
+        let audio: Vec<EncodedSample> = (0..470i64)
+            .map(|i| mk(i * 213_333, vec![0x21, i as u8, 0x10], true, 213_333))
+            .collect();
+        let bytes = build_mp4(
+            &Mp4VideoInput {
+                width: 320,
+                height: 180,
+                fps: fps as u32,
+                sps: vec![0x67, 0x42, 0x00, 0x1E],
+                pps: vec![0x68, 0xCE, 0x3C, 0x80],
+                samples: video,
+            },
+            Some(&Mp4AudioInput {
+                sample_rate: 48_000,
+                channels: 2,
+                asc: AAC_LC_48K_STEREO_ASC.to_vec(),
+                bitrate_bps: 160_000,
+                samples: audio,
+            }),
+        )
+        .unwrap();
+        let out = remux_trim(&bytes, 0, 10_000_000).unwrap();
+        let tracks = parse_tracks(&out).unwrap();
+        let video = tracks.iter().find(|t| &t.handler == b"vide").unwrap();
+        let vdur = parse_track_duration_secs(video);
+        assert!((vdur - 10.0).abs() < 0.05, "remuxed video duration {vdur}");
+        // 60 fps = 16.6 ms per frame in the output track (1500 ticks at 90 kHz).
+        let avg = video.durations.iter().map(|&d| d as f64).sum::<f64>()
+            / video.durations.len().max(1) as f64;
+        let avg_ms = avg / video.timescale as f64 * 1000.0;
+        assert!((avg_ms - 16.6).abs() < 0.3, "avg frame duration {avg_ms} ms");
+    }
+
+    #[test]
+    fn reencode_output_keeps_two_audio_tracks() {
+        let mk = |pts: i64, data: Vec<u8>, key: bool| EncodedSample {
+            pts,
+            duration: 333_333,
+            data,
+            keyframe: key,
+            audio_system_peak: 0.0,
+            audio_mic_peak: 0.0,
+            black: false,
+        };
+        let video: Vec<EncodedSample> = (0..30)
+            .map(|i| mk(i * 333_333, vec![0, 0, 0, 2, if i == 0 { 0x65 } else { 0x41 }, i as u8], i == 0))
+            .collect();
+        let audio = |tag: u8| Mp4AudioInput {
+            sample_rate: 48_000,
+            channels: 1,
+            asc: AAC_LC_48K_MONO_ASC.to_vec(),
+            bitrate_bps: 160_000,
+            samples: (0..47u8)
+                .map(|i| mk(i as i64 * 213_333, vec![tag, i, 0x10], true))
+                .collect(),
+        };
+        let out = build_mp4_tracks(
+            &Mp4VideoInput {
+                width: 320,
+                height: 180,
+                fps: 30,
+                sps: vec![0x67, 0x42, 0x00, 0x1E],
+                pps: vec![0x68, 0xCE, 0x3C, 0x80],
+                samples: video,
+            },
+            &[audio(0x21), audio(0x31)],
+        )
+        .unwrap();
+        validate_export(&out, 30, 30, 2).unwrap();
+        let tracks = parse_tracks(&out).unwrap();
+        assert_eq!(tracks.iter().filter(|t| &t.handler == b"soun").count(), 2);
+        assert_eq!(out.windows(4).filter(|w| *w == b"mp4a").count(), 2);
     }
 
     #[test]

@@ -308,6 +308,7 @@ pub fn should_release_fallback(used_for_save: bool, primary_covers_max_clip: boo
 /// Policy for a profile switch while an older bridge ring already exists.
 /// A partly filled ring does not replace a full older bridge (it is dropped
 /// instead), so at most one old ring pair is alive at any time.
+#[allow(dead_code)]
 pub fn keep_switched_bridge(has_fallback: bool, old_video_covers_clip: bool) -> bool {
     !has_fallback || old_video_covers_clip
 }

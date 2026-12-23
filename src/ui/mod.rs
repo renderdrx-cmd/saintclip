@@ -376,6 +376,7 @@ pub struct App {
     audio_drag: Option<String>,
     gallery_scroll: f32,
     settings_scroll: [f32; SETTINGS_SECTION_COUNT],
+    settings_nav_scroll: f32,
     settings_search: String,
     settings_search_focus: bool,
     last_clip_count: u32,
@@ -3769,7 +3770,11 @@ impl App {
             .nav_groups
             .iter()
             .flat_map(|(_, _, rows)| rows.iter())
-            .find(|(_, rect)| rect.contains(x, y))
+            .find(|(_, rect)| {
+                rect.contains(x, y)
+                    && rect.bottom() > sl.nav_area.y
+                    && rect.y < sl.nav_area.bottom()
+            })
             .map(|(sec, _)| *sec);
         if let Some(sec) = clicked_nav {
             self.settings_section = sec;
@@ -4268,6 +4273,18 @@ impl App {
                     .clamp(0.0, l.main.max_scroll);
             }
             View::Settings => {
+                if l.settings.nav_area.contains(self.mouse.0, self.mouse.1)
+                    || (l.settings.sidebar.contains(self.mouse.0, self.mouse.1)
+                        && self.mouse.1 >= l.settings.nav_area.y
+                        && self.mouse.1 <= l.settings.nav_area.bottom())
+                {
+                    let step = 48.0 * self.scale;
+                    self.settings_nav_scroll = (self.settings_nav_scroll
+                        - (delta as f32 / 120.0) * step)
+                        .clamp(0.0, l.settings.max_nav_scroll);
+                    self.invalidate();
+                    return;
+                }
                 if !l.settings.content.contains(self.mouse.0, self.mouse.1) {
                     return;
                 }
@@ -4598,9 +4615,16 @@ impl App {
         ed.saving = true;
         ed.text_active = false;
         ed.notice = Some("Saving…".into());
+        // Exports stay next to the source clip (its own game folder), not in
+        // the top-level save folder.
+        let source_dir = ed
+            .path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| self.config.resolved_save_dir());
         let req = editor::SaveRequest {
             source: ed.path.clone(),
-            save_dir: self.config.resolved_save_dir(),
+            save_dir: source_dir,
             in_secs: ed.in_pos,
             out_secs: ed.out_pos,
             duration_secs: ed.duration,
@@ -4787,8 +4811,12 @@ impl App {
                 None => return,
             };
             let tl = e.timeline;
-            let in_x = tl.x + (in_pos / dur) as f32 * tl.w;
-            let out_x = tl.x + (out_pos / dur) as f32 * tl.w;
+            // Handles stay inside the timeline (3 px inset), so the Out handle
+            // at the clip end is never outside the clickable timeline.
+            let edge = 3.0 * scale;
+            let track_w = (tl.w - 2.0 * edge).max(1.0);
+            let in_x = tl.x + edge + (in_pos / dur) as f32 * track_w;
+            let out_x = tl.x + edge + (out_pos / dur) as f32 * track_w;
             let near_in = (x - in_x).abs() <= 12.0 * scale;
             let near_out = (x - out_x).abs() <= 12.0 * scale;
             let secs = self.editor_timeline_secs(l, x);
@@ -5938,13 +5966,19 @@ impl App {
                     play_alert(&self.config);
                 }
                 if self.config.toast {
-                    let label = match st.last_kind.as_str() {
-                        "long" => "Long recording saved",
-                        "screenshot" => "Screenshot saved",
-                        _ => "Clip saved",
+                    let label: String = match st.last_kind.as_str() {
+                        "long" => "Long recording saved".to_string(),
+                        "screenshot" => "Screenshot saved".to_string(),
+                        _ => {
+                            if st.message.starts_with("Clip saved") {
+                                st.message.clone()
+                            } else {
+                                "Clip saved".to_string()
+                            }
+                        }
                     };
                     if let Some(t) = self.toast.as_mut() {
-                        t.show(label, &self.config.toast_position);
+                        t.show(&label, &self.config.toast_position);
                     }
                 }
             }
@@ -6628,6 +6662,7 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         audio_apps,
         gallery_scroll: 0.0,
         settings_scroll: [0.0; SETTINGS_SECTION_COUNT],
+        settings_nav_scroll: 0.0,
         last_clip_count: 0,
         last_event: 0,
         last_status: Status::default(),

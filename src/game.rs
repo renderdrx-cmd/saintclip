@@ -99,14 +99,130 @@ pub fn is_known_game(exe: &str) -> bool {
     KNOWN_GAMES.iter().any(|g| *g == stem)
 }
 
-/// Display name from a process name: "foo.exe" -> "foo".
+/// Known game display names. Keys are lower case, without ".exe" and without
+/// engine suffixes such as "-win64-shipping".
+const DISPLAY_NAMES: &[(&str, &str)] = &[
+    ("valorant", "Valorant"),
+    ("cs2", "Counter-Strike 2"),
+    ("counter-strike", "Counter-Strike 2"),
+    ("counterstrike", "Counter-Strike 2"),
+    ("csgo", "Counter-Strike 2"),
+    ("minecraft", "Minecraft"),
+    ("fortnite", "Fortnite"),
+    ("fortniteclient", "Fortnite"),
+    ("r5apex", "Apex Legends"),
+    ("apexlegends", "Apex Legends"),
+    ("apex-legends", "Apex Legends"),
+    ("gta5", "Grand Theft Auto V"),
+    ("gtav", "Grand Theft Auto V"),
+    ("rocketleague", "Rocket League"),
+    ("roblox", "Roblox"),
+    ("robloxplayerbeta", "Roblox"),
+    ("league of legends", "League of Legends"),
+    ("leagueclientux", "League of Legends"),
+    ("dota2", "Dota 2"),
+    ("overwatch", "Overwatch"),
+    ("overwatch2", "Overwatch 2"),
+    ("witcher3", "The Witcher 3"),
+    ("cyberpunk2077", "Cyberpunk 2077"),
+    ("eldenring", "Elden Ring"),
+    ("pubg", "PUBG"),
+    ("tslgame", "PUBG"),
+    ("rustclient", "Rust"),
+    ("dayz", "DayZ"),
+    ("arma3", "Arma 3"),
+    ("bf2042", "Battlefield 2042"),
+    ("forzahorizon5", "Forza Horizon 5"),
+    ("rainbowsix", "Rainbow Six Siege"),
+    ("rainbowsix_dx11", "Rainbow Six Siege"),
+    ("warframe", "Warframe"),
+    ("destiny2", "Destiny 2"),
+    ("escapefromtarkov", "Escape from Tarkov"),
+    ("wow", "World of Warcraft"),
+    ("worldofwarcraft", "World of Warcraft"),
+    ("genshinimpact", "Genshin Impact"),
+    ("starrail", "Honkai: Star Rail"),
+    ("wuthering", "Wuthering Waves"),
+    ("deadlock", "Deadlock"),
+    ("marvel", "Marvel Rivals"),
+    ("rivals", "Marvel Rivals"),
+];
+
+/// Removes engine/file suffixes from a game process name (case-insensitive).
+fn game_stem(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let mut cut = 0usize;
+        for suffix in [
+            ".exe",
+            "-win64-shipping-win64",
+            "-win64-shipping",
+            "-shipping-win64",
+            "-win64",
+            "-shipping",
+            "_win64",
+            "_x64",
+            "-x64",
+            " shipping",
+            " client",
+            "-client",
+            "_client",
+        ] {
+            if lower.ends_with(suffix) && s.len() > suffix.len() {
+                cut = cut.max(suffix.len());
+            }
+        }
+        if cut == 0 {
+            break;
+        }
+        s.truncate(s.len() - cut);
+        s = s.trim().trim_end_matches(['-', '_', ' ']).to_string();
+    }
+    s
+}
+
+/// Clean display name for a game process or exe name. Used for the game
+/// subfolder and for the automatic tag, so both always match.
+/// Example: "VALORANT-Win64-Shipping.exe" -> "Valorant".
+pub fn clean_game_name(raw: &str) -> String {
+    let stem = game_stem(raw);
+    let key = stem.to_ascii_lowercase();
+    if let Some((_, name)) = DISPLAY_NAMES
+        .iter()
+        .find(|(k, _)| *k == key)
+    {
+        return (*name).to_string();
+    }
+    // Unknown game: title case each word, keep normal word separators as
+    // spaces ("my_game" -> "My Game", "supergame" -> "Supergame").
+    let mut out = String::with_capacity(stem.len());
+    let mut start_word = true;
+    for ch in stem.chars() {
+        if ch == '-' || ch == '_' || ch == ' ' {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+            start_word = true;
+        } else if start_word {
+            out.extend(ch.to_uppercase());
+            start_word = false;
+        } else {
+            out.extend(ch.to_lowercase());
+        }
+    }
+    let clean = out.trim().to_string();
+    if clean.is_empty() {
+        stem
+    } else {
+        clean
+    }
+}
+
+/// Display name from a process name: "VALORANT-Win64-Shipping.exe" ->
+/// "Valorant", "cs2.exe" -> "Counter-Strike 2".
 fn pretty_name(exe: &str) -> String {
-    let stem = exe
-        .trim()
-        .strip_suffix(".exe")
-        .or_else(|| exe.trim().strip_suffix(".EXE"))
-        .unwrap_or(exe.trim());
-    stem.to_string()
+    clean_game_name(exe)
 }
 
 /// True for our own executable name (never a game).
@@ -452,8 +568,17 @@ mod tests {
 
     #[test]
     fn pretty_names() {
-        assert_eq!(pretty_name("cs2.exe"), "cs2");
+        assert_eq!(pretty_name("cs2.exe"), "Counter-Strike 2");
         assert_eq!(pretty_name("Game.EXE"), "Game");
-        assert_eq!(pretty_name("game"), "game");
+        assert_eq!(pretty_name("game"), "Game");
+        assert_eq!(pretty_name("VALORANT-Win64-Shipping.exe"), "Valorant");
+        assert_eq!(pretty_name("VALORANT-Win64-Shipping"), "Valorant");
+        assert_eq!(pretty_name("FortniteClient-Win64-Shipping.exe"), "Fortnite");
+        assert_eq!(pretty_name("GTA5.exe"), "Grand Theft Auto V");
+        assert_eq!(pretty_name("RocketLeague.exe"), "Rocket League");
+        assert_eq!(pretty_name("RobloxPlayerBeta.exe"), "Roblox");
+        assert_eq!(pretty_name("r5apex.exe"), "Apex Legends");
+        assert_eq!(pretty_name("my_game_x64.exe"), "My Game");
+        assert_eq!(pretty_name("SomeGame-Win64-Shipping-Win64.exe"), "Somegame");
     }
 }

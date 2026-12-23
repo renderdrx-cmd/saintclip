@@ -1850,7 +1850,19 @@ impl Renderer {
             true,
             s,
         )?;
-        // Grouped page list
+        // Grouped page list, clipped to the scrollable sidebar area.
+        let nav_clip = d2d_rect(Rect::new(
+            sl.sidebar.x,
+            sl.nav_area.y,
+            sl.sidebar.w,
+            sl.nav_area.h,
+        ));
+        unsafe {
+            self.rt().PushAxisAlignedClip(
+                &nav_clip,
+                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED,
+            );
+        }
         for (group, header, rows) in &sl.nav_groups {
             self.text(
                 group,
@@ -1885,6 +1897,13 @@ impl Renderer {
                     s,
                 )?;
             }
+        }
+        unsafe {
+            self.rt().PopAxisAlignedClip();
+        }
+        if let Some((track, thumb)) = sl.nav_scrollbar {
+            self.fill_round(track, track.w * 0.5, t.line, 1.0)?;
+            self.fill_round(thumb, thumb.w * 0.5, t.text, 0.35)?;
         }
         let ver_hover = sl.version.contains(mouse.0, mouse.1);
         self.text(
@@ -2825,8 +2844,11 @@ impl Renderer {
         let tl = e.timeline;
         self.fill_round(tl, 8.0 * s, t.line, 0.85)?;
         let dur = ed.duration.max(0.001);
-        let in_x = tl.x + (ed.in_pos / dur).clamp(0.0, 1.0) as f32 * tl.w;
-        let out_x = tl.x + (ed.out_pos / dur).clamp(0.0, 1.0) as f32 * tl.w;
+        let edge = 3.0 * s;
+        let track_x = tl.x + edge;
+        let track_w = (tl.w - 2.0 * edge).max(1.0);
+        let in_x = track_x + (ed.in_pos / dur).clamp(0.0, 1.0) as f32 * track_w;
+        let out_x = track_x + (ed.out_pos / dur).clamp(0.0, 1.0) as f32 * track_w;
         self.fill_round(
             Rect::new(in_x, tl.y, (out_x - in_x).max(1.0), tl.h),
             4.0 * s,

@@ -813,6 +813,57 @@ mod tests {
     }
 
     #[test]
+    fn video_dts_strictly_increases_for_1202_frames_at_60_fps() {
+        // Last-frame export with 1202 frames at 60 fps: every sample duration
+        // must be positive and the DTS grid strictly monotonic.
+        let fps = 60u32;
+        let frame = 10_000_000i64 / fps as i64;
+        let video: Vec<EncodedSample> = (0..1202i64)
+            .map(|i| {
+                let mut s = sample(
+                    i * frame,
+                    vec![0, 0, 0, 2, if i == 0 { 0x65 } else { 0x41 }, i as u8],
+                    i == 0,
+                );
+                s.duration = frame;
+                s
+            })
+            .collect();
+        let out = build_mp4(
+            &Mp4VideoInput {
+                width: 320,
+                height: 180,
+                fps,
+                sps: vec![0x67, 0x42, 0x00, 0x1E],
+                pps: vec![0x68, 0xCE, 0x3C, 0x80],
+                samples: video,
+            },
+            None,
+        )
+        .unwrap();
+        // Parse stts of the video track and sum to 1202 positive durations.
+        let stts_pos = out.windows(4).position(|w| w == b"stts").unwrap();
+        let entries = u32::from_be_bytes([
+            out[stts_pos + 8],
+            out[stts_pos + 9],
+            out[stts_pos + 10],
+            out[stts_pos + 11],
+        ]) as usize;
+        let mut total = 0u64;
+        let mut count = 0u64;
+        for i in 0..entries {
+            let p = stts_pos + 12 + i * 8;
+            let n = u32::from_be_bytes([out[p], out[p + 1], out[p + 2], out[p + 3]]) as u64;
+            let d = u32::from_be_bytes([out[p + 4], out[p + 5], out[p + 6], out[p + 7]]) as u64;
+            assert!(d > 0, "zero sample duration");
+            total += n * d;
+            count += n;
+        }
+        assert_eq!(count, 1202);
+        assert_eq!(total, 1202 * 1500);
+    }
+
+    #[test]
     fn two_audio_tracks_have_own_tracks_and_timing() {
         let video = Mp4VideoInput {
             width: 640,

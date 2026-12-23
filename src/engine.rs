@@ -12,9 +12,7 @@
 //! (Video bzw. Audio) neu gestartet.
 
 use crate::audio::{start_audio, AudioPipeline, AudioSourceState, AudioStats, VolumeControl};
-use crate::buffer::{
-    keep_switched_bridge, should_release_fallback, BridgeRings, EncodedSample, SampleRing,
-};
+use crate::buffer::{should_release_fallback, BridgeRings, EncodedSample, SampleRing};
 use crate::capture::{monitor_size, spawn_capture_worker, CaptureTarget, ShotControl};
 use crate::clip::{assemble_clip, write_clip, write_long_clip, ClipInput};
 use crate::config::Config;
@@ -635,8 +633,6 @@ enum BridgeRelease {
     AfterBridgeSave,
     /// A newer bridge ring replaces the old one.
     Replaced,
-    /// A very fast second switch: the partly filled ring is dropped too.
-    RapidSwitch,
     /// Capture, encoder or settings reset the bridge.
     Reset(&'static str),
 }
@@ -652,9 +648,6 @@ impl BridgeRelease {
             }
             BridgeRelease::Replaced => {
                 "Previous ring buffer released: replaced by a newer bridge ring.".to_string()
-            }
-            BridgeRelease::RapidSwitch => {
-                "Previous ring buffer released: rapid profile switch, both old rings are dropped and the new ring starts fresh.".to_string()
             }
             BridgeRelease::Reset(what) => {
                 format!("Previous ring buffer released: {what}.")
@@ -698,11 +691,18 @@ fn install_bridge_from_rings(
     };
     let fresh_video = SampleRing::new(config.video_retention_100ns());
     let old_video = std::mem::replace(video_ring, fresh_video);
-    let keep = keep_switched_bridge(
-        fallback.is_some(),
-        old_video.covers_clip(config.max_clip_seconds() as i64 * 10_000_000),
-    );
-    if keep {
+    let old_full =
+        old_video.covers_clip(config.max_clip_seconds() as i64 * 10_000_000);
+    // A reset (for example the hardware encoder falling back at startup) must
+    // never throw away a full older bridge ring just because the current ring
+    // is still filling. Keep the old bridge and drop only the fresh ring.
+    if fallback.is_some() && !old_full {
+        drop(old_video);
+        let fresh_audio = SampleRing::new(config.audio_retention_100ns());
+        drop(std::mem::replace(audio_ring, fresh_audio));
+        let fresh_mic = SampleRing::new(config.audio_retention_100ns());
+        drop(std::mem::replace(audio_mic_ring, fresh_mic));
+    } else {
         if fallback.is_some() {
             release_bridge(fallback, BridgeRelease::Replaced);
         }
@@ -723,15 +723,6 @@ fn install_bridge_from_rings(
             height: h,
             fps,
         });
-    } else {
-        drop(old_video);
-        if fallback.is_some() {
-            release_bridge(fallback, BridgeRelease::RapidSwitch);
-        }
-        let fresh_audio = SampleRing::new(config.audio_retention_100ns());
-        drop(std::mem::replace(audio_ring, fresh_audio));
-        let fresh_mic = SampleRing::new(config.audio_retention_100ns());
-        drop(std::mem::replace(audio_mic_ring, fresh_mic));
     }
     apply_buffer_limits(video_ring, audio_ring, audio_mic_ring, config);
 }
@@ -1560,6 +1551,9 @@ fn run_engine(
                 if let Some(v) = video.as_ref() {
                     let game_at_shot = detect_auto_tag();
                     let (dir, note) = config.resolve_target_dir_for(game_at_shot.as_deref());
+                    if let Some(note) = &note {
+                        log::warn(&format!("Screenshot folder fallback: {note}"));
+                    }
                     let _ = std::fs::create_dir_all(&dir);
                     screenshot_note = note;
                     screenshot_game = game_at_shot;
@@ -1809,8 +1803,20 @@ fn run_engine(
                     || new.separate_audio_tracks != config.separate_audio_tracks
                     || new.ptt_enabled != config.ptt_enabled
                     || new.noise_suppression != config.noise_suppression;
-                let channels_changed = new.audio_mono != config.audio_mono
-                    || new.separate_audio_tracks != config.separate_audio_tracks;
+                // Only a mono/stereo change makes old audio frames unusable.
+                // Enabling separate tracks keeps the old audio ring as a
+                // bridge for the game track, so the first clip is not silent
+                // or short while the new audio pipeline starts.
+                let channels_changed = new.audio_mono != config.audio_mono;
+                let only_separate_changed = new.separate_audio_tracks
+                    != config.separate_audio_tracks
+                    && !channels_changed
+                    && new.microphone == config.microphone
+                    && new.microphone_audio_enabled == config.microphone_audio_enabled
+                    && wants_app_mode(&new) == wants_app_mode(&config)
+                    && new.audio_bitrate_kbps == config.audio_bitrate_kbps
+                    && new.ptt_enabled == config.ptt_enabled
+                    && new.noise_suppression == config.noise_suppression;
                 let mode_changed = new.game_mode != config.game_mode
                     || new.game_detection != config.game_detection
                     || new.custom_games != config.custom_games;
@@ -1863,11 +1869,21 @@ fn run_engine(
                             // Keep a full earlier buffer if this one is only
                             // partly filled (rapid profile switches). At most
                             // one old ring pair is alive at any time.
-                            let keep = keep_switched_bridge(
-                                fallback.is_some(),
-                                old_video.covers_clip(config.clip_seconds as i64 * 10_000_000),
+                            let old_full = old_video.covers_clip(
+                                config.max_clip_seconds() as i64 * 10_000_000,
                             );
-                            if keep {
+                            if fallback.is_some() && !old_full {
+                                // The current ring is still filling and a good
+                                // older bridge already exists: keep that older
+                                // bridge, drop only the fresh ring.
+                                drop(old_video);
+                                let fresh_audio =
+                                    SampleRing::new(config.audio_retention_100ns());
+                                drop(std::mem::replace(&mut audio_ring, fresh_audio));
+                                let fresh_mic =
+                                    SampleRing::new(config.audio_retention_100ns());
+                                drop(std::mem::replace(&mut audio_mic_ring, fresh_mic));
+                            } else {
                                 if fallback.is_some() {
                                     release_bridge(&mut fallback, BridgeRelease::Replaced);
                                 }
@@ -1892,20 +1908,6 @@ fn run_engine(
                                     height: h,
                                     fps,
                                 });
-                            } else {
-                                // Drop both old rings and the older fallback,
-                                // and start with fresh rings; no stale ring
-                                // stays allocated.
-                                drop(old_video);
-                                if fallback.is_some() {
-                                    release_bridge(&mut fallback, BridgeRelease::RapidSwitch);
-                                }
-                                let fresh_audio =
-                                    SampleRing::new(config.audio_retention_100ns());
-                                drop(std::mem::replace(&mut audio_ring, fresh_audio));
-                                let fresh_mic =
-                                    SampleRing::new(config.audio_retention_100ns());
-                                drop(std::mem::replace(&mut audio_mic_ring, fresh_mic));
                             }
                             apply_buffer_limits(
                                 &mut video_ring,
@@ -1983,8 +1985,14 @@ fn run_engine(
                     if let Some(a) = audio.take() {
                         a.stop();
                     }
-                    audio_ring.clear();
-                    audio_mic_ring.clear();
+                    // When only "Separate audio tracks" changes, keep the old
+                    // audio ring as a bridge and let the new worker append to
+                    // it. Clearing it would leave the first clip with only a
+                    // few seconds of sound.
+                    if !only_separate_changed {
+                        audio_ring.clear();
+                        audio_mic_ring.clear();
+                    }
                     audio_gen = audio_gen.wrapping_add(1).max(1);
                     audio = Some(start_audio_state(
                         &config,
@@ -2254,6 +2262,9 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
             silent_aac: silent_aac.as_deref(),
         })?;
         let (save_dir, dir_note) = config.resolve_target_dir_for(game_at_save.as_deref());
+        if let Some(note) = &dir_note {
+            log::warn(&format!("Long recording folder fallback: {note}"));
+        }
         let path = write_long_clip(&save_dir, &bytes, SystemTime::now())?;
         shot.request_thumb(thumbs::thumb_path_for(&path));
         storage::enforce_limit(config);
@@ -2301,10 +2312,17 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
                 std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as f64 / (1024.0 * 1024.0)
             ));
             if no_audio {
-                log::warn(&format!(
-                    "Long recording saved with no audio: {} (result: no audio)",
-                    path.display()
-                ));
+                if separate {
+                    log::warn(&format!(
+                        "Long recording saved with silent audio tracks (2 tracks present, no signal in either): {}",
+                        path.display()
+                    ));
+                } else {
+                    log::warn(&format!(
+                        "Long recording saved with no audio: {} (result: no audio)",
+                        path.display()
+                    ));
+                }
             }
             if mic_silent {
                 log::warn(&format!(
@@ -2532,6 +2550,9 @@ fn handle_save(
         let audio_count = audio_samples.len();
         let audio_seconds = audio_count as f64 * 1024.0 / 48_000.0;
         let (save_dir, dir_note) = config.resolve_target_dir_for(game_at_save.as_deref());
+        if let Some(note) = &dir_note {
+            log::warn(&format!("Clip folder fallback: {note}"));
+        }
         let path = write_clip(&save_dir, &bytes, SystemTime::now())?;
         shot.request_thumb(thumbs::thumb_path_for(&path));
         storage::enforce_limit(config);
@@ -2678,6 +2699,11 @@ fn handle_save(
             );
             if has_audio {
                 log::info(&format!("Clip saved with audio: {} ({details})", path.display()));
+            } else if config.separate_audio_tracks {
+                log::warn(&format!(
+                    "Clip saved with silent audio tracks (2 tracks present, no signal in either): {} ({details})",
+                    path.display()
+                ));
             } else {
                 log::warn(&format!("Clip saved with no audio: {} ({details})", path.display()));
             }

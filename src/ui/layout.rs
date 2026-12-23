@@ -240,6 +240,8 @@ pub struct SettingsLayout {
     pub logo: Rect,
     pub back: Rect,
     pub search: Rect,
+    /// Visible area for the page list in the sidebar (clips scrolled rows).
+    pub nav_area: Rect,
     /// Group title, header rect, and the visible page rows of the group.
     pub nav_groups: Vec<(String, Rect, Vec<(Section, Rect)>)>,
     pub version: Rect,
@@ -247,6 +249,8 @@ pub struct SettingsLayout {
     pub widgets: Vec<Widget>,
     pub max_scroll: f32,
     pub scrollbar: Option<(Rect, Rect)>,
+    pub max_nav_scroll: f32,
+    pub nav_scrollbar: Option<(Rect, Rect)>,
 }
 
 pub struct Layout {
@@ -976,7 +980,9 @@ fn compute_settings(app: &super::App, s: f32, w: f32, h: f32) -> SettingsLayout 
     let version = Rect::new(px(SPACE_4, s), h - px(32.0, s), side_w - px(32.0, s), px(22.0, s));
     let query = app.settings_search.trim().to_lowercase();
     let mut nav_groups: Vec<(String, Rect, Vec<(Section, Rect)>)> = Vec::new();
-    let mut nav_y = px(128.0, s);
+    let nav_top = px(128.0, s);
+    let nav_bottom = (version.y - px(4.0, s)).max(nav_top + px(24.0, s));
+    let mut nav_y = nav_top;
     for (group, sections) in SETTINGS_GROUPS {
         let visible: Vec<Section> = sections
             .iter()
@@ -988,19 +994,42 @@ fn compute_settings(app: &super::App, s: f32, w: f32, h: f32) -> SettingsLayout 
         if visible.is_empty() {
             continue;
         }
-        let header = Rect::new(px(SPACE_4, s), nav_y, side_w - px(32.0, s), px(16.0, s));
-        nav_y += px(20.0, s);
+        // Compact rows so more pages fit at 150% DPI; if it still does not
+        // fit, the sidebar scrolls instead of cutting off pages.
+        let header = Rect::new(px(SPACE_4, s), nav_y, side_w - px(32.0, s), px(15.0, s));
+        nav_y += px(18.0, s);
         let mut rows = Vec::new();
         for sec in visible {
             rows.push((
                 sec,
-                Rect::new(px(SPACE_2, s), nav_y, side_w - px(16.0, s), px(28.0, s)),
+                Rect::new(px(SPACE_2, s), nav_y, side_w - px(16.0, s), px(25.0, s)),
             ));
-            nav_y += px(32.0, s);
+            nav_y += px(27.0, s);
         }
         nav_groups.push((group.to_string(), header, rows));
-        nav_y += px(SPACE_2, s);
+        nav_y += px(4.0, s);
     }
+    let max_nav_scroll = (nav_y - nav_bottom).max(0.0);
+    let nav_scroll = app.settings_nav_scroll.clamp(0.0, max_nav_scroll);
+    if nav_scroll > 0.0 {
+        for (_, header, rows) in &mut nav_groups {
+            header.y -= nav_scroll;
+            for (_, rect) in rows {
+                rect.y -= nav_scroll;
+            }
+        }
+    }
+    let nav_area = Rect::new(px(SPACE_2, s), nav_top, side_w - px(16.0, s), (nav_bottom - nav_top).max(1.0));
+    let nav_scrollbar = if max_nav_scroll > 0.5 {
+        let track = Rect::new(side_w - px(8.0, s), nav_top, px(3.0, s), nav_area.h);
+        let thumb_h = ((nav_area.h / (nav_area.h + max_nav_scroll)) * track.h)
+            .max(px(20.0, s))
+            .min(track.h);
+        let thumb_y = track.y + (nav_scroll / max_nav_scroll) * (track.h - thumb_h);
+        Some((track, Rect::new(track.x, thumb_y, track.w, thumb_h)))
+    } else {
+        None
+    };
     let cx = side_w + px(SPACE_5, s);
     let cw = (w - cx - px(SPACE_5, s)).max(px(240.0, s));
     let content = Rect::new(cx, px(SPACE_4, s), cw, h - px(SPACE_6, s));
@@ -1033,11 +1062,14 @@ fn compute_settings(app: &super::App, s: f32, w: f32, h: f32) -> SettingsLayout 
         back,
         search,
         nav_groups,
+        nav_area,
         version,
         content: Rect::new(cx, top, cw, view_h),
         widgets,
         max_scroll,
         scrollbar,
+        max_nav_scroll,
+        nav_scrollbar,
     }
 }
 
@@ -1325,7 +1357,7 @@ fn build_library(b: &mut Builder, app: &super::App) {
         b.button("Remove", false, Act::RemoveWatchDir(i));
     }
     b.button("Add folder…", false, Act::Button("add_watch_dir"));
-    b.dim_text("One folder level only, maximum 2000 entries per folder. Files stay on disk when a folder is removed.");
+    b.dim_text("Reads subfolders down to 3 levels (game subfolders included), maximum 2000 entries per watched folder. Files stay on disk when a folder is removed.");
     b.gap(8.0);
     let target = c.resolved_save_dir().to_string_lossy().into_owned();
     b.dropdown("Save clips to:", &target, Act::Popup(PopupKind::SaveDir));

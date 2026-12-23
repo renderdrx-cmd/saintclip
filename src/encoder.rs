@@ -366,6 +366,35 @@ fn make_input_sample(data: &[u8], pts: i64, duration: i64) -> Result<IMFSample> 
     }
 }
 
+/// Chooses output timestamp and duration for one encoded video packet.
+/// Input timing wins when it is valid (100 ns QPC base); unreliable MFT
+/// timestamps never produce duplicates or 100 ns frames.
+fn next_output_timing(
+    input: Option<(i64, i64)>,
+    mft_pts: Option<i64>,
+    mft_dur: Option<i64>,
+    last: Option<i64>,
+    frame_dur: i64,
+) -> (i64, i64) {
+    let frame_dur = frame_dur.max(1);
+    let valid = |p: i64| last.map_or(true, |l| p > l);
+    let pts = match input {
+        Some((p, _)) if valid(p) => p,
+        _ => match mft_pts {
+            Some(p) if valid(p) => p,
+            _ => match last {
+                Some(l) => l.saturating_add(frame_dur),
+                None => 0,
+            },
+        },
+    };
+    let duration = match input {
+        Some((_, d)) if d > 0 => d,
+        _ => mft_dur.filter(|d| *d > 0).unwrap_or(frame_dur),
+    };
+    (pts, duration.max(1))
+}
+
 /// Result of a ProcessOutput call with the timestamps of the output sample.
 enum OutputStep {
     Sample {
@@ -632,19 +661,19 @@ impl VideoEncoder {
             return Ok(());
         }
         let black = fallback.map(|(_, _, b)| b).unwrap_or(false);
-        // Timestamps come from the encoder output sample (QPC base).
-        // If the MFT sets none, the matching input timestamp applies.
-        let pts = match (pts.or_else(|| fallback.map(|(p, _, _)| p)), self.last_out_pts) {
-            (Some(p), Some(last)) if p <= last => last + 1,
-            (Some(p), _) => p,
-            (None, Some(last)) => last + self.frame_duration,
-            (None, None) => 0,
-        };
-        let duration = duration
-            .filter(|d| *d > 0)
-            .or_else(|| fallback.map(|(_, d, _)| d))
-            .unwrap_or(self.frame_duration)
-            .max(1);
+        // The input frames already carry the QPC time base in 100 ns units.
+        // Some MFTs (QSV, software H.264) return rounded, repeated or missing
+        // output timestamps. Using those would create 100 ns "frames" and
+        // kill the hardware encoder. Therefore the matching input timestamp
+        // is authoritative; MFT values are only a fallback and the result is
+        // always strictly increasing by at least one real frame duration.
+        let (pts, duration) = next_output_timing(
+            fallback.map(|(p, d, _)| (p, d)),
+            pts,
+            duration,
+            self.last_out_pts,
+            self.frame_duration,
+        );
         self.last_out_pts = Some(pts);
         let avcc = annexb_to_avcc(&data)?;
         if avcc.sps.is_some() || avcc.pps.is_some() {
@@ -1513,13 +1542,13 @@ impl AacEncoder {
             match self.process_one_output()? {
                 OutputStep::Sample { data, pts, duration } => {
                     let fallback = self.pending_pts.pop_front();
-                    let mut p = pts.or_else(|| fallback.map(|(p, _)| p)).unwrap_or(0);
-                    if let Some(last) = self.last_out_pts {
-                        if p <= last {
-                            p = last + AAC_FRAME_DURATION_100NS;
-                        }
-                    }
-                    let _ = duration;
+                    let (p, _) = next_output_timing(
+                        fallback,
+                        pts,
+                        duration,
+                        self.last_out_pts,
+                        AAC_FRAME_DURATION_100NS,
+                    );
                     self.last_out_pts = Some(p);
                     if !data.is_empty() {
                         out.push((p, data));
@@ -1713,4 +1742,32 @@ pub fn silence_aac_frame(bitrate_bps: u32, channels: u16) -> Option<Vec<u8>> {
     })();
     unsafe { CoUninitialize() }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_timing_uses_input_frame_duration_at_60_fps() {
+        // 60 fps = 16.6 ms per frame in 100 ns units.
+        let frame = 10_000_000 / 60;
+        assert_eq!(frame, 166_666);
+        let (p0, d0) = next_output_timing(Some((1_000, frame)), Some(0), Some(0), None, frame);
+        assert_eq!((p0, d0), (1_000, frame));
+        // A repeated MFT timestamp must not collapse the frame to 100 ns.
+        let (p1, d1) = next_output_timing(
+            Some((1_000 + frame, frame)),
+            Some(0),
+            Some(1),
+            Some(p0),
+            frame,
+        );
+        assert_eq!(p1 - p0, frame);
+        assert!((d1 as f64 / 10_000_000.0 - 0.0166).abs() < 0.001);
+        // Without input timing, a bad MFT timestamp advances by a full frame.
+        let (p2, d2) = next_output_timing(None, Some(0), None, Some(p1), frame);
+        assert_eq!(p2 - p1, frame);
+        assert_eq!(d2, frame);
+    }
 }

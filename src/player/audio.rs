@@ -29,6 +29,8 @@ unsafe fn audio_stream_indices(reader: &IMFSourceReader) -> Vec<u32> {
             out.push(i);
         }
     }
+    // MF_SOURCE_READER_FIRST_AUDIO_STREAM is also accepted and is the only
+    // index some source readers report when the numeric indices are absent.
     if out.is_empty() && reader.GetNativeMediaType(AUDIO_STREAM, 0).is_ok() {
         out.push(AUDIO_STREAM);
     }
@@ -61,6 +63,10 @@ unsafe fn load_audio_stream(path: &Path, stream: u32) -> Option<PcmInfo> {
     if reader.GetNativeMediaType(stream, 0).is_err() {
         return None;
     }
+    // The source reader selects only the first audio stream by default.
+    // Explicitly select this stream, otherwise the second track (microphone)
+    // yields no samples and the player sees only one audio track.
+    let _ = reader.SetStreamSelection(stream, true);
     let mut configured = false;
     if let Ok(mt) = MFCreateMediaType() {
         let _ = mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
