@@ -1134,7 +1134,10 @@ fn video_worker_main(
 
     'outer: loop {
         // --- Accept frames (throttled to target FPS, max. 8 in the queue) ---
-        match rx.recv_timeout(Duration::from_millis(2)) {
+        // 4 ms idle timeout: input frames wake the thread at once, the timeout
+        // only polls late MFT output events. 2 ms woke the thread 500 times per
+        // second even when nothing was pending.
+        match rx.recv_timeout(Duration::from_millis(4)) {
             Ok(frame) => {
                 let accept = last_accepted_pts
                     .map(|lp| frame.pts.saturating_sub(lp) >= frame_min_gap)

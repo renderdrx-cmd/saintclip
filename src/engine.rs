@@ -387,6 +387,7 @@ impl VideoPipeline {
         } else {
             None
         };
+        let overlays_active = webcam.is_some() || input_overlay.is_some();
         let worker = spawn_video_worker(
             params,
             raw_rx,
@@ -408,6 +409,7 @@ impl VideoPipeline {
             capture_stop.clone(),
             generation,
             shot.clone(),
+            overlays_active,
         );
         Ok(Self {
             worker,

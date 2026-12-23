@@ -260,6 +260,10 @@ impl Renderer {
         }
         if app.view == View::Main {
             self.prepare_thumbs(app, &l);
+        } else if !self.thumbs.is_empty() {
+            // Thumbnails are only used on the main library page. Free the
+            // bitmaps in all other views instead of keeping them in memory.
+            self.thumbs.clear();
         }
         let body = {
             let rt = self.rt();

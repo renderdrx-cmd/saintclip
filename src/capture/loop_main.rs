@@ -15,9 +15,11 @@ pub(crate) fn capture_main(
     stop: &AtomicBool,
     generation: u32,
     shot: Arc<ShotControl>,
+    force_render: bool,
 ) -> Result<()> {
     let mut capturer = Capturer::new(config.capture_cursor, config.monitor)?;
     capturer.aspect = config.aspect_ratio_pair();
+    capturer.force_render = force_render;
     let out_w = (target.width & !1).max(2);
     let out_h = (target.height & !1).max(2);
     let fps = target.fps.max(1);

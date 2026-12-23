@@ -72,6 +72,14 @@ impl Capturer {
         if self.sources.iter().any(|s| s.held.is_none()) {
             return Ok(None);
         }
+        // Static picture: no source produced a new frame. The capture loop
+        // repeats the last buffer with a new timestamp anyway (pick_frame), so
+        // skip the GPU composition and the copy into system memory. Only with
+        // overlays (webcam, input overlay) the encoder changes the buffer, so a
+        // repeated frame keeps its own copy there.
+        if !any_fresh && !self.force_render {
+            return Ok(None);
+        }
         let render = (|| -> Result<(IMFSample, IMFMediaBuffer, bool, bool)> {
             let out_view = self
                 .out_view

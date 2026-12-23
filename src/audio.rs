@@ -961,7 +961,9 @@ fn loopback_thread(
                 }
             }
         }
-        thread::sleep(Duration::from_millis(6));
+        // 10 ms poll matches the silence block length: fewer wakeups, the
+        // 500 ms WASAPI buffer keeps all data between two reads.
+        thread::sleep(Duration::from_millis(10));
     }
     state.set(false, None);
     if let Some(c) = stream.as_ref() {
@@ -1100,7 +1102,7 @@ fn microphone_thread(
                 }
             }
         }
-        thread::sleep(Duration::from_millis(8));
+        thread::sleep(Duration::from_millis(10));
     }
     state.set(false, None);
     if let Some(c) = stream.as_ref() {
@@ -1201,7 +1203,7 @@ fn app_loopback_thread(
                 }
             }
         }
-        thread::sleep(Duration::from_millis(6));
+        thread::sleep(Duration::from_millis(10));
     }
     unsafe {
         let _ = client.client.Stop();

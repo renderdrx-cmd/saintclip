@@ -117,6 +117,16 @@ pub fn split_nals(data: &[u8]) -> Result<Vec<&[u8]>> {
 pub fn annexb_to_avcc(data: &[u8]) -> Result<AvccPacket> {
     let nals = split_nals(data)?;
     let mut out = AvccPacket::default();
+    // Exact payload size up front: the AVCC data is kept in the ring buffers
+    // for the full clip length, so spare capacity from Vec growth would cost
+    // memory for every stored packet.
+    let mut payload_len = 0usize;
+    for nal in &nals {
+        if !nal.is_empty() && matches!(nal[0] & 0x1F, 1..=6) {
+            payload_len += 4 + nal.len();
+        }
+    }
+    out.data = Vec::with_capacity(payload_len);
     for nal in nals {
         if nal.is_empty() {
             continue;

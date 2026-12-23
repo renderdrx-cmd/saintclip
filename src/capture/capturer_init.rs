@@ -166,6 +166,7 @@ impl Capturer {
             winrt_device,
             include_cursor,
             aspect: None,
+            force_render: false,
             label,
         })
     }

@@ -5999,9 +5999,9 @@ impl App {
 
         self.tick = self.tick.wrapping_add(1);
         let shown = !self.window_hidden && unsafe { IsWindowVisible(self.hwnd).as_bool() };
-        // Watched folders are scanned every 3 s (not continuously) and only
+        // Watched folders are scanned every 5 s (not continuously) and only
         // while the window is visible. Max 2000 entries per folder.
-        if shown && self.tick % 6 == 0 {
+        if shown && self.tick % 10 == 0 {
             if self.view == View::Settings && self.settings_section == Section::Audio {
                 let apps = list_audio_apps();
                 if apps != self.audio_apps {

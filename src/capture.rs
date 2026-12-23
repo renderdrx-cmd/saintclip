@@ -128,6 +128,7 @@ pub fn spawn_capture_worker(
     stop: Arc<AtomicBool>,
     generation: u32,
     shot: Arc<ShotControl>,
+    force_render: bool,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("saintclip-capture".into())
@@ -149,7 +150,16 @@ pub fn spawn_capture_worker(
                             windows::Win32::System::Com::COINIT_MULTITHREADED,
                         );
                     }
-                    if let Err(e) = capture_main(config, target, tx, &events, &stop, generation, shot) {
+                    if let Err(e) = capture_main(
+                        config,
+                        target,
+                        tx,
+                        &events,
+                        &stop,
+                        generation,
+                        shot,
+                        force_render,
+                    ) {
                         log::error(&format!("Capture error: {e:#}"));
                         let _ = events.send(EngineEvent::CaptureError {
                             generation,

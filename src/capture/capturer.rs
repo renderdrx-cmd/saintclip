@@ -31,6 +31,10 @@ pub(super) struct Capturer {
     pub(super) include_cursor: bool,
     /// Optional output aspect ratio (width, height) for a centered crop.
     pub(super) aspect: Option<(u32, u32)>,
+    /// True when the encoder modifies the frame buffer (webcam or input
+    /// overlay). Then a repeated frame needs its own copied buffer; without
+    /// overlays the last buffer is reused as-is while the picture is static.
+    pub(super) force_render: bool,
     pub(super) label: String,
 }
 
