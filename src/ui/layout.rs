@@ -1489,14 +1489,15 @@ fn build_quality(b: &mut Builder, app: &super::App) {
     }
     let (mw, mh) = app.selected_monitor_size();
     let target = c.target_dimensions(mw.max(2), mh.max(2));
+    let arena = app.last_status.mem_video_arena;
     b.text(&format!(
-        "Current: {}×{} at {} fps, {} kbit/s, buffer {} MB",
-        target.width, target.height, c.fps, c.bitrate_kbps, c.buffer_mb
+        "Current: {}×{} at {} fps, {} kbit/s",
+        target.width, target.height, c.fps, c.bitrate_kbps
     ));
-    let est = crate::video_caps::estimate_buffer_ram(c.buffer_mb, target.width, target.height, c.fps);
-    b.text(&crate::video_caps::buffer_status_text(est));
+    let est = crate::video_caps::estimate_ring_ram(arena, target.width, target.height, c.fps);
+    b.text(&crate::video_caps::buffer_status_text(est, arena));
     if est.over_limit {
-        b.dim_text("Estimated RAM use is above 1 GB. Lower buffer size, resolution or frame rate.");
+        b.dim_text("Estimated RAM use is above 1 GB. Lower clip length, resolution or frame rate.");
     }
     if let Some(note) = &app.last_status.video_note {
         b.dim_text(note);
@@ -2004,19 +2005,20 @@ fn build_general(b: &mut Builder, app: &super::App) {
 fn build_advanced(b: &mut Builder, app: &super::App) {
     let c = &app.config;
     b.sub("Advanced", "Fine tuning");
+    let arena = app.last_status.mem_video_arena;
     b.slider(
         "Buffer size (RAM)",
-        &format!("{} MB", c.buffer_mb),
+        &format!("{:.1} MB allocated", arena as f64 / (1024.0 * 1024.0)),
         frac_u32(c.buffer_mb, crate::config::MIN_BUFFER_MB, crate::config::MAX_BUFFER_MB),
         true,
         SliderId::Buffer,
     );
     let (emw, emh) = app.selected_monitor_size();
     let etarget = c.target_dimensions(emw.max(2), emh.max(2));
-    let eest = crate::video_caps::estimate_buffer_ram(c.buffer_mb, etarget.width, etarget.height, c.fps);
-    b.text(&crate::video_caps::buffer_status_text(eest));
+    let eest = crate::video_caps::estimate_ring_ram(arena, etarget.width, etarget.height, c.fps);
+    b.text(&crate::video_caps::buffer_status_text(eest, arena));
     if eest.over_limit {
-        b.dim_text("Estimated RAM use is above 1 GB. Lower buffer size, resolution or frame rate.");
+        b.dim_text("Estimated RAM use is above 1 GB. Lower clip length, resolution or frame rate.");
     }
     b.button("Open logs folder", false, Act::Button("open_logs"));
     b.button("Copy log", false, Act::Button("copy_log"));

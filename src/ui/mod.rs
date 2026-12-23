@@ -1061,7 +1061,7 @@ impl App {
     fn buffer_estimate_for(&self, cfg: &Config) -> crate::video_caps::BufferEstimate {
         let (mw, mh) = self.monitor_size_for_config(cfg);
         let d = cfg.target_dimensions(mw.max(2), mh.max(2));
-        crate::video_caps::estimate_buffer_ram(cfg.buffer_mb, d.width, d.height, cfg.fps)
+        crate::video_caps::estimate_ring_ram(cfg.video_ring_bytes(), d.width, d.height, cfg.fps)
     }
 
     /// Warns in the settings/main hint when a switch pushes the estimated RAM
@@ -6048,6 +6048,9 @@ impl App {
         if trim_now && !self.trimmed {
             self.trimmed = true;
             trim_working_set();
+            // Log the state right after the trim so the line shows the real
+            // working set and the real ring arena (not the old value).
+            self.log_memory(&self.last_status);
         } else if !trim_now {
             self.trimmed = false;
         }
@@ -7059,12 +7062,12 @@ mod tests {
     }
 
     #[test]
-    fn profile_summary_shows_buffer() {
+    fn profile_summary_shows_profile_without_theoretical_buffer() {
         let c = Config::default();
         let text = crate::autotune::profile_summary(&c.profiles.balanced, 1920, 1080);
         assert!(text.contains("1920×1080"));
         assert!(text.contains("60 fps"));
         assert!(text.contains("encoder"));
-        assert!(text.contains(&format!("buffer {} MB", c.profiles.balanced.buffer_mb)));
+        assert!(!text.contains("buffer"));
     }
 }

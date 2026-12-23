@@ -591,6 +591,45 @@ fn apply_buffer_limits(
     }
 }
 
+/// What a recording-mode change means for the engine scene state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModeAction {
+    /// Only in games: check the game at the top of the loop.
+    CheckGame,
+    /// Start capture again and enter the clip scene.
+    Resume,
+    /// Hotkey pause in toggle mode: stay paused and keep the scene.
+    KeepHotkeyPause,
+    /// Capture runs: make sure the scene is "clips".
+    Active,
+    /// A per-game session recording keeps its "session" scene.
+    KeepSession,
+    /// Unknown mode key: do nothing.
+    NoChange,
+}
+
+/// Decides what a game-mode change must do from the current pause/scene state.
+/// In toggle mode a pause with a non-off scene came from the toggle hotkey and
+/// stays paused. Every other pause came from the game scene and resumes.
+fn mode_action(mode_key: &str, paused: bool, scene: &str, rule_session: bool) -> ModeAction {
+    match mode_key {
+        "games" => ModeAction::CheckGame,
+        "always" | "toggle" => {
+            let keep_hotkey_pause = mode_key == "toggle" && paused && scene != "off";
+            if paused && !keep_hotkey_pause {
+                ModeAction::Resume
+            } else if keep_hotkey_pause {
+                ModeAction::KeepHotkeyPause
+            } else if rule_session {
+                ModeAction::KeepSession
+            } else {
+                ModeAction::Active
+            }
+        }
+        _ => ModeAction::NoChange,
+    }
+}
+
 /// Minimum per-block peaks that count as audible signal (same thresholds as
 /// the live diagnostics in the mixer).
 const SYSTEM_SIGNAL_PEAK: f32 = 0.001;
@@ -987,6 +1026,13 @@ fn run_engine(
                                 &mut fallback,
                                 BridgeRelease::Reset("capture paused"),
                             );
+                            update_buffer_status(
+                                status,
+                                &video_ring,
+                                &audio_ring,
+                                &audio_mic_ring,
+                                fallback.as_ref().map(|f| f.rings.bytes()).unwrap_or(0),
+                            );
                             paused = true;
                             set_status(status, |s| {
                                 s.state = "Paused".to_string();
@@ -1022,6 +1068,13 @@ fn run_engine(
                             release_bridge(
                                 &mut fallback,
                                 BridgeRelease::Reset("long recording started"),
+                            );
+                            update_buffer_status(
+                                status,
+                                &video_ring,
+                                &audio_ring,
+                                &audio_mic_ring,
+                                fallback.as_ref().map(|f| f.rings.bytes()).unwrap_or(0),
                             );
                             long_gen = long_gen.wrapping_add(2).max(1);
                             let l_vg = long_gen;
@@ -1115,6 +1168,13 @@ fn run_engine(
                             release_bridge(
                                 &mut fallback,
                                 BridgeRelease::Reset("capture restarted"),
+                            );
+                            update_buffer_status(
+                                status,
+                                &video_ring,
+                                &audio_ring,
+                                &audio_mic_ring,
+                                fallback.as_ref().map(|f| f.rings.bytes()).unwrap_or(0),
                             );
                             video_gen = video_gen.wrapping_add(1).max(1);
                             match VideoPipeline::start(&eff, tx.clone(), video_gen, shot.clone(), status.clone()) {
@@ -1751,6 +1811,13 @@ fn run_engine(
                         &mut fallback,
                         BridgeRelease::Reset("recording paused by hotkey"),
                     );
+                    update_buffer_status(
+                        status,
+                        &video_ring,
+                        &audio_ring,
+                        &audio_mic_ring,
+                        fallback.as_ref().map(|f| f.rings.bytes()).unwrap_or(0),
+                    );
                     paused = true;
                     set_status(status, |s| {
                         s.state = "Paused".to_string();
@@ -1768,6 +1835,13 @@ fn run_engine(
                     release_bridge(
                         &mut fallback,
                         BridgeRelease::Reset("recording resumed by hotkey"),
+                    );
+                    update_buffer_status(
+                        status,
+                        &video_ring,
+                        &audio_ring,
+                        &audio_mic_ring,
+                        fallback.as_ref().map(|f| f.rings.bytes()).unwrap_or(0),
                     );
                     video_gen = video_gen.wrapping_add(1).max(1);
                     match VideoPipeline::start(&config, tx.clone(), video_gen, shot.clone(), status.clone()) {
@@ -2068,60 +2142,95 @@ fn run_engine(
                     } else {
                         config.game_mode.as_str()
                     };
-                    match mode_key {
-                        "games" => {
+                    match mode_action(mode_key, paused, &scene, rule_session) {
+                        ModeAction::CheckGame => {
                             next_game_check = Instant::now();
+                            log::info("Scene: mode Only in games, checking game now.");
                         }
-                        "always" => {
-                            if paused {
-                                paused = false;
-                                last_game = None;
-                                video_ring.clear();
-                                audio_ring.clear();
-                                audio_mic_ring.clear();
-                                avc = None;
-                                release_bridge(
-                                    &mut fallback,
-                                    BridgeRelease::Reset("capture resumed"),
-                                );
-                                video_gen = video_gen.wrapping_add(1).max(1);
-                                match VideoPipeline::start(&config, tx.clone(), video_gen, shot.clone(), status.clone()) {
-                                    Ok(v) => {
-                                        set_status(status, |s| {
-                                            s.state = "Starting ...".to_string();
-                                            s.error = None;
-                                            s.capture = format!(
-                                                "{}x{} -> {}x{} @ max. {} fps",
-                                                v.source_width, v.source_height, v.width, v.height, v.fps
-                                            );
-                                            s.encoder = format!(
-                                                "waiting ({} kbit/s)",
-                                                config.bitrate_bps(v.width, v.height) / 1000
-                                            );
-                                        });
-                                        video = Some(v);
-                                        audio_gen = audio_gen.wrapping_add(1).max(1);
-                                        audio = Some(start_audio_state(
-                                            &config,
-                                            tx.clone(),
-                                            volumes.clone(),
-                                            audio_gen,
-                                            status,
-                                        ));
-                                    }
-                                    Err(e) => {
-                                        log::error(&format!("Video start failed: {e:#}"));
-                                        let msg = "Recording could not start. Check Settings → Recorder Settings.".to_string();
-                                        set_status(status, |s| {
-                                            s.state = "Error".to_string();
-                                            s.error = Some(msg.clone());
-                                            s.message = msg;
-                                        });
-                                    }
+                        ModeAction::Resume => {
+                            let mode_label = if mode_key == "always" {
+                                "Always"
+                            } else {
+                                "Hotkey on/off"
+                            };
+                            paused = false;
+                            last_game = None;
+                            video_ring.clear();
+                            audio_ring.clear();
+                            audio_mic_ring.clear();
+                            avc = None;
+                            release_bridge(
+                                &mut fallback,
+                                BridgeRelease::Reset("capture resumed"),
+                            );
+                            update_buffer_status(
+                                status,
+                                &video_ring,
+                                &audio_ring,
+                                &audio_mic_ring,
+                                fallback.as_ref().map(|f| f.rings.bytes()).unwrap_or(0),
+                            );
+                            // The mode change starts the clip scene. Without
+                            // this, the scene would stay "off" after a game
+                            // pause and switching back to "Only in games"
+                            // would not pause again (desired == scene).
+                            scene = "clips".to_string();
+                            video_gen = video_gen.wrapping_add(1).max(1);
+                            match VideoPipeline::start(&config, tx.clone(), video_gen, shot.clone(), status.clone()) {
+                                Ok(v) => {
+                                    set_status(status, |s| {
+                                        s.state = "Starting ...".to_string();
+                                        s.error = None;
+                                        s.capture = format!(
+                                            "{}x{} -> {}x{} @ max. {} fps",
+                                            v.source_width, v.source_height, v.width, v.height, v.fps
+                                        );
+                                        s.encoder = format!(
+                                            "waiting ({} kbit/s)",
+                                            config.bitrate_bps(v.width, v.height) / 1000
+                                        );
+                                    });
+                                    video = Some(v);
+                                    audio_gen = audio_gen.wrapping_add(1).max(1);
+                                    audio = Some(start_audio_state(
+                                        &config,
+                                        tx.clone(),
+                                        volumes.clone(),
+                                        audio_gen,
+                                        status,
+                                    ));
+                                    log::info(&format!(
+                                        "Scene: capture active (mode: {mode_label})."
+                                    ));
+                                }
+                                Err(e) => {
+                                    log::error(&format!("Video start failed: {e:#}"));
+                                    let msg = "Recording could not start. Check Settings → Recorder Settings.".to_string();
+                                    set_status(status, |s| {
+                                        s.state = "Error".to_string();
+                                        s.error = Some(msg.clone());
+                                        s.message = msg;
+                                    });
                                 }
                             }
                         }
-                        _ => {}
+                        ModeAction::KeepHotkeyPause => {
+                            log::info("Scene: hotkey pause kept (mode: Hotkey on/off).");
+                        }
+                        ModeAction::Active => {
+                            // Capture is already running: sync the scene so
+                            // game-scene checks compare against the truth.
+                            let mode_label = if mode_key == "always" {
+                                "Always"
+                            } else {
+                                "Hotkey on/off"
+                            };
+                            scene = "clips".to_string();
+                            log::info(&format!(
+                                "Scene: capture active (mode: {mode_label})."
+                            ));
+                        }
+                        ModeAction::KeepSession | ModeAction::NoChange => {}
                     }
                 }
             }
@@ -2857,5 +2966,29 @@ mod tests {
         );
         assert_eq!(clip_short_reason(30.0, 30, 30.0, false, false), None);
         assert_eq!(clip_short_reason(29.6, 30, 30.0, false, false), None);
+    }
+
+    #[test]
+    fn game_mode_switches_pause_and_resume_in_every_direction() {
+        use ModeAction::*;
+        // Only in games without a game: paused with scene "off".
+        assert_eq!(mode_action("games", true, "off", false), CheckGame);
+        // Switching to Always resumes and enters the clip scene. This was the
+        // bug: the scene stayed "off", so the next game check saw no change.
+        assert_eq!(mode_action("always", true, "off", false), Resume);
+        // Running capture inside Always -> Only in games checks the game; the
+        // scene is "clips", so a missing game gives desired "off" != scene.
+        assert_eq!(mode_action("games", false, "clips", false), CheckGame);
+        // Only in games (paused, scene off) -> Hotkey resumes.
+        assert_eq!(mode_action("toggle", true, "off", false), Resume);
+        // Hotkey pause in toggle mode stays paused.
+        assert_eq!(mode_action("toggle", true, "clips", false), KeepHotkeyPause);
+        // Hotkey pause -> Always resumes.
+        assert_eq!(mode_action("always", true, "clips", false), Resume);
+        // Running sessions keep their scene; plain running syncs to clips.
+        assert_eq!(mode_action("always", false, "session", true), KeepSession);
+        assert_eq!(mode_action("always", false, "off", false), Active);
+        assert_eq!(mode_action("toggle", false, "clips", false), Active);
+        assert_eq!(mode_action("other", false, "clips", false), NoChange);
     }
 }

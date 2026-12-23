@@ -100,31 +100,34 @@ pub fn fallback_notice(
     ))
 }
 
-/// Schaetzt den RAM-Bedarf des Ringpuffers plus Arbeitspuffer (Capture- und
-/// Encoder-Frames in Flug) aus Puffergroesse, Zielaufloesung und FPS.
-/// Bewusst konservativ und stabil gerundet.
-pub fn estimate_buffer_ram(buffer_mb: u32, width: u32, height: u32, fps: u32) -> BufferEstimate {
+/// Estimated RAM use of the actually allocated ring arena plus working buffers
+/// (capture and encoder frames in flight) from the target size and FPS.
+/// Conservative and rounded up.
+pub fn estimate_ring_ram(arena_bytes: usize, width: u32, height: u32, fps: u32) -> BufferEstimate {
     let width = width.max(2);
     let height = height.max(2);
     let fps = fps.max(1);
     let frame_mb = (width as f64 * height as f64 * 1.5) / (1024.0 * 1024.0);
-    // Ringpuffer + Systempuffer der Capture-/Encoder-Warteschlangen. Mehr FPS
-    // bedeutet mehr gleichzeitig fliegende Frames und damit mehr Arbeits-RAM.
+    // Ring arena + system buffers of the capture/encoder queues. More FPS
+    // means more frames in flight and therefore more working RAM.
     let queued_frames = 6.0 + ((fps as f64) / 30.0).ceil();
     let working_mb = (32.0 + frame_mb * queued_frames).ceil() as u32;
-    let ram_mb = buffer_mb.saturating_add(working_mb);
+    let arena_mb = (arena_bytes as f64 / (1024.0 * 1024.0)).ceil() as u32;
+    let ram_mb = arena_mb.saturating_add(working_mb);
     BufferEstimate {
-        ring_mb: buffer_mb,
+        ring_mb: arena_mb,
         ram_mb,
         over_limit: ram_mb > RAM_WARN_MB,
     }
 }
 
-/// Statuszeilen-Text fuer die Einstellungen.
-pub fn buffer_status_text(est: BufferEstimate) -> String {
+/// Settings status line: the allocated arena (same source as the "Memory:"
+/// log line) and the estimated total RAM use.
+pub fn buffer_status_text(est: BufferEstimate, arena_bytes: usize) -> String {
     format!(
-        "Buffer: {} MB (about {} MB RAM)",
-        est.ring_mb, est.ram_mb
+        "Ring buffer: {:.1} MB allocated (about {} MB RAM)",
+        arena_bytes as f64 / (1024.0 * 1024.0),
+        est.ram_mb
     )
 }
 
@@ -200,21 +203,26 @@ mod tests {
 
     #[test]
     fn buffer_estimate_grows_with_resolution_fps_and_warns_over_1gb() {
-        let hd = estimate_buffer_ram(256, 1920, 1080, 60);
-        let uhd = estimate_buffer_ram(256, 3840, 2160, 144);
-        assert_eq!(hd.ring_mb, 256);
-        assert!(hd.ram_mb > 256);
+        let mb = 1024 * 1024;
+        let arena = 85_100_000usize;
+        let hd = estimate_ring_ram(arena, 1920, 1080, 60);
+        let uhd = estimate_ring_ram(arena, 3840, 2160, 144);
+        assert_eq!(hd.ring_mb, 82);
+        assert!(hd.ram_mb > hd.ring_mb);
         assert!(!hd.over_limit);
         assert!(uhd.ram_mb > hd.ram_mb + 100);
         assert!(!uhd.over_limit);
         assert_eq!(
-            buffer_status_text(hd),
-            format!("Buffer: 256 MB (about {} MB RAM)", hd.ram_mb)
+            buffer_status_text(hd, arena),
+            format!(
+                "Ring buffer: 81.2 MB allocated (about {} MB RAM)",
+                hd.ram_mb
+            )
         );
-        let big = estimate_buffer_ram(1024, 3840, 2160, 144);
+        let big = estimate_ring_ram(1024 * mb, 3840, 2160, 144);
         assert!(big.over_limit);
         assert!(big.ram_mb > RAM_WARN_MB);
-        let hd_big = estimate_buffer_ram(1024, 1920, 1080, 30);
+        let hd_big = estimate_ring_ram(1024 * mb, 1920, 1080, 30);
         assert!(hd_big.over_limit);
     }
 }

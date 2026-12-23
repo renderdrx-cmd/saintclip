@@ -330,8 +330,8 @@ pub fn profile_summary(profile: &TuningProfile, monitor_w: u32, monitor_h: u32) 
     let (w, h) = resolution_dims(profile, monitor_w, monitor_h);
     let enc = if profile.encoder == "software" { "CPU" } else { "GPU" };
     format!(
-        "{}×{}, {} fps, {} kbit/s, {} encoder, {}, buffer {} MB",
-        w, h, profile.fps, profile.bitrate_kbps, enc, profile.quality, profile.buffer_mb
+        "{}×{}, {} fps, {} kbit/s, {} encoder, {}",
+        w, h, profile.fps, profile.bitrate_kbps, enc, profile.quality
     )
 }
 
@@ -356,14 +356,13 @@ pub fn recommend(
     let enc = if profile.encoder == "software" { "CPU" } else { "GPU" };
     let gpu = short_gpu(&sys.gpu_name);
     let sentence = format!(
-        "Applied: {} profile ({}×{}, {} fps, {} kbit/s, {} encoder, buffer {} MB, {})",
+        "Applied: {} profile ({}×{}, {} fps, {} kbit/s, {} encoder, {})",
         profile_label(name),
         w,
         h,
         profile.fps,
         profile.bitrate_kbps,
         enc,
-        cfg.buffer_mb,
         gpu
     );
     (cfg, sentence)
