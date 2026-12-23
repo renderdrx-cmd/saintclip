@@ -109,7 +109,15 @@ pub fn format_panic_report(info: &std::panic::PanicHookInfo<'_>) -> String {
 /// Installs the panic hook: every panic (with backtrace) is written to the
 /// log file at once, before the process can end.
 pub fn install_panic_hook() {
-    install_panic_hook_with(|report| error(report));
+    install_panic_hook_with(|report| {
+        error(report);
+        // Also write the complete report (message + backtrace) as its own
+        // file under crashes, so a panic is easy to find after a restart.
+        match crate::crash::write_panic_log(report) {
+            Some(path) => error(&format!("Crash report written: {}", path.display())),
+            None => error("Crash report file could not be written."),
+        }
+    });
 }
 
 /// Installs a panic hook that sends the report to `sink`. Used by the app with

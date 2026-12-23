@@ -2309,10 +2309,12 @@ fn detect_auto_tag() -> Option<String> {
         .filter(|g| !crate::autotag::is_browser_exe(&g.exe))
         .map(|g| g.name);
     if game.is_some() {
-        return crate::autotag::choose_tag(game.as_deref(), None, None);
+        return crate::autotag::choose_tag(game.as_deref(), None, None, None);
     }
     match crate::game::foreground_browser_window() {
-        Some((exe, title)) => crate::autotag::choose_tag(None, Some(&exe), Some(&title)),
+        Some((exe, title, cmdline)) => {
+            crate::autotag::choose_tag(None, Some(&exe), Some(&title), cmdline.as_deref())
+        }
         None => None,
     }
 }

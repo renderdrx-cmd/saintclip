@@ -46,6 +46,46 @@ pub fn minidump_path_attempt(code: u32, pid: u32, now: SystemTime, attempt: u32)
     ))
 }
 
+/// Text file for a panic report: `crash-<UTC time>.log` in the crash folder.
+pub fn panic_log_path(now: SystemTime, attempt: u32) -> PathBuf {
+    let suffix = if attempt == 0 {
+        String::new()
+    } else {
+        format!("_{attempt}")
+    };
+    crash_dir().join(format!(
+        "crash-{}{}.log",
+        file_timestamp(now),
+        suffix
+    ))
+}
+
+/// Writes a panic report text file into the crash folder without overwriting
+/// an older report. Local only, no upload. Returns the written path.
+pub fn write_panic_log(report: &str) -> Option<PathBuf> {
+    let dir = crash_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
+    let now = SystemTime::now();
+    for attempt in 0..100 {
+        let path = panic_log_path(now, attempt);
+        if path.exists() {
+            continue;
+        }
+        let mut text = String::from("saintclip crash report\n");
+        text.push_str(report);
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        if std::fs::write(&path, text).is_ok() {
+            return Some(path);
+        }
+        return None;
+    }
+    None
+}
+
 /// Codes that can end the process with a fail-fast before the unhandled
 /// exception filter runs (for example heap corruption 0xC0000374). For these
 /// the minidump is written at first chance in the vectored handler.
@@ -420,6 +460,19 @@ mod tests {
         assert!(text.contains("thread 4321"), "{text}");
         assert!(text.contains("#0 0x0000000000001111"), "{text}");
         assert!(text.contains("#1 0x0000000000002222"), "{text}");
+    }
+
+    #[test]
+    fn panic_report_goes_into_crashes_folder() {
+        let now = UNIX_EPOCH + std::time::Duration::from_secs(1_763_000_000);
+        let p = panic_log_path(now, 0);
+        assert!(p.starts_with(crash_dir()), "{}", p.display());
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("crash-20251113_021320"), "{name}");
+        assert!(name.ends_with(".log"), "{name}");
+        let retry = panic_log_path(now, 2);
+        let rname = retry.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(rname.ends_with("_2.log"), "{rname}");
     }
 
     #[test]

@@ -9,6 +9,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::core::{s, w};
 use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -459,9 +460,81 @@ pub fn capture_window_for_foreground_process() -> Option<HWND> {
     }
 }
 
-/// Process name and window title of the foreground window (for the browser
-/// chess.com tag rule). Returns `None` when there is no foreground window.
-pub fn foreground_browser_window() -> Option<(String, String)> {
+/// Command line of another process, read with
+/// `ntdll!NtQueryInformationProcess(ProcessCommandLineInformation)`. Used only
+/// once at save time and only for browser windows. Returns `None` on any error.
+fn process_command_line(pid: u32) -> Option<String> {
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+    type NtQueryInformationProcess = unsafe extern "system" fn(
+        HANDLE,
+        u32,
+        *mut core::ffi::c_void,
+        u32,
+        *mut u32,
+    ) -> i32;
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let result = (|| -> Option<String> {
+            let ntdll =
+                windows::Win32::System::LibraryLoader::GetModuleHandleW(w!("ntdll.dll")).ok()?;
+            let proc = windows::Win32::System::LibraryLoader::GetProcAddress(
+                ntdll,
+                s!("NtQueryInformationProcess"),
+            )?;
+            let query: NtQueryInformationProcess = std::mem::transmute(proc);
+            let mut size = 0u32;
+            let _ = query(
+                process,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                std::ptr::null_mut(),
+                0,
+                &mut size,
+            );
+            if size == 0 || size > 65_536 {
+                return None;
+            }
+            let mut buf = vec![0u8; size as usize];
+            let mut written = 0u32;
+            let status = query(
+                process,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                size,
+                &mut written,
+            );
+            if status < 0 {
+                return None;
+            }
+            let us = &*(buf.as_ptr() as *const UnicodeString);
+            if us.buffer.is_null() || us.length == 0 {
+                return None;
+            }
+            let base = buf.as_ptr() as usize;
+            let start = us.buffer as usize;
+            if start < base || start >= base + buf.len() {
+                return None;
+            }
+            let max_chars = (base + buf.len() - start) / 2;
+            let len = (us.length as usize / 2).min(max_chars);
+            Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+                us.buffer, len,
+            )))
+        })();
+        let _ = CloseHandle(process);
+        result
+    }
+}
+
+/// Process name, window title and (for browsers) command line of the
+/// foreground window, used for the chess.com tag rule. Returns `None` when
+/// there is no foreground window.
+pub fn foreground_browser_window() -> Option<(String, String, Option<String>)> {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() {
@@ -482,7 +555,16 @@ pub fn foreground_browser_window() -> Option<(String, String)> {
             return None;
         }
         let title = String::from_utf16_lossy(&buf[..n as usize]);
-        Some((exe, title))
+        // The command line is only needed when the title alone does not
+        // match chess.com (installed web app in a browser).
+        let cmdline = if crate::autotag::is_browser_exe(&exe)
+            && !crate::autotag::title_matches_chess(&title)
+        {
+            process_command_line(pid)
+        } else {
+            None
+        };
+        Some((exe, title, cmdline))
     }
 }
 

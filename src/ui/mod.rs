@@ -432,6 +432,8 @@ pub struct App {
     player_muted: bool,
     editor: Option<EditorState>,
     editor_rx: Option<std::sync::mpsc::Receiver<Result<editor::SaveDone, String>>>,
+    /// Join handle of the running editor export thread, so exit can wait for it.
+    editor_join: Option<std::thread::JoinHandle<()>>,
     used_bytes: u64,
     drive: Option<(u64, u64)>,
     fullscreen: bool,
@@ -4427,8 +4429,7 @@ impl App {
     }
 
     fn close_player(&mut self) {
-        self.editor = None;
-        self.editor_rx = None;
+        self.detach_editor();
         if self.player.take().is_some() {
             log::info("Player closed; decoder and audio released.");
         }
@@ -4555,7 +4556,28 @@ impl App {
             log::info("Editor closed.");
         }
         self.editor_rx = None;
+        self.finish_editor_join();
         self.invalidate();
+    }
+
+    /// Waits for an editor export thread that already sent its result.
+    fn finish_editor_join(&mut self) {
+        if let Some(j) = self.editor_join.take() {
+            let _ = j.join();
+        }
+    }
+
+    /// Drops the editor view. A running export is not stopped: it finishes in
+    /// the background and is joined by tick or by exit.
+    fn detach_editor(&mut self) {
+        let exporting = self.editor.as_ref().is_some_and(|e| e.saving);
+        self.editor = None;
+        if exporting {
+            log::info("Editor export still running in the background.");
+        } else {
+            self.editor_rx = None;
+            self.finish_editor_join();
+        }
     }
 
     fn editor_seek(&mut self, secs: f64) {
@@ -4671,11 +4693,23 @@ impl App {
         let spawned = std::thread::Builder::new()
             .name("saintclip-editor".into())
             .spawn(move || {
-                let res = editor::save_edit(&req).map_err(|e| format!("{e:#}"));
+                // Catch a panic so the UI never waits forever for a result.
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    editor::save_edit(&req).map_err(|e| format!("{e:#}"))
+                }))
+                .unwrap_or_else(|p| {
+                    Err(format!(
+                        "Editor export stopped after a panic: {}",
+                        log::panic_message(p.as_ref())
+                    ))
+                });
                 let _ = tx.send(res);
             });
         match spawned {
-            Ok(_) => self.editor_rx = Some(rx),
+            Ok(handle) => {
+                self.editor_rx = Some(rx);
+                self.editor_join = Some(handle);
+            }
             Err(e) => {
                 log::warn(&format!("Editor save thread could not start: {e}"));
                 if let Some(ed) = self.editor.as_mut() {
@@ -4689,13 +4723,42 @@ impl App {
 
     fn editor_tick(&mut self) {
         if self.editor.is_none() {
-            self.editor_rx = None;
+            // Finish an export that is still running after the view closed.
+            if let Some(rx) = &self.editor_rx {
+                match rx.try_recv() {
+                    Ok(res) => {
+                        self.editor_rx = None;
+                        self.finish_editor_join();
+                        if let Ok(done) = &res {
+                            log::info(&format!(
+                                "Editor: saved '{}' in the background",
+                                done.path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("clip")
+                            ));
+                            self.reload_gallery();
+                        } else if let Err(e) = &res {
+                            log::warn(&format!("Editor save failed: {e}"));
+                        }
+                        self.invalidate();
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.editor_rx = None;
+                        self.finish_editor_join();
+                    }
+                }
+            } else if self.editor_join.as_ref().is_some_and(|j| j.is_finished()) {
+                self.finish_editor_join();
+            }
             return;
         }
         if let Some(rx) = &self.editor_rx {
             match rx.try_recv() {
                 Ok(res) => {
                     self.editor_rx = None;
+                    self.finish_editor_join();
                     let mut reload = false;
                     let notice = match res {
                         Ok(done) => {
@@ -4734,6 +4797,7 @@ impl App {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.editor_rx = None;
+                    self.finish_editor_join();
                     if let Some(ed) = self.editor.as_mut() {
                         if ed.saving {
                             ed.saving = false;
@@ -6248,6 +6312,7 @@ impl App {
     }
 
     fn cleanup(&mut self) {
+        log::info("Shutdown: cleaning up (tray, player, editor, engine).");
         self.unregister_all();
         if self.import.is_some() || !self.thumb_queue.is_empty() {
             let _ = self.library.save();
@@ -6256,10 +6321,17 @@ impl App {
         if let Some(tray) = self.tray.as_mut() {
             tray.remove();
         }
-        // Close player decoder and toast first, then stop the engine.
+        // Close player decoder and toast first, then stop the engine. Wait for
+        // a running editor export before the process ends.
         self.player.take();
         self.player_frame = None;
         self.player_path = None;
+        self.editor = None;
+        self.editor_rx = None;
+        if self.editor_join.as_ref().is_some_and(|j| !j.is_finished()) {
+            log::info("Shutdown: waiting for the editor export to finish ...");
+        }
+        self.finish_editor_join();
         self.toast.take();
         if let Some(d) = self.discord.take() {
             log::info("Discord presence stopped.");
@@ -6655,6 +6727,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             if app.fullscreen {
                 app.toggle_fullscreen();
             }
+            app.detach_editor();
             if app.player.take().is_some() {
                 app.player_frame = None;
                 app.player_path = None;
@@ -6836,6 +6909,7 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         player_muted: false,
         editor: None,
         editor_rx: None,
+        editor_join: None,
         used_bytes,
         drive: storage::drive_space(&save_dir),
         fullscreen: false,

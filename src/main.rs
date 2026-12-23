@@ -233,5 +233,5 @@ fn main() {
             std::process::exit(1);
         }
     }
-    log::info("saintclip main exits normally (exit code 0).");
+    log::info("Shutdown: normal exit (shutdown complete, exit code 0).");
 }
