@@ -3,7 +3,7 @@
 
 use crate::buffer::EncodedSample;
 use crate::mp4::{
-    build_mp4_tracks, Mp4AudioInput, Mp4VideoInput, AAC_LC_48K_MONO_ASC, AAC_LC_48K_STEREO_ASC,
+    build_mp4_tracks_ref, Mp4AudioInput, Mp4VideoRef, AAC_LC_48K_MONO_ASC, AAC_LC_48K_STEREO_ASC,
     AAC_SAMPLES_PER_FRAME,
 };
 use crate::util::file_timestamp;
@@ -88,13 +88,15 @@ fn build_audio_track(
 
 /// Builds the MP4 bytes for a clip (no re-encode).
 pub fn assemble_clip(input: &ClipInput<'_>) -> Result<Vec<u8>> {
-    let video = Mp4VideoInput {
+    // Borrow the ring/recording samples: copying all encoded video bytes here
+    // would double memory use for every clip and long recording.
+    let video = Mp4VideoRef {
         width: input.width,
         height: input.height,
         fps: input.fps,
-        sps: input.sps.to_vec(),
-        pps: input.pps.to_vec(),
-        samples: input.video_samples.to_vec(),
+        sps: input.sps,
+        pps: input.pps,
+        samples: input.video_samples,
     };
     // Video duration: first to last timestamp plus one frame for the last sample.
     let frame_dur = (10_000_000 / input.fps.max(1) as i64).max(1);
@@ -129,7 +131,7 @@ pub fn assemble_clip(input: &ClipInput<'_>) -> Result<Vec<u8>> {
             audios.push(track);
         }
     }
-    build_mp4_tracks(&video, &audios)
+    build_mp4_tracks_ref(&video, &audios)
 }
 
 /// Erzeugt einen freien Dateinamen `saintclip_JJJJMMTT_HHMMSS.mp4` (UTC).

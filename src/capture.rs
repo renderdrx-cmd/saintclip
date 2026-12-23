@@ -129,6 +129,7 @@ pub fn spawn_capture_worker(
     generation: u32,
     shot: Arc<ShotControl>,
     force_render: bool,
+    mem: Arc<crate::mem::MemCounters>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("saintclip-capture".into())
@@ -159,6 +160,7 @@ pub fn spawn_capture_worker(
                         generation,
                         shot,
                         force_render,
+                        mem,
                     ) {
                         log::error(&format!("Capture error: {e:#}"));
                         let _ = events.send(EngineEvent::CaptureError {

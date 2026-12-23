@@ -41,6 +41,17 @@ pub struct Mp4VideoInput {
     pub samples: Vec<EncodedSample>,
 }
 
+/// Borrowed view of the video track. Saves a full copy of all encoded video
+/// bytes (90 s long recording: hundreds of MB) when an MP4 is built.
+pub struct Mp4VideoRef<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub sps: &'a [u8],
+    pub pps: &'a [u8],
+    pub samples: &'a [EncodedSample],
+}
+
 #[derive(Debug, Clone)]
 pub struct Mp4AudioInput {
     pub sample_rate: u32,
@@ -383,8 +394,8 @@ fn build_avcc(sps: &[u8], pps: &[u8]) -> Result<Vec<u8>> {
     Ok(p)
 }
 
-fn build_avc1(video: &Mp4VideoInput) -> Result<Vec<u8>> {
-    let avcc = build_avcc(&video.sps, &video.pps)?;
+fn build_avc1(video: &Mp4VideoRef<'_>) -> Result<Vec<u8>> {
+    let avcc = build_avcc(video.sps, video.pps)?;
     let mut p = Vec::with_capacity(78 + avcc.len());
     p.extend_from_slice(&[0u8; 6]); // reserved
     p.extend_from_slice(&be16(1)); // data_reference_index
@@ -461,6 +472,50 @@ fn build_mp4a(audio: &Mp4AudioInput) -> Vec<u8> {
 // Public API
 // ---------------------------------------------------------------------------
 
+/// Sample durations in the 90 kHz video timescale on a stable nominal frame
+/// grid. QPC timestamps can place two frames closer than one frame; writing
+/// those raw deltas makes a demuxer with a fixed output time base see two
+/// frames on the same tick ("non monotonically increasing dts"). Every sample
+/// therefore gets at least one nominal frame, dropped frames keep their full
+/// gap, and the total duration matches the real elapsed time.
+fn video_durations_90k(samples: &[EncodedSample], fps: u32) -> Vec<u32> {
+    let n = samples.len();
+    let default_vdur = ((VIDEO_TIMESCALE as f64) / (fps.max(1) as f64)).round().max(1.0) as u32;
+    if n == 0 {
+        return Vec::new();
+    }
+    let fps = fps.max(1) as i64;
+    let base = samples[0].pts;
+    let mut slots = Vec::with_capacity(n);
+    let mut prev: i64 = -1;
+    for s in samples {
+        let rel = s.pts.saturating_sub(base);
+        let mut idx = if rel > 0 {
+            ((rel as i128 * fps as i128 + 5_000_000) / 10_000_000) as i64
+        } else {
+            0
+        };
+        if idx <= prev {
+            idx = prev.saturating_add(1);
+        }
+        prev = idx;
+        slots.push(idx.max(0) as u64);
+    }
+    let tick = |idx: u64| -> u64 {
+        ((idx as u128 * VIDEO_TIMESCALE as u128) / fps as u128) as u64
+    };
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let d = if i + 1 < n {
+            tick(slots[i + 1]).saturating_sub(tick(slots[i])).max(1)
+        } else {
+            default_vdur as u64
+        };
+        out.push(d.min(u32::MAX as u64) as u32);
+    }
+    out
+}
+
 /// Builds a complete MP4 file in memory with one optional audio track.
 #[cfg(test)]
 pub fn build_mp4(video: &Mp4VideoInput, audio: Option<&Mp4AudioInput>) -> Result<Vec<u8>> {
@@ -473,6 +528,19 @@ pub fn build_mp4(video: &Mp4VideoInput, audio: Option<&Mp4AudioInput>) -> Result
 /// Builds a complete MP4 file in memory with zero, one or more audio tracks
 /// (for example game sound and microphone as two separate AAC tracks).
 pub fn build_mp4_tracks(video: &Mp4VideoInput, audios: &[Mp4AudioInput]) -> Result<Vec<u8>> {
+    let v = Mp4VideoRef {
+        width: video.width,
+        height: video.height,
+        fps: video.fps,
+        sps: &video.sps,
+        pps: &video.pps,
+        samples: &video.samples,
+    };
+    build_mp4_tracks_ref(&v, audios)
+}
+
+/// Same as `build_mp4_tracks` with borrowed sample slices (no video copy).
+pub fn build_mp4_tracks_ref(video: &Mp4VideoRef<'_>, audios: &[Mp4AudioInput]) -> Result<Vec<u8>> {
     ensure!(video.width >= 2 && video.height >= 2, "invalid video size");
     ensure!(video.fps >= 1, "invalid frame rate");
     ensure!(!video.samples.is_empty(), "no video samples");
@@ -481,24 +549,7 @@ pub fn build_mp4_tracks(video: &Mp4VideoInput, audios: &[Mp4AudioInput]) -> Resu
 
     let audios: Vec<&Mp4AudioInput> = audios.iter().filter(|a| !a.samples.is_empty()).collect();
 
-    // Default duration for the last video frame.
-    let default_vdur = ((VIDEO_TIMESCALE as f64) / (video.fps.max(1) as f64)).round().max(1.0) as u32;
-
-    let mut v_durs: Vec<u32> = Vec::with_capacity(video.samples.len());
-    for i in 0..video.samples.len() {
-        let d = if i + 1 < video.samples.len() {
-            let delta_100ns = video.samples[i + 1].pts - video.samples[i].pts;
-            if delta_100ns > 0 {
-                let scaled = ((delta_100ns as i128 * VIDEO_TIMESCALE as i128 + 5_000_000) / 10_000_000) as i64;
-                scaled.clamp(1, u32::MAX as i64) as u32
-            } else {
-                default_vdur
-            }
-        } else {
-            default_vdur
-        };
-        v_durs.push(d.max(1));
-    }
+    let v_durs = video_durations_90k(video.samples, video.fps);
     let v_total_90k: u64 = v_durs.iter().map(|d| *d as u64).sum();
 
     struct AudioTrack<'a> {
@@ -871,6 +922,58 @@ mod tests {
         }
         assert_eq!(count, 1202);
         assert_eq!(total, 1202 * 1500);
+    }
+
+    #[test]
+    fn jittered_short_deltas_get_a_full_frame_and_keep_long_gaps() {
+        // Two frames 0.5 ms apart and one dropped frame (2x gap) at 30 fps.
+        let fps = 30u32;
+        let frame = 10_000_000i64 / fps as i64;
+        let mut pts = 5_000_000_000i64;
+        let mut video = Vec::new();
+        for i in 0..10i64 {
+            video.push(sample(
+                pts,
+                vec![0, 0, 0, 2, if i == 0 { 0x65 } else { 0x41 }, i as u8],
+                i == 0,
+            ));
+            pts += if i == 3 { 0.5e6 as i64 } else if i == 6 { frame * 2 } else { frame };
+        }
+        let durs = video_durations_90k(&video, fps);
+        assert_eq!(durs.len(), video.len());
+        // Every sample is at least one nominal frame (3000 ticks at 90 kHz).
+        assert!(durs.iter().all(|d| *d >= 3000), "short duration: {durs:?}");
+        // The dropped frame kept two frames of time.
+        assert!(durs.contains(&6000), "dropped frame gap lost: {durs:?}");
+        let out = build_mp4(
+            &Mp4VideoInput {
+                width: 320,
+                height: 180,
+                fps,
+                sps: vec![0x67, 0x42, 0x00, 0x1E],
+                pps: vec![0x68, 0xCE, 0x3C, 0x80],
+                samples: video,
+            },
+            None,
+        )
+        .unwrap();
+        // All stts entries are positive and the total covers the frames.
+        let stts_pos = out.windows(4).position(|w| w == b"stts").unwrap();
+        let entries = u32::from_be_bytes([
+            out[stts_pos + 8],
+            out[stts_pos + 9],
+            out[stts_pos + 10],
+            out[stts_pos + 11],
+        ]) as usize;
+        let mut count = 0u64;
+        for i in 0..entries {
+            let p = stts_pos + 12 + i * 8;
+            let n = u32::from_be_bytes([out[p], out[p + 1], out[p + 2], out[p + 3]]) as u64;
+            let d = u32::from_be_bytes([out[p + 4], out[p + 5], out[p + 6], out[p + 7]]) as u64;
+            assert!(d > 0, "zero sample duration");
+            count += n;
+        }
+        assert_eq!(count, 10);
     }
 
     #[test]

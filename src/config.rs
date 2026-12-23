@@ -877,25 +877,20 @@ impl Config {
     /// The fixed `buffer_mb` value is not used for the real allocation, so a
     /// high bitrate can never squeeze the ring below the clip length.
     pub fn video_ring_bytes(&self) -> usize {
-        let out_h = resolution_cap_height(&self.resolution, 1080).max(2);
-        let out_w = ((out_h as u64 * 16) / 9).max(2) as u32;
+        // Exact payload for the retention window: configured bitrate x speed,
+        // no reserve. The engine still grows the limit when the encoder writes
+        // more than configured, so a clip is never shortened.
         let retention_s = self.video_retention_100ns() as f64 / 10_000_000.0;
-        let bytes_per_s = self.bitrate_bps(out_w, out_h) as f64 / 8.0;
-        let megapixels_s = out_w as f64 * out_h as f64 * self.fps.max(1) as f64 / 1_000_000.0;
-        // Higher resolutions/FPS need more headroom for keyframes and
-        // encoder rate-control overshoot. Runtime growth covers encoders
-        // that still write more than configured.
-        let overhead = 1.05 + (megapixels_s / 1_000.0).min(0.15);
-        let need = (bytes_per_s * retention_s * overhead + 8.0 * 1024.0 * 1024.0) as usize;
-        need.max(16 * 1024 * 1024)
+        let bytes_per_s = self.bitrate_bps(0, 0) as f64 / 8.0;
+        let need = (bytes_per_s * retention_s).ceil() as usize;
+        need.max(4 * 1024 * 1024)
     }
 
     /// Audio ring size for the full retention window (one track or per track).
     pub fn audio_ring_bytes(&self) -> usize {
         let retention_s = self.audio_retention_100ns() as f64 / 10_000_000.0;
         let bytes_per_s = self.audio_bitrate_bps() as f64 / 8.0;
-        ((bytes_per_s * retention_s * 1.5 + 2.0 * 1024.0 * 1024.0) as usize)
-            .max(4 * 1024 * 1024)
+        ((bytes_per_s * retention_s).ceil() as usize).max(512 * 1024)
     }
 
     pub fn audio_bitrate_bps(&self) -> u32 {
@@ -1719,8 +1714,13 @@ mod tests {
         high.fps = 120;
         high.bitrate_kbps = 24_000;
         assert!(high.video_ring_bytes() > low_bytes);
+        // The ring is exactly bitrate x retention time, without reserve.
+        let retention_s = low.video_retention_100ns() as f64 / 10_000_000.0;
+        let exact = ((low.bitrate_kbps as f64 * 1000.0 / 8.0) * retention_s).ceil() as usize;
+        assert_eq!(low_bytes, exact.max(4 * 1024 * 1024));
         // Audio ring scales with audio bitrate/retention, not the video buffer.
-        assert!(low.audio_ring_bytes() >= 4 * 1024 * 1024);
+        assert!(low.audio_ring_bytes() >= 512 * 1024);
+        assert!(low.audio_ring_bytes() < 4 * 1024 * 1024);
     }
 }
 

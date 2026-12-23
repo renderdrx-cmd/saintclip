@@ -26,6 +26,7 @@ mod gallery;
 mod game;
 mod library;
 mod log;
+mod mem;
 mod luma;
 mod mp4;
 mod player;

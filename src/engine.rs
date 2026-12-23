@@ -53,6 +53,18 @@ pub struct Status {
     pub clip_count: u32,
     /// Aktuelle Groesse der Ringpuffer (Video + Audio) in Bytes.
     pub buffer_bytes: usize,
+    /// Memory counters of capture and encoder (diagnostics log line).
+    pub mem: Arc<crate::mem::MemCounters>,
+    /// Ring buffer breakdown for the memory log line.
+    pub mem_video_slots: usize,
+    pub mem_video_bytes: usize,
+    pub mem_video_limit: usize,
+    pub mem_video_arena: usize,
+    pub mem_audio_bytes: usize,
+    pub mem_audio_limit: usize,
+    pub mem_mic_bytes: usize,
+    pub mem_mic_limit: usize,
+    pub mem_bridge_bytes: usize,
     /// True while a long recording is running.
     pub long_recording: bool,
     pub error: Option<String>,
@@ -86,6 +98,16 @@ impl Default for Status {
             last_clip: None,
             clip_count: 0,
             buffer_bytes: 0,
+            mem: Arc::new(crate::mem::MemCounters::new()),
+            mem_video_slots: 0,
+            mem_video_bytes: 0,
+            mem_video_limit: 0,
+            mem_video_arena: 0,
+            mem_audio_bytes: 0,
+            mem_audio_limit: 0,
+            mem_mic_bytes: 0,
+            mem_mic_limit: 0,
+            mem_bridge_bytes: 0,
             long_recording: false,
             error: None,
             game: None,
@@ -375,7 +397,7 @@ impl VideoPipeline {
             gop_frames: gop,
             encoder: config.encoder.clone(),
         };
-        let webcam = crate::webcam::start_overlay(config, chosen.width, chosen.height, status);
+        let webcam = crate::webcam::start_overlay(config, chosen.width, chosen.height, status.clone());
         let composite = webcam.as_ref().map(|w| w.composite());
         let input_overlay = if config.input_overlay {
             Some(crate::input::compositor(
@@ -388,6 +410,10 @@ impl VideoPipeline {
             None
         };
         let overlays_active = webcam.is_some() || input_overlay.is_some();
+        let mem = status
+            .lock()
+            .map(|s| s.mem.clone())
+            .unwrap_or_else(|_| Arc::new(crate::mem::MemCounters::new()));
         let worker = spawn_video_worker(
             params,
             raw_rx,
@@ -395,6 +421,7 @@ impl VideoPipeline {
             generation,
             composite,
             input_overlay,
+            mem.clone(),
         );
         let capture_stop = Arc::new(AtomicBool::new(false));
         let capture_worker = spawn_capture_worker(
@@ -410,6 +437,7 @@ impl VideoPipeline {
             generation,
             shot.clone(),
             overlays_active,
+            mem,
         );
         Ok(Self {
             worker,
@@ -750,6 +778,7 @@ fn run_engine(
     let mut audio_ring = SampleRing::new(config.audio_retention_100ns());
     let mut audio_mic_ring = SampleRing::new(config.audio_retention_100ns());
     apply_buffer_limits(&mut video_ring, &mut audio_ring, &mut audio_mic_ring, &config);
+    update_buffer_status(&status, &video_ring, &audio_ring, &audio_mic_ring, 0);
 
     let mut video_gen: u32 = 1;
     let mut audio_gen: u32 = 1;
@@ -1333,9 +1362,9 @@ fn run_engine(
                             let bytes_per_s =
                                 video_ring.bytes() as f64 / (span as f64 / 10_000_000.0);
                             let retention_s = config.video_retention_100ns() as f64 / 10_000_000.0;
-                            let need =
-                                (bytes_per_s * retention_s * 1.20) as usize + 8 * 1024 * 1024;
-                            let target = need.max(limit + limit / 4);
+                            // Exact measured bitrate x retention, no extra reserve.
+                            let need = (bytes_per_s * retention_s).ceil() as usize;
+                            let target = need.max(limit.saturating_add(1));
                             let new_limit = target.min(MAX_VIDEO_RING_BYTES);
                             if new_limit > limit {
                                 video_ring.set_max_bytes(Some(new_limit));
@@ -1351,7 +1380,13 @@ fn run_engine(
                 }
                 // The bridge rings are released at the top of the event loop
                 // by the one owner action (release_bridge), never here.
-                update_buffer_status(status, &video_ring, &audio_ring, &audio_mic_ring);
+                update_buffer_status(
+                    status,
+                    &video_ring,
+                    &audio_ring,
+                    &audio_mic_ring,
+                    fallback.as_ref().map(|f| f.rings.bytes()).unwrap_or(0),
+                );
             }
             EngineEvent::AudioPacket {
                 generation,
@@ -1375,7 +1410,13 @@ fn run_engine(
                 } else {
                     audio_ring.push(sample);
                 }
-                update_buffer_status(status, &video_ring, &audio_ring, &audio_mic_ring);
+                update_buffer_status(
+                    status,
+                    &video_ring,
+                    &audio_ring,
+                    &audio_mic_ring,
+                    fallback.as_ref().map(|f| f.rings.bytes()).unwrap_or(0),
+                );
             }
             EngineEvent::VideoFatal { generation, message } => {
                 if generation != video_gen {
@@ -1977,7 +2018,13 @@ fn run_engine(
                 audio_ring.set_retention(config.audio_retention_100ns());
                 audio_mic_ring.set_retention(config.audio_retention_100ns());
                 apply_buffer_limits(&mut video_ring, &mut audio_ring, &mut audio_mic_ring, &config);
-                update_buffer_status(status, &video_ring, &audio_ring, &audio_mic_ring);
+                update_buffer_status(
+                    status,
+                    &video_ring,
+                    &audio_ring,
+                    &audio_mic_ring,
+                    fallback.as_ref().map(|f| f.rings.bytes()).unwrap_or(0),
+                );
                 if channels_changed {
                     // Old bridge audio has the previous channel layout; drop it
                     // so no clip mixes old stereo frames with a mono header.
@@ -2376,10 +2423,20 @@ fn update_buffer_status(
     video: &SampleRing,
     audio: &SampleRing,
     audio_mic: &SampleRing,
+    bridge_bytes: usize,
 ) {
     let bytes = video.bytes() + audio.bytes() + audio_mic.bytes();
     if let Ok(mut s) = status.lock() {
         s.buffer_bytes = bytes;
+        s.mem_video_slots = video.slot_count();
+        s.mem_video_bytes = video.bytes();
+        s.mem_video_limit = video.max_bytes().unwrap_or(0);
+        s.mem_video_arena = video.arena_capacity();
+        s.mem_audio_bytes = audio.bytes();
+        s.mem_audio_limit = audio.max_bytes().unwrap_or(0);
+        s.mem_mic_bytes = audio_mic.bytes();
+        s.mem_mic_limit = audio_mic.max_bytes().unwrap_or(0);
+        s.mem_bridge_bytes = bridge_bytes;
     }
 }
 

@@ -13,10 +13,11 @@ fn find_picture_window(
     aspect: Option<(u32, u32)>,
     out_w: u32,
     out_h: u32,
+    mem: Arc<crate::mem::MemCounters>,
 ) -> Option<Capturer> {
     for attempt in 0..3 {
         if let Some(hwnd) = crate::game::capture_window_for_foreground_process() {
-            let created = Capturer::new_window(include_cursor, hwnd).and_then(|mut c| {
+            let created = Capturer::new_window(include_cursor, hwnd, mem.clone()).and_then(|mut c| {
                 c.aspect = aspect;
                 c.configure_output(out_w, out_h)?;
                 Ok(c)
@@ -44,12 +45,14 @@ pub(super) fn try_window_fallback(
     out_h: u32,
 ) -> bool {
     let aspect = capturer.aspect;
-    if let Some(cand) = find_picture_window(include_cursor, aspect, out_w, out_h) {
+    let mem = capturer.mem.clone();
+    if let Some(cand) = find_picture_window(include_cursor, aspect, out_w, out_h, mem) {
         log::info(
             "Capture: monitor WGC delivers only black frames (exclusive fullscreen); falling back to WGC window capture of the game window.",
         );
         let mut old = std::mem::replace(capturer, cand);
         old.close();
+        capturer.publish_mem();
         true
     } else {
         log::warn(
@@ -68,7 +71,8 @@ pub(super) fn try_monitor_restore(
     out_h: u32,
 ) -> bool {
     let aspect = capturer.aspect;
-    match Capturer::new(include_cursor, monitor).and_then(|mut c| {
+    let mem = capturer.mem.clone();
+    match Capturer::new(include_cursor, monitor, mem).and_then(|mut c| {
         c.aspect = aspect;
         c.configure_output(out_w, out_h)?;
         Ok(c)
@@ -80,6 +84,7 @@ pub(super) fn try_monitor_restore(
                 );
                 let mut old = std::mem::replace(capturer, cand);
                 old.close();
+                capturer.publish_mem();
                 true
             } else {
                 cand.close();
@@ -185,10 +190,11 @@ impl Fallback {
         let since = *self.no_frame_since.get_or_insert(now);
         if now - since >= 800_000 && now >= self.next_window_retry {
             self.next_window_retry = now + 2 * 10_000_000;
-            if let Some(cand) = find_picture_window(cursor, capturer.aspect, out_w, out_h) {
+            if let Some(cand) = find_picture_window(cursor, capturer.aspect, out_w, out_h, capturer.mem.clone()) {
                 log::info("Capture: game window changed; window capture restarted.");
                 let mut old = std::mem::replace(capturer, cand);
                 old.close();
+                capturer.publish_mem();
                 self.no_frame_since = None;
                 self.window_black_since = None;
                 self.black_since = None;
@@ -242,13 +248,14 @@ impl Fallback {
                 if pts - wsince >= 10_000_000 && pts >= self.next_window_retry {
                     self.next_window_retry = pts + 2 * 10_000_000;
                     if let Some(cand) =
-                        find_picture_window(cursor, capturer.aspect, out_w, out_h)
+                        find_picture_window(cursor, capturer.aspect, out_w, out_h, capturer.mem.clone())
                     {
                         log::info(
                             "Capture: game window changed; window capture restarted.",
                         );
                         let mut old = std::mem::replace(capturer, cand);
                         old.close();
+                        capturer.publish_mem();
                         self.window_black_since = None;
                         self.black_since = None;
                         self.black_logged = false;

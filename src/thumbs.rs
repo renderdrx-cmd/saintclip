@@ -8,9 +8,10 @@ use anyhow::Result;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Logical thumbnail box (16:9).
-pub const THUMB_W: u32 = 320;
-pub const THUMB_H: u32 = 180;
+/// Logical thumbnail box (16:9). Library cards are smaller than this, so the
+/// box is kept small: every visible card bitmap costs w x h x 4 bytes.
+pub const THUMB_W: u32 = 256;
+pub const THUMB_H: u32 = 144;
 
 /// Folder with cached clip thumbnails.
 pub fn thumbs_dir() -> PathBuf {
@@ -68,6 +69,40 @@ pub fn thumb_dims(width: u32, height: u32) -> (u32, u32) {
     let w = ((width as f64 * scale).round() as u32).max(2) & !1;
     let h = ((height as f64 * scale).round() as u32).max(2) & !1;
     (w.min(THUMB_W), h.min(THUMB_H))
+}
+
+/// Fits BGRA pixels into a `max_w` x `max_h` box (nearest neighbour). Used
+/// for screenshots and older, larger thumbnails so a library card never
+/// keeps a full-resolution picture in memory.
+pub fn scale_bgra_to_box(
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+    max_w: u32,
+    max_h: u32,
+) -> (u32, u32, Vec<u8>) {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || bgra.len() < w.saturating_mul(h).saturating_mul(4) {
+        return (0, 0, Vec::new());
+    }
+    let (tw, th) = thumb_dims(width, height);
+    let tw = tw.min(max_w.max(2)).max(1);
+    let th = th.min(max_h.max(2)).max(1);
+    if tw == width && th == height {
+        return (width, height, bgra[..w * h * 4].to_vec());
+    }
+    let mut out = vec![0u8; tw as usize * th as usize * 4];
+    for ty in 0..th as usize {
+        let sy = (ty * h / th as usize).min(h - 1);
+        for tx in 0..tw as usize {
+            let sx = (tx * w / tw as usize).min(w - 1);
+            let src = (sy * w + sx) * 4;
+            let dst = (ty * tw as usize + tx) * 4;
+            out[dst..dst + 4].copy_from_slice(&bgra[src..src + 4]);
+        }
+    }
+    (tw, th, out)
 }
 
 /// NV12 -> BGRA with nearest-neighbour downscaling to `tw` x `th`.
@@ -213,17 +248,42 @@ mod tests {
 
     #[test]
     fn thumb_size_fits_box() {
-        assert_eq!(thumb_dims(1920, 1080), (320, 180));
-        assert_eq!(thumb_dims(1280, 720), (320, 180));
+        assert_eq!(thumb_dims(1920, 1080), (256, 144));
+        assert_eq!(thumb_dims(1280, 720), (256, 144));
         let (w, h) = thumb_dims(1080, 1920);
         assert!(w <= THUMB_W && h <= THUMB_H);
         assert_eq!((w % 2, h % 2), (0, 0));
         let (w, h) = thumb_dims(1440, 1080);
-        assert_eq!((w, h), (240, 180));
+        assert_eq!((w, h), (192, 144));
         let (w, h) = thumb_dims(720, 1280);
         assert!(w <= THUMB_W && h <= THUMB_H);
         assert_eq!(w % 2, 0);
         assert_eq!(h % 2, 0);
+    }
+
+    #[test]
+    fn full_resolution_picture_is_scaled_down_for_a_card() {
+        // 640x360 BGRA picture scaled into the 256x144 thumbnail box.
+        let w = 640u32;
+        let h = 360u32;
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for (i, px) in bgra.chunks_exact_mut(4).enumerate() {
+            px[0] = (i % 251) as u8;
+            px[1] = (i % 241) as u8;
+            px[2] = (i % 239) as u8;
+            px[3] = 255;
+        }
+        let (tw, th, out) = scale_bgra_to_box(w, h, &bgra, THUMB_W, THUMB_H);
+        assert_eq!((tw, th), (256, 144));
+        assert_eq!(out.len(), (tw * th * 4) as usize);
+        assert!(out.len() < bgra.len() / 4);
+        // Pixel (0,0) and the last pixel come from the source corners.
+        assert_eq!(&out[0..3], &bgra[0..3]);
+        let last = out.len() - 4;
+        let src_last = bgra.len() - 4;
+        assert_eq!(&out[last..last + 3], &bgra[src_last..src_last + 3]);
+        // Invalid input gives an empty result.
+        assert_eq!(scale_bgra_to_box(4, 4, &[0u8; 10], 8, 8).0, 0);
     }
 
     #[test]

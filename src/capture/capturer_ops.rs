@@ -160,6 +160,7 @@ impl Capturer {
             self.width = width;
             self.height = height;
         }
+        self.publish_mem();
         Ok(())
     }
 }

@@ -62,10 +62,19 @@ const RADIUS_SM: f32 = 6.0;
 const RADIUS_MD: f32 = 8.0;
 const RADIUS_LG: f32 = 12.0;
 
+/// Upper bound for cached card bitmaps. Only visible cards are kept, so this
+/// is a hard ceiling for very large windows; least recently used entries go
+/// first.
+const MAX_THUMB_BITMAPS: usize = 64;
+
 struct ThumbCache {
     stamp: u64,
     bitmap: Option<ID2D1Bitmap>,
     attempts: u8,
+    /// Pixel bytes of the D2D bitmap (diagnostics and LRU budget).
+    bytes: usize,
+    /// Last paint pass in which the card was visible (LRU order).
+    used: u64,
 }
 
 pub struct Renderer {
@@ -76,6 +85,10 @@ pub struct Renderer {
     target: Option<ID2D1RenderTarget>,
     /// Loaded thumbnails; key is the thumbnail source file (cache JPEG or PNG).
     thumbs: HashMap<PathBuf, ThumbCache>,
+    thumb_clock: u64,
+    /// Pixel bytes of the current player/photo bitmap (diagnostics).
+    player_bytes: usize,
+    photo_bytes: usize,
     /// Last rendered player frame (only one).
     player_bitmap: Option<(u64, ID2D1Bitmap)>,
     /// Decoded photo of the big in-app view (copied into D2D, no file handle).
@@ -96,6 +109,9 @@ impl Renderer {
                 hwnd_target: None,
                 target: None,
                 thumbs: HashMap::new(),
+                thumb_clock: 0,
+                player_bytes: 0,
+                photo_bytes: 0,
                 player_bitmap: None,
                 photo_bitmap: None,
             })
@@ -162,12 +178,27 @@ impl Renderer {
         self.thumbs.clear();
         self.player_bitmap = None;
         self.photo_bitmap = None;
+        self.player_bytes = 0;
+        self.photo_bytes = 0;
+    }
+
+    /// Memory use of the UI bitmaps: (thumb count, thumb bytes, photo bytes,
+    /// player frame bytes) for the diagnostics log line.
+    pub fn memory_report(&self) -> (usize, usize, usize, usize) {
+        let thumb_bytes: usize = self.thumbs.values().map(|t| t.bytes).sum();
+        (
+            self.thumbs.len(),
+            thumb_bytes,
+            self.photo_bytes,
+            self.player_bytes,
+        )
     }
 
     /// Copies the decoded photo pixels into a D2D bitmap once per photo.
     fn prepare_photo_bitmap(&mut self, app: &App) {
         let Some(photo) = &app.photo else {
             self.photo_bitmap = None;
+            self.photo_bytes = 0;
             return;
         };
         if let Some((seq, _)) = &self.photo_bitmap {
@@ -194,8 +225,14 @@ impl Renderer {
                 .CreateBitmap(size, Some(photo.bgra.as_ptr() as *const c_void), w * 4, &props)
         };
         match created {
-            Ok(bmp) => self.photo_bitmap = Some((photo.seq, bmp)),
-            Err(_) => self.photo_bitmap = None,
+            Ok(bmp) => {
+                self.photo_bitmap = Some((photo.seq, bmp));
+                self.photo_bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+            }
+            Err(_) => {
+                self.photo_bitmap = None;
+                self.photo_bytes = 0;
+            }
         }
     }
 
@@ -203,6 +240,7 @@ impl Renderer {
     fn prepare_player_bitmap(&mut self, app: &App) {
         let Some(frame) = &app.player_frame else {
             self.player_bitmap = None;
+            self.player_bytes = 0;
             return;
         };
         if let Some((seq, _)) = &self.player_bitmap {
@@ -234,6 +272,9 @@ impl Renderer {
         };
         if let Ok(bmp) = created {
             self.player_bitmap = Some((frame.seq, bmp));
+            self.player_bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        } else {
+            self.player_bytes = 0;
         }
     }
 
@@ -244,11 +285,13 @@ impl Renderer {
             if self.player_bitmap.is_some() {
                 self.player_bitmap = None;
             }
+            self.player_bytes = 0;
             self.prepare_photo_bitmap(app);
         } else if app.view == View::Player {
             if self.photo_bitmap.is_some() {
                 self.photo_bitmap = None;
             }
+            self.photo_bytes = 0;
             self.prepare_player_bitmap(app);
         } else {
             if self.player_bitmap.is_some() {
@@ -257,12 +300,15 @@ impl Renderer {
             if self.photo_bitmap.is_some() {
                 self.photo_bitmap = None;
             }
+            self.player_bytes = 0;
+            self.photo_bytes = 0;
         }
         if app.view == View::Main {
             self.prepare_thumbs(app, &l);
         } else if !self.thumbs.is_empty() {
             // Thumbnails are only used on the main library page. Free the
-            // bitmaps in all other views instead of keeping them in memory.
+            // bitmaps in all other views (player, editor, settings) instead
+            // of keeping them in memory.
             self.thumbs.clear();
         }
         let body = {
@@ -290,6 +336,8 @@ impl Renderer {
     /// Loads thumbnails only for cards that are visible right now.
     fn prepare_thumbs(&mut self, app: &App, l: &Layout) {
         let m = &l.main;
+        self.thumb_clock = self.thumb_clock.wrapping_add(1);
+        let clock = self.thumb_clock;
         let mut live: HashSet<PathBuf> = HashSet::new();
         for card in &m.cards {
             let Some(clip) = app.clips.get(card.index) else {
@@ -302,8 +350,9 @@ impl Renderer {
             let source = thumbs::preview_for(&clip.path, is_photo).unwrap_or_else(|| clip.path.clone());
             live.insert(source.clone());
             let stamp = entry_stamp(clip);
-            if let Some(t) = self.thumbs.get(&source) {
+            if let Some(t) = self.thumbs.get_mut(&source) {
                 if t.stamp == stamp && (t.bitmap.is_some() || t.attempts >= 2) {
+                    t.used = clock;
                     continue;
                 }
             }
@@ -313,7 +362,7 @@ impl Renderer {
                 .filter(|t| t.stamp == stamp)
                 .map(|t| t.attempts.saturating_add(1))
                 .unwrap_or(1);
-            let bitmap = self.load_thumbnail(&source).or_else(|| {
+            let loaded = self.load_thumbnail(&source).or_else(|| {
                 if source == clip.path {
                     None
                 } else {
@@ -321,25 +370,53 @@ impl Renderer {
                     self.load_shell_thumbnail(&clip.path)
                 }
             });
+            let (bitmap, bytes) = match loaded {
+                Some((bmp, bytes)) => (Some(bmp), bytes),
+                None => (None, 0),
+            };
             self.thumbs.insert(
                 source,
                 ThumbCache {
                     stamp,
                     bitmap,
                     attempts,
+                    bytes,
+                    used: clock,
                 },
             );
         }
         self.thumbs.retain(|p, _| live.contains(p));
+        // Hard LRU ceiling; only relevant for very large windows with many
+        // visible cards, but it keeps the cache bounded in every case.
+        while self.thumbs.len() > MAX_THUMB_BITMAPS {
+            let oldest = self
+                .thumbs
+                .iter()
+                .min_by_key(|(_, t)| t.used)
+                .map(|(p, _)| p.clone());
+            match oldest {
+                Some(p) => {
+                    self.thumbs.remove(&p);
+                }
+                None => break,
+            }
+        }
     }
 
-    fn load_thumbnail(&self, path: &Path) -> Option<ID2D1Bitmap> {
+    /// Loads one card bitmap, scaled down into the small thumbnail box so a
+    /// screenshot or an old large JPEG never keeps full resolution in memory.
+    fn load_thumbnail(&self, path: &Path) -> Option<(ID2D1Bitmap, usize)> {
         let rt = self.target.as_ref()?;
         // Read the file once and decode from memory. No file handle stays open
         // after this call, so screenshots and thumbnails can be deleted at any
         // time while the app runs.
         let (w, h, bgra) = crate::screenshot::load_image_bgra(path).ok()?;
         if w < 2 || h < 2 {
+            return None;
+        }
+        let (tw, th, bgra) =
+            thumbs::scale_bgra_to_box(w, h, &bgra, thumbs::THUMB_W, thumbs::THUMB_H);
+        if tw < 1 || th < 1 {
             return None;
         }
         let props = D2D1_BITMAP_PROPERTIES {
@@ -350,21 +427,22 @@ impl Renderer {
             dpiX: 96.0,
             dpiY: 96.0,
         };
-        unsafe {
+        let bmp = unsafe {
             rt.CreateBitmap(
-                D2D_SIZE_U { width: w, height: h },
+                D2D_SIZE_U { width: tw, height: th },
                 Some(bgra.as_ptr() as *const c_void),
-                w * 4,
+                tw * 4,
                 &props,
             )
             .ok()
-        }
+        }?;
+        Some((bmp, tw as usize * th as usize * 4))
     }
 
-    fn load_shell_thumbnail(&self, path: &Path) -> Option<ID2D1Bitmap> {
+    fn load_shell_thumbnail(&self, path: &Path) -> Option<(ID2D1Bitmap, usize)> {
         let wic = self.wic.as_ref()?;
         let rt = self.target.as_ref()?;
-        unsafe {
+        let bmp = unsafe {
             let wide: Vec<u16> = path
                 .as_os_str()
                 .to_string_lossy()
@@ -378,7 +456,10 @@ impl Renderer {
             .ok()?;
             let hbm: HBITMAP = factory
                 .GetImage(
-                    SIZE { cx: 320, cy: 180 },
+                    SIZE {
+                        cx: thumbs::THUMB_W as i32,
+                        cy: thumbs::THUMB_H as i32,
+                    },
                     SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_BIGGERSIZEOK.0),
                 )
                 .ok()?;
@@ -393,8 +474,12 @@ impl Renderer {
                 dpiX: 96.0,
                 dpiY: 96.0,
             };
-            rt.CreateBitmapFromWicBitmap(&wic_bitmap, Some(&props)).ok()
-        }
+            rt.CreateBitmapFromWicBitmap(&wic_bitmap, Some(&props)).ok()?
+        };
+        Some((
+            bmp,
+            thumbs::THUMB_W as usize * thumbs::THUMB_H as usize * 4,
+        ))
     }
 
     // ------------------------------------------------------------------

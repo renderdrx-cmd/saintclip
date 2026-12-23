@@ -1022,6 +1022,7 @@ pub fn spawn_video_worker(
     generation: u32,
     webcam: Option<crate::webcam::WebcamComposite>,
     input_overlay: Option<crate::input::InputCompositor>,
+    mem: std::sync::Arc<crate::mem::MemCounters>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("saintclip-video-enc".into())
@@ -1035,7 +1036,7 @@ pub fn spawn_video_worker(
                         message: format!("Video encoder thread panicked: {msg}"),
                     });
                 },
-                || video_worker_main(params, rx, events, generation, webcam, input_overlay),
+                || video_worker_main(params, rx, events, generation, webcam, input_overlay, mem),
             );
         })
         .expect("video encoder thread could not be started")
@@ -1048,7 +1049,16 @@ fn video_worker_main(
     generation: u32,
     webcam: Option<crate::webcam::WebcamComposite>,
     input_overlay: Option<crate::input::InputCompositor>,
+    mem: std::sync::Arc<crate::mem::MemCounters>,
 ) {
+    let frame_bytes = params.width as usize * params.height as usize * 3 / 2;
+    // Channel capacity (2 frames) plus the pending queue is the encoder's
+    // share of MF frame buffers; published for the memory log line.
+    let publish_queue = |pending_len: usize| {
+        let frames = pending_len + 2;
+        crate::mem::MemCounters::set(&mem.encoder_queue_frames, frames);
+        crate::mem::MemCounters::set(&mem.encoder_queue_bytes, frames * frame_bytes);
+    };
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -1109,6 +1119,11 @@ fn video_worker_main(
         return;
     };
 
+    crate::mem::MemCounters::set(
+        &mem.encoder_output_buffer,
+        enc.output_cb_size.max(1024 * 1024) as usize,
+    );
+    publish_queue(0);
     let mut have_config;
     {
         let cfg = enc.take_config();
@@ -1179,6 +1194,7 @@ fn video_worker_main(
         }
 
         // --- Feed encoder ---
+        publish_queue(pending.len());
         outputs.clear();
         let result = if enc.is_async {
             enc.poll_async(&mut pending, &mut outputs)
@@ -1231,6 +1247,10 @@ fn video_worker_main(
                 Some(new_enc) => {
                     enc = new_enc;
                     consecutive_errors = 0;
+                    crate::mem::MemCounters::set(
+                        &mem.encoder_output_buffer,
+                        enc.output_cb_size.max(1024 * 1024) as usize,
+                    );
                     let cfg = enc.take_config();
                     have_config = cfg.is_some() || enc.config.is_some();
                     let _ = events.send(EngineEvent::VideoReady {
@@ -1311,6 +1331,9 @@ fn video_worker_main(
     enc.shutdown();
     drop(enc);
     drop(candidates);
+    crate::mem::MemCounters::set(&mem.encoder_queue_frames, 0);
+    crate::mem::MemCounters::set(&mem.encoder_queue_bytes, 0);
+    crate::mem::MemCounters::set(&mem.encoder_output_buffer, 0);
     log::info("Video encoder stopped.");
     unsafe { CoUninitialize() }
 }

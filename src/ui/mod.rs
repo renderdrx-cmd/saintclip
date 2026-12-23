@@ -53,6 +53,10 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, HOT_KEY_MODIFIERS,
@@ -437,6 +441,9 @@ pub struct App {
     tick: u32,
     last_tip: String,
     window_hidden: bool,
+    /// True after the working set was trimmed for the current hidden/paused
+    /// state; prevents trimming in a loop.
+    trimmed: bool,
     update_phase: update::UpdatePhase,
     update_available: Option<update::AvailableUpdate>,
     update_downloaded: Option<PathBuf>,
@@ -460,6 +467,33 @@ pub struct App {
     input_overlay_failed: bool,
     /// Active hook parameters: (input overlay recording, push-to-talk VK).
     input_hook_params: Option<(bool, Option<u32>)>,
+}
+
+/// Asks Windows once to trim the process working set (pages go to the
+/// standby list). Only used on state changes, never in a loop.
+fn trim_working_set() {
+    unsafe {
+        let proc = GetCurrentProcess();
+        let _ = SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX);
+    }
+}
+
+/// Current working set and private commit of this process in bytes.
+fn process_memory_bytes() -> (usize, usize) {
+    unsafe {
+        let mut counters: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+        let ok = GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut counters as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS,
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        )
+        .is_ok();
+        if ok {
+            (counters.WorkingSetSize, counters.PrivateUsage)
+        } else {
+            (0, 0)
+        }
+    }
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -5999,6 +6033,28 @@ impl App {
 
         self.tick = self.tick.wrapping_add(1);
         let shown = !self.window_hidden && unsafe { IsWindowVisible(self.hwnd).as_bool() };
+        // Working set trim: once when the window is hidden/minimized or the
+        // engine is paused, never while recording, saving or playing.
+        let minimized = unsafe { IsIconic(self.hwnd).as_bool() };
+        let saving = self.last_status.message.contains("Saving clip")
+            || self.last_status.message.contains("saving");
+        let busy = self.last_status.long_recording
+            || matches!(self.last_status.state.as_str(), "Recording" | "Starting")
+            || saving
+            || self.player.is_some()
+            || self.editor_rx.is_some();
+        let trim_now =
+            (self.window_hidden || !shown || minimized || self.last_status.state == "Paused") && !busy;
+        if trim_now && !self.trimmed {
+            self.trimmed = true;
+            trim_working_set();
+        } else if !trim_now {
+            self.trimmed = false;
+        }
+        // One memory breakdown line per minute, log only (no UI text).
+        if self.tick % 120 == 0 {
+            self.log_memory(&self.last_status);
+        }
         // Watched folders are scanned every 5 s (not continuously) and only
         // while the window is visible. Max 2000 entries per folder.
         if shown && self.tick % 10 == 0 {
@@ -6094,6 +6150,71 @@ impl App {
         if changed {
             self.invalidate();
         }
+    }
+
+    /// Writes the memory breakdown to the log file (never into the UI).
+    fn log_memory(&self, st: &Status) {
+        let (ws, private) = process_memory_bytes();
+        let mb = |b: usize| b as f64 / (1024.0 * 1024.0);
+        let mem = &st.mem;
+        let nv12 = crate::mem::MemCounters::get(&mem.capture_nv12);
+        let staging = crate::mem::MemCounters::get(&mem.capture_staging);
+        let wgc_pool = crate::mem::MemCounters::get(&mem.capture_wgc_pool);
+        let wgc_tex = crate::mem::MemCounters::get(&mem.capture_wgc_textures);
+        let last_frame = crate::mem::MemCounters::get(&mem.capture_last_frame);
+        let enc_frames = crate::mem::MemCounters::get(&mem.encoder_queue_frames);
+        let enc_bytes = crate::mem::MemCounters::get(&mem.encoder_queue_bytes);
+        let enc_out = crate::mem::MemCounters::get(&mem.encoder_output_buffer);
+        let (thumb_count, thumb_bytes, photo_bitmap, player_bitmap) = self
+            .renderer
+            .as_ref()
+            .map(|r| r.memory_report())
+            .unwrap_or((0, 0, 0, 0));
+        let photo_data = self
+            .photo
+            .as_ref()
+            .map(|p| p.bgra.len())
+            .unwrap_or(0);
+        let player_data = self
+            .player_frame
+            .as_ref()
+            .map(|f| f.bgra.len())
+            .unwrap_or(0);
+        let watch_dirs = self.config.resolved_watch_dirs().len();
+        log::info(&format!(
+            "Memory: WS {:.1} MB, private {:.1} MB | ring video: {} slots, {:.1} MB payload / {:.1} MB limit, arena {:.1} MB | audio {:.1} MB (limit {:.1} MB), mic {:.1} MB (limit {:.1} MB) | bridge {:.1} MB | capture: NV12 {:.1} MB, staging {:.1} MB, WGC pool {} textures {:.1} MB, last frame {:.1} MB | MF buffers: encoder queue {} frames {:.1} MB, output buffer {:.1} MB | library thumbnails: {} bitmaps {:.1} MB | player open {}: bitmap {:.1} MB, frame data {:.1} MB; photo bitmap {:.1} MB, photo data {:.1} MB | watch: {} dirs, {} snapshot entries, {} clips, {} library entries, {} thumb queue",
+            ws as f64 / (1024.0 * 1024.0),
+            private as f64 / (1024.0 * 1024.0),
+            st.mem_video_slots,
+            mb(st.mem_video_bytes),
+            mb(st.mem_video_limit),
+            mb(st.mem_video_arena),
+            mb(st.mem_audio_bytes),
+            mb(st.mem_audio_limit),
+            mb(st.mem_mic_bytes),
+            mb(st.mem_mic_limit),
+            mb(st.mem_bridge_bytes),
+            mb(nv12),
+            mb(staging),
+            wgc_tex,
+            mb(wgc_pool),
+            mb(last_frame),
+            enc_frames,
+            mb(enc_bytes),
+            mb(enc_out),
+            thumb_count,
+            mb(thumb_bytes),
+            if self.player.is_some() { "yes" } else { "no" },
+            mb(player_bitmap),
+            mb(player_data),
+            mb(photo_bitmap),
+            mb(photo_data),
+            watch_dirs,
+            self.watch_snapshot.len(),
+            self.clips.len(),
+            self.library.clips.len(),
+            self.thumb_queue.len(),
+        ));
     }
 
     fn paint(&mut self) {
@@ -6721,6 +6842,7 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         tick: 0,
         last_tip: String::new(),
         window_hidden: hide_on_start,
+        trimmed: false,
         update_phase: update::UpdatePhase::Idle,
         update_available: None,
         update_downloaded: None,

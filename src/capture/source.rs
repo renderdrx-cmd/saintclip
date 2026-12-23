@@ -2,6 +2,9 @@
 
 use super::prelude::*;
 
+/// Number of textures in every WGC frame pool.
+pub(super) const WGC_POOL_TEXTURES: i32 = 2;
+
 /// WGC-Quelle: Monitor oder einzelnes Fenster (Fallback bei exklusivem
 /// Fullscreen).
 #[derive(Debug, Clone, Copy)]
@@ -53,10 +56,13 @@ impl FrameSource {
             let size = item.Size()?;
             let pw = size.Width.max(2);
             let ph = size.Height.max(2);
+            // Two pool textures are enough for the polling capture loop (one
+            // held frame, one upcoming). Each texture is a full BGRA monitor
+            // picture, so the third texture was pure idle memory.
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 winrt_device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                3,
+                WGC_POOL_TEXTURES,
                 SizeInt32 {
                     Width: pw,
                     Height: ph,

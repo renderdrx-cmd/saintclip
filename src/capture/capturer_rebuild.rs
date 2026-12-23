@@ -66,5 +66,6 @@ impl Capturer {
         for src in self.sources.iter_mut() {
             src.shutdown();
         }
+        self.clear_mem();
     }
 }

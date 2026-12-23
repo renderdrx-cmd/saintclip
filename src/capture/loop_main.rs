@@ -16,14 +16,17 @@ pub(crate) fn capture_main(
     generation: u32,
     shot: Arc<ShotControl>,
     force_render: bool,
+    mem: Arc<crate::mem::MemCounters>,
 ) -> Result<()> {
-    let mut capturer = Capturer::new(config.capture_cursor, config.monitor)?;
+    let mut capturer = Capturer::new(config.capture_cursor, config.monitor, mem.clone())?;
     capturer.aspect = config.aspect_ratio_pair();
     capturer.force_render = force_render;
     let out_w = (target.width & !1).max(2);
     let out_h = (target.height & !1).max(2);
     let fps = target.fps.max(1);
     capturer.configure_output(out_w, out_h)?;
+    let frame_bytes = out_w as usize * out_h as usize * 3 / 2;
+    crate::mem::MemCounters::set(&mem.capture_last_frame, 0);
     log::info(&format!(
         "Capture started: {} -> NV12 {}x{} @ max. {} fps, mouse cursor {}",
         capturer.label,
@@ -110,6 +113,9 @@ pub(crate) fn capture_main(
             next_due = qpc_now_100ns() + frame_dur / 4;
             continue;
         };
+        if is_fresh {
+            crate::mem::MemCounters::set(&mem.capture_last_frame, frame_bytes);
+        }
 
         // Einheitliche QPC-Zeitbasis fuer echte und wiederholte Frames sowie Audio.
         // Zeitstempel und Dauer kommen aus der echten Uhr, nicht aus einem Zaehler.
@@ -177,6 +183,7 @@ pub(crate) fn capture_main(
         }
     }
     capturer.close();
+    capturer.clear_mem();
     log::info(&format!(
         "Capture stopped: {} frames sent ({} fresh, {} repeated, {} black, {} dropped).",
         sent,

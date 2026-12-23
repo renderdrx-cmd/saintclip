@@ -38,9 +38,27 @@ pub struct ClipRange {
     pub wanted_start_pts: i64,
 }
 
+/// One packet reference inside the ring's byte block. No payload allocation
+/// per packet: all payload bytes live in one contiguous arena.
+#[derive(Clone, Copy)]
+struct Slot {
+    pts: i64,
+    duration: i64,
+    start: usize,
+    len: usize,
+    keyframe: bool,
+    audio_system_peak: f32,
+    audio_mic_peak: f32,
+    black: bool,
+}
+
 #[derive(Clone)]
 pub struct SampleRing {
-    samples: VecDeque<EncodedSample>,
+    slots: VecDeque<Slot>,
+    /// Payload of all live packets in one block (the arena).
+    data: Vec<u8>,
+    /// Bytes at the start of `data` that are no longer referenced.
+    head: usize,
     /// Maximum retention time in 100 ns from the newest packet.
     retention_100ns: i64,
     /// Optional RAM limit for the payload (None = time limit only).
@@ -57,7 +75,9 @@ impl SampleRing {
     /// `retention_100ns` is the maximum time span that is kept.
     pub fn new(retention_100ns: i64) -> Self {
         Self {
-            samples: VecDeque::new(),
+            slots: VecDeque::new(),
+            data: Vec::new(),
+            head: 0,
             retention_100ns: retention_100ns.max(1),
             max_bytes: None,
             bytes: 0,
@@ -78,9 +98,98 @@ impl SampleRing {
         self.prune();
     }
 
+    /// Allocated bytes of the single payload block (diagnostics).
+    pub fn arena_capacity(&self) -> usize {
+        self.data.capacity()
+    }
+
+    /// Number of live packet slots (diagnostics).
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Moves live payload bytes to the front of the block and releases the
+    /// dead prefix for reuse.
+    fn compact(&mut self) {
+        if self.head == 0 {
+            return;
+        }
+        let live = self.data.len().saturating_sub(self.head);
+        self.data.copy_within(self.head.., 0);
+        self.data.truncate(live);
+        for slot in self.slots.iter_mut() {
+            slot.start = slot.start.saturating_sub(self.head);
+        }
+        self.head = 0;
+    }
+
+    /// Makes room for `len` more payload bytes in the fixed-size block.
+    /// The block is allocated once to the RAM limit; dead bytes are reused by
+    /// compacting, not by growing beyond the limit.
+    fn reserve_for(&mut self, len: usize) {
+        let live = self.data.len().saturating_sub(self.head);
+        let target = self.max_bytes.map(|limit| limit.max(len));
+        let need_compact = match target {
+            Some(target) => self.data.len().saturating_add(len) > self.data.capacity()
+                || live.saturating_add(len) > target,
+            None => self.data.len().saturating_add(len) > self.data.capacity(),
+        };
+        if need_compact {
+            self.compact();
+            let live = self.data.len();
+            let need = live.saturating_add(len);
+            if need > self.data.capacity() {
+                match target {
+                    Some(target) => {
+                        let want = target.max(need);
+                        self.data.reserve_exact(want - self.data.capacity());
+                    }
+                    None => self.data.reserve(len),
+                }
+            }
+        }
+    }
+
     pub fn push(&mut self, sample: EncodedSample) {
-        self.bytes += sample.data.len();
-        self.samples.push_back(sample);
+        let len = sample.data.len();
+        // Drop old packets before copying so the new packet fits into the block.
+        let cutoff = sample.pts.saturating_sub(self.retention_100ns);
+        let mut hit_bytes = false;
+        while let Some(front) = self.slots.front() {
+            let too_old = front.pts < cutoff;
+            let too_big = self.max_bytes.is_some_and(|limit| {
+                self.bytes.saturating_add(len) > limit && !self.slots.is_empty()
+            });
+            if too_old || too_big {
+                if too_big && !too_old {
+                    hit_bytes = true;
+                }
+                if let Some(old) = self.slots.pop_front() {
+                    self.bytes = self.bytes.saturating_sub(old.len);
+                    self.dropped += 1;
+                    self.head = old.start.saturating_add(old.len);
+                }
+            } else {
+                break;
+            }
+        }
+        if hit_bytes {
+            self.byte_pruned += 1;
+        }
+        self.reserve_for(len);
+        let start = self.data.len();
+        self.data.extend_from_slice(&sample.data);
+        self.bytes = self.bytes.saturating_add(len);
+        self.slots.push_back(Slot {
+            pts: sample.pts,
+            duration: sample.duration,
+            start,
+            len,
+            keyframe: sample.keyframe,
+            audio_system_peak: sample.audio_system_peak,
+            audio_mic_peak: sample.audio_mic_peak,
+            black: sample.black,
+        });
         self.prune();
     }
 
@@ -89,23 +198,25 @@ impl SampleRing {
     /// In addition the optional RAM limit applies; the newest packet is
     /// always kept so that one large packet does not empty the ring.
     fn prune(&mut self) {
-        let Some(newest_pts) = self.samples.back().map(|s| s.pts) else {
+        let Some(newest_pts) = self.slots.back().map(|s| s.pts) else {
             return;
         };
         let cutoff = newest_pts.saturating_sub(self.retention_100ns);
         let mut hit_bytes = false;
-        while let Some(front) = self.samples.front() {
+        while let Some(front) = self.slots.front() {
             let too_old = front.pts < cutoff;
             let too_big = self
                 .max_bytes
-                .is_some_and(|limit| self.bytes > limit && self.samples.len() > 1);
+                .is_some_and(|limit| self.bytes > limit && self.slots.len() > 1);
             if too_old || too_big {
                 if too_big && !too_old {
                     hit_bytes = true;
                 }
-                if let Some(old) = self.samples.pop_front() {
-                    self.bytes = self.bytes.saturating_sub(old.data.len());
+                let old = self.slots.pop_front();
+                if let Some(old) = old {
+                    self.bytes = self.bytes.saturating_sub(old.len);
                     self.dropped += 1;
+                    self.head = old.start.saturating_add(old.len);
                 }
             } else {
                 break;
@@ -116,20 +227,37 @@ impl SampleRing {
         }
     }
 
+    fn materialize(&self, slot: &Slot) -> EncodedSample {
+        let end = slot.start.saturating_add(slot.len).min(self.data.len());
+        let start = slot.start.min(end);
+        EncodedSample {
+            pts: slot.pts,
+            duration: slot.duration,
+            data: self.data[start..end].to_vec(),
+            keyframe: slot.keyframe,
+            audio_system_peak: slot.audio_system_peak,
+            audio_mic_peak: slot.audio_mic_peak,
+            black: slot.black,
+        }
+    }
+
     pub fn clear(&mut self) {
-        self.samples.clear();
+        self.slots.clear();
+        // Release the block itself: a cleared ring must not keep its memory.
+        self.data = Vec::new();
+        self.head = 0;
         self.bytes = 0;
         self.byte_pruned = 0;
     }
 
     #[allow(dead_code)]
     pub fn len(&self) -> usize {
-        self.samples.len()
+        self.slots.len()
     }
 
     #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
-        self.samples.is_empty()
+        self.slots.is_empty()
     }
 
     pub fn bytes(&self) -> usize {
@@ -152,12 +280,12 @@ impl SampleRing {
 
     #[allow(dead_code)]
     pub fn newest_pts(&self) -> Option<i64> {
-        self.samples.back().map(|s| s.pts)
+        self.slots.back().map(|s| s.pts)
     }
 
     #[allow(dead_code)]
     pub fn oldest_pts(&self) -> Option<i64> {
-        self.samples.front().map(|s| s.pts)
+        self.slots.front().map(|s| s.pts)
     }
 
     /// True when the ring holds at least the full requested clip length.
@@ -171,13 +299,13 @@ impl SampleRing {
     /// `newest - clip_len`. If there is none, the first available keyframe is
     /// used (the clip is then shorter).
     pub fn find_clip(&self, clip_len_100ns: i64) -> Option<ClipRange> {
-        let last = self.samples.back()?;
+        let last = self.slots.back()?;
         let end_pts = last.pts.saturating_add(last.duration.max(1));
         let wanted_start = last.pts.saturating_sub(clip_len_100ns.max(1));
 
         let mut chosen: Option<usize> = None;
         let mut first_keyframe: Option<usize> = None;
-        for (i, s) in self.samples.iter().enumerate() {
+        for (i, s) in self.slots.iter().enumerate() {
             if s.keyframe {
                 if first_keyframe.is_none() {
                     first_keyframe = Some(i);
@@ -190,7 +318,7 @@ impl SampleRing {
             }
         }
         let start_idx = chosen.or(first_keyframe)?;
-        let start_pts = self.samples[start_idx].pts;
+        let start_pts = self.slots[start_idx].pts;
         Some(ClipRange {
             start_idx,
             start_pts,
@@ -202,10 +330,10 @@ impl SampleRing {
     /// Copies the video packets of a clip range.
     pub fn samples_for_clip(&self, clip_len_100ns: i64) -> Option<(Vec<EncodedSample>, ClipRange)> {
         let range = self.find_clip(clip_len_100ns)?;
-        let mut out = Vec::with_capacity(self.samples.len() - range.start_idx);
-        for s in self.samples.iter().skip(range.start_idx) {
+        let mut out = Vec::with_capacity(self.slots.len() - range.start_idx);
+        for s in self.slots.iter().skip(range.start_idx) {
             if s.pts <= range.end_pts {
-                out.push(s.clone());
+                out.push(self.materialize(s));
             }
         }
         if out.is_empty() {
@@ -218,10 +346,10 @@ impl SampleRing {
     /// Audio packets in the time window [start_pts, end_pts).
     #[allow(dead_code)]
     pub fn audio_for_clip(&self, start_pts: i64, end_pts: i64) -> Vec<EncodedSample> {
-        self.samples
+        self.slots
             .iter()
             .filter(|s| s.pts >= start_pts && s.pts < end_pts)
-            .cloned()
+            .map(|s| self.materialize(s))
             .collect()
     }
 
@@ -245,17 +373,17 @@ impl SampleRing {
     ) -> (Vec<EncodedSample>, bool) {
         let duration = end_pts.saturating_sub(start_pts).max(0);
         let frame = audio_frame_duration.max(1);
-        if duration == 0 || self.samples.is_empty() {
+        if duration == 0 || self.slots.is_empty() {
             return (Vec::new(), false);
         }
         let tolerance = frame.saturating_mul(AAC_JITTER_TOLERANCE_FRAMES);
         let ring_first = self
-            .samples
+            .slots
             .front()
             .map(|s| s.pts)
             .unwrap_or(start_pts);
         let ring_last_end = self
-            .samples
+            .slots
             .back()
             .map(|s| s.pts.saturating_add(s.duration.max(frame)))
             .unwrap_or(end_pts);
@@ -266,13 +394,13 @@ impl SampleRing {
         let aligned_start = start_pts.saturating_add(offset);
         let aligned_end = end_pts.saturating_add(offset);
         let mut out: Vec<EncodedSample> = self
-            .samples
+            .slots
             .iter()
             .filter(|s| {
                 let s_end = s.pts.saturating_add(s.duration.max(1));
                 s_end > aligned_start && s.pts < aligned_end
             })
-            .cloned()
+            .map(|s| self.materialize(s))
             .collect();
         let max_frames = ((duration + frame - 1) / frame).max(0) as usize;
         if out.len() > max_frames {
@@ -783,6 +911,27 @@ mod tests {
             range.end_pts
         );
         assert!(range.end_pts - range.start_pts >= 30 * 10_000_000);
+    }
+
+    #[test]
+    fn arena_reuses_dead_bytes_in_one_fixed_block() {
+        let mut ring = SampleRing::new(10 * 10_000_000);
+        ring.set_max_bytes(Some(4096));
+        for i in 0..200i64 {
+            ring.push(frame(i * 1_000_000, i % 10 == 0, 512));
+            assert!(ring.bytes() <= 4096, "payload limit exceeded");
+            assert!(ring.arena_capacity() <= 4096, "arena grew beyond the limit");
+        }
+        // Only recent packets stay, data still intact after compaction.
+        assert!(ring.len() <= 8);
+        assert!(ring.len() >= 2);
+        let (samples, _) = ring.samples_for_clip(10 * 10_000_000).unwrap();
+        assert!(!samples.is_empty());
+        assert!(samples.iter().all(|s| s.data.len() == 512));
+        // clear() releases the block itself.
+        ring.clear();
+        assert_eq!(ring.bytes(), 0);
+        assert_eq!(ring.arena_capacity(), 0);
     }
 
     #[test]

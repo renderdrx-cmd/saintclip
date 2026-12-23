@@ -11,6 +11,7 @@ impl Capturer {
         include_cursor: bool,
         monitor: Option<i32>,
         window: Option<HWND>,
+        mem: Arc<crate::mem::MemCounters>,
     ) -> Result<Self> {
         let (device, context) = Self::create_d3d_device()?;
 
@@ -168,6 +169,7 @@ impl Capturer {
             aspect: None,
             force_render: false,
             label,
+            mem,
         })
     }
 }
