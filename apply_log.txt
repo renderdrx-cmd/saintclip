@@ -1,0 +1,6 @@
+Traceback (most recent call last):
+  File "/home/runner/work/saintclip/saintclip/apply_ui.py", line 15, in <module>
+    data = gzip.decompress(raw)
+  File "/usr/lib/python3.14/gzip.py", line 659, in decompress
+    raise BadGzipFile("CRC check failed")
+gzip.BadGzipFile: CRC check failed
