@@ -6804,6 +6804,9 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             if th != app.theme {
                 app.theme = th;
                 th.apply_titlebar(hwnd);
+                if let Some(t) = app.toast.as_mut() {
+                    t.set_theme(th);
+                }
                 app.invalidate();
             }
             LRESULT(0)

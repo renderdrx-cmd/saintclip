@@ -1597,7 +1597,9 @@ impl Renderer {
                 s,
             )?;
             self.draw_button(dm.cancel, "Cancel", false, dm.cancel.contains(mouse.0, mouse.1), t, s)?;
-            self.draw_button(dm.ok, "Delete", true, dm.ok.contains(mouse.0, mouse.1), t, s)?;
+            // Cancel is the default action (Enter/Esc): show its focus ring.
+            self.stroke_round(dm.cancel, RADIUS_SM * s, t.text, 0.45, s)?;
+            self.draw_danger_button(dm.ok, "Delete", dm.ok.contains(mouse.0, mouse.1), t, s)?;
         }
 
         // Edit tags dialog
@@ -2895,6 +2897,29 @@ impl Renderer {
                 s,
             )
         }
+    }
+
+    /// Destructive action: monochrome and inverted like a primary button,
+    /// with the delete glyph so it reads as a delete action.
+    fn draw_danger_button(&self, r: Rect, label: &str, hover: bool, t: &Theme, s: f32) -> Result<()> {
+        self.fill_round(r, RADIUS_SM * s, if hover { t.accent_hover } else { t.text }, 1.0)?;
+        let glyph = 16.0 * s;
+        let gap = 6.0 * s;
+        let text_w = label.chars().count() as f32 * 7.3 * s;
+        let x = r.x + ((r.w - (glyph + gap + text_w)) * 0.5).max(8.0 * s);
+        self.draw_icon(Icon::Delete, Rect::new(x, r.y, glyph, r.h), t.bg, 1.0, s)?;
+        self.text(
+            label,
+            Rect::new(x + glyph + gap, r.y, text_w + 4.0 * s, r.h),
+            FONT_ROW,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            t.bg,
+            1.0,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+            true,
+            s,
+        )
     }
 
     fn draw_slider(&self, r: Rect, frac: f32, enabled: bool, t: &Theme, s: f32) -> Result<()> {
