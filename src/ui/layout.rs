@@ -102,12 +102,10 @@ pub struct MainLayout {
     pub version: Rect,
     pub gear: Rect,
     pub content: Rect,
-    pub panel: Rect,
     pub status: Rect,
     pub message: Rect,
     pub mic_label: Rect,
     pub mic_bar: Rect,
-    pub quick_clip: Rect,
     pub quick_long: Rect,
     pub quick_shot: Rect,
     pub big_clip: Rect,
@@ -122,6 +120,8 @@ pub struct MainLayout {
     pub sel_delete: Rect,
     pub sel_clear: Rect,
     pub cards_area: Rect,
+    /// Action button of the empty library state (zero when the list is not empty).
+    pub empty_action: Rect,
     pub cards: Vec<Card>,
     pub max_scroll: f32,
     pub scrollbar: Option<(Rect, Rect)>,
@@ -342,6 +342,41 @@ fn px(v: f32, s: f32) -> f32 {
     v * s
 }
 
+/// Hit rects of the segments of a segmented control. Used by drawing and
+/// hit testing so both always agree. Up to four options sit in one row next
+/// to the label on the right; longer lists stack below the label.
+pub fn segs_geometry(r: Rect, has_label: bool, n: usize, s: f32) -> (bool, Vec<Rect>, Rect) {
+    let n = n.max(1);
+    let row = has_label && n <= 4;
+    if row {
+        let label_r = Rect::new(r.x, r.y, r.w * 0.42 - px(SPACE_2, s), r.h);
+        let x0 = r.x + r.w * 0.42;
+        let w = r.w - r.w * 0.42;
+        let h = px(30.0, s).min(r.h);
+        let y = r.y + (r.h - h) * 0.5;
+        let gap = px(2.0, s);
+        let seg_w = ((w - gap * (n as f32 - 1.0)) / n as f32).max(1.0);
+        let rects = (0..n)
+            .map(|i| Rect::new(x0 + i as f32 * (seg_w + gap), y, seg_w, h))
+            .collect();
+        (true, rects, label_r)
+    } else {
+        let seg_y = if has_label { r.y + px(24.0, s) } else { r.y };
+        let h = (r.bottom() - seg_y).min(px(32.0, s)).max(px(20.0, s));
+        let gap = px(2.0, s);
+        let seg_w = ((r.w - gap * (n as f32 - 1.0)) / n as f32).max(1.0);
+        let rects = (0..n)
+            .map(|i| Rect::new(r.x + i as f32 * (seg_w + gap), seg_y, seg_w, h))
+            .collect();
+        let label_r = if has_label {
+            Rect::new(r.x, r.y, r.w, px(20.0, s))
+        } else {
+            Rect::default()
+        };
+        (false, rects, label_r)
+    }
+}
+
 pub fn compute(app: &super::App) -> Layout {
     let s = app.scale.max(1.0);
     let w = app.client_w.max(1.0);
@@ -363,29 +398,30 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
     let side_w = px(192.0, s);
     let sidebar = Rect::new(0.0, 0.0, side_w, h);
     let logo = Rect::new(px(SPACE_4, s), px(SPACE_3, s), side_w - px(32.0, s), px(32.0, s));
-    let nav_library = Rect::new(px(SPACE_2, s), px(56.0, s), side_w - px(16.0, s), px(36.0, s));
-    let nav_favorites = Rect::new(px(SPACE_2, s), px(96.0, s), side_w - px(16.0, s), px(36.0, s));
-    let gear = Rect::new(px(SPACE_2, s), h - px(48.0, s), side_w - px(16.0, s), px(36.0, s));
-    let version = Rect::new(px(SPACE_4, s), h - px(72.0, s), side_w - px(32.0, s), px(22.0, s));
-    let storage = Rect::new(px(SPACE_4, s), h - px(124.0, s), side_w - px(32.0, s), px(48.0, s));
+    let nav_library = Rect::new(px(SPACE_2, s), px(56.0, s), side_w - px(16.0, s), px(34.0, s));
+    let nav_favorites = Rect::new(px(SPACE_2, s), px(94.0, s), side_w - px(16.0, s), px(34.0, s));
+    let gear = Rect::new(px(SPACE_2, s), h - px(44.0, s), px(112.0, s), px(32.0, s));
+    let version = Rect::new(side_w - px(SPACE_4 + 44.0, s), h - px(44.0, s), px(44.0, s), px(32.0, s));
+    let storage = Rect::new(px(SPACE_4, s), h - px(112.0, s), side_w - px(32.0, s), px(48.0, s));
 
     let cx = side_w + px(SPACE_5, s);
     let cw = (w - cx - px(SPACE_5, s)).max(px(200.0, s));
     let content = Rect::new(cx, px(SPACE_4, s), cw, h - px(SPACE_6, s));
 
     // Albums in the sidebar: "All clips" plus all named albums.
-    let albums_title = Rect::new(px(SPACE_4, s), px(140.0, s), side_w - px(32.0, s), px(18.0, s));
-    let new_album = Rect::new(px(SPACE_2, s), px(160.0, s), side_w - px(16.0, s), px(28.0, s));
+    let albums_title = Rect::new(px(SPACE_4, s), px(144.0, s), side_w - px(32.0, s), px(18.0, s));
+    let new_album = Rect::new(px(SPACE_2, s), px(164.0, s), side_w - px(16.0, s), px(28.0, s));
     let albums_area = Rect::new(
         px(SPACE_2, s),
-        px(196.0, s),
+        px(200.0, s),
         side_w - px(16.0, s),
-        (storage.y - px(SPACE_2, s) - px(196.0, s)).max(px(24.0, s)),
+        (storage.y - px(SPACE_2, s) - px(200.0, s)).max(px(24.0, s)),
     );
     let row_h = px(28.0, s);
     let row_gap = px(SPACE_1, s);
     let row_step = row_h + row_gap;
-    let mut album_names: Vec<(String, bool)> = vec![(crate::library::ALL_CLIPS.to_string(), true)];
+    // No pseudo album for "all clips": the Library entry is that view.
+    let mut album_names: Vec<(String, bool)> = Vec::new();
     for name in app.library.album_names() {
         album_names.push((name.clone(), false));
     }
@@ -417,28 +453,29 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
     }
 
     // Recorder panel
-    let panel = Rect::new(content.x, content.y, content.w, px(136.0, s));
-    let pad = px(16.0, s);
-    let big_w = px(230.0, s);
-    let left_w = (panel.w - 2.0 * pad - big_w - px(16.0, s)).max(px(120.0, s));
-    let big_clip = Rect::new(panel.right() - pad - big_w, panel.y + px(48.0, s), big_w, px(72.0, s));
-    let status = Rect::new(panel.x + pad, panel.y + px(12.0, s), left_w, px(26.0, s));
-    let message = Rect::new(panel.x + pad, panel.y + px(38.0, s), left_w, px(18.0, s));
-    let mic_label = Rect::new(panel.x + pad, panel.y + px(60.0, s), px(30.0, s), px(16.0, s));
-    let mic_bar = Rect::new(panel.x + pad + px(36.0, s), panel.y + px(65.0, s), px(120.0, s), px(6.0, s));
-    let qy = panel.y + px(88.0, s);
-    let qh = px(32.0, s);
-    let quick_clip = Rect::new(panel.x + pad, qy, px(74.0, s), qh);
-    let quick_long = Rect::new(quick_clip.right() + px(8.0, s), qy, px(124.0, s), qh);
-    let quick_shot = Rect::new(quick_long.right() + px(8.0, s), qy, px(100.0, s), qh);
+    // Recorder header: no box, just aligned rows. One primary action on the
+    // right; hotkey hints are small key tags next to the quiet buttons.
+    let panel = Rect::new(content.x, content.y, content.w, px(112.0, s));
+    let pad = px(0.0, s);
+    let big_w = px(156.0, s);
+    let left_w = (panel.w - 2.0 * pad - big_w - px(48.0, s)).max(px(120.0, s));
+    let big_clip = Rect::new(panel.right() - pad - big_w, panel.y + px(8.0, s), big_w, px(42.0, s));
+    let status = Rect::new(panel.x + pad, panel.y + px(8.0, s), left_w, px(26.0, s));
+    let message = Rect::new(panel.x + pad, panel.y + px(34.0, s), left_w, px(18.0, s));
+    let mic_label = Rect::new(panel.x + pad, panel.y + px(58.0, s), px(30.0, s), px(16.0, s));
+    let mic_bar = Rect::new(panel.x + pad + px(36.0, s), panel.y + px(63.0, s), px(120.0, s), px(4.0, s));
+    let qy = panel.y + px(76.0, s);
+    let qh = px(30.0, s);
+    let quick_long = Rect::new(panel.x + pad, qy, px(196.0, s), qh);
+    let quick_shot = Rect::new(quick_long.right() + px(12.0, s), qy, px(140.0, s), qh);
 
     // Gallery header
-    let hy = panel.bottom() + px(SPACE_4, s);
-    let hh = px(32.0, s);
-    let search = Rect::new(content.x, hy, px(210.0, s), hh);
-    let sort = Rect::new(content.right() - px(128.0, s), hy, px(128.0, s), hh);
+    let hy = panel.bottom() + px(SPACE_4 + 4.0, s);
+    let hh = px(34.0, s);
+    let search = Rect::new(content.x, hy, px(226.0, s), hh);
+    let sort = Rect::new(content.right() - px(108.0, s), hy, px(108.0, s), hh);
     let mut filters: Vec<(Filter, Rect)> = Vec::new();
-    let mut fx = search.right() + px(SPACE_2, s);
+    let mut fx = search.right() + px(SPACE_3, s);
     for f in [
         Filter::All,
         Filter::Favorites,
@@ -458,8 +495,8 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
     }
 
     // Library toolbar: import buttons and album actions.
-    let tool_y = hy + hh + px(SPACE_3, s);
-    let tool_h = px(32.0, s);
+    let tool_y = hy + hh + px(SPACE_2, s);
+    let tool_h = px(30.0, s);
     let import_clips = Rect::new(content.x, tool_y, px(104.0, s), tool_h);
     let import_medal = Rect::new(import_clips.right() + px(SPACE_2, s), tool_y, px(142.0, s), tool_h);
     let mut album_select_all = Rect::default();
@@ -557,6 +594,16 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         0.0
     } else {
         rows as f32 * (card_h + gap) - gap
+    };
+    let empty_action = if n == 0 {
+        Rect::new(
+            cards_area.x + (cards_area.w - px(176.0, s)) * 0.5,
+            cards_area.y + cards_area.h * 0.5 + px(20.0, s),
+            px(176.0, s),
+            px(32.0, s),
+        )
+    } else {
+        Rect::default()
     };
     let max_scroll = (content_h - cards_area.h).max(0.0);
     let scroll = app.gallery_scroll.clamp(0.0, max_scroll);
@@ -768,12 +815,10 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         version,
         gear,
         content,
-        panel,
         status,
         message,
         mic_label,
         mic_bar,
-        quick_clip,
         quick_long,
         quick_shot,
         big_clip,
@@ -787,6 +832,7 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         sel_delete,
         sel_clear,
         cards_area,
+        empty_action,
         cards,
         max_scroll,
         scrollbar,
@@ -1134,29 +1180,35 @@ impl<'a> Builder<'a> {
     }
 
     fn sub(&mut self, t: &str, hint: &str) {
-        if !self.widgets.is_empty() {
-            self.gap(16.0);
+        // Groups are separated by air and one hairline, never by boxes.
+        if let Some(last) = self.widgets.last() {
+            if !matches!(last.kind, WKind::Divider) {
+                self.gap(20.0);
+                self.push(WKind::Divider, "", "", "", None, 1.0);
+            }
+            self.gap(10.0);
         }
-        self.push(WKind::Sub, t, "", "", None, 24.0);
+        self.push(WKind::Sub, t, "", "", None, 26.0);
         if !hint.is_empty() {
-            let h = self.wrapped_height(hint, 11.0, 16.0);
+            let h = self.wrapped_height(hint, 12.0, 16.0);
             self.push(WKind::Text, hint, "", "", None, h);
         }
     }
 
     fn text(&mut self, t: &str) {
-        let h = self.wrapped_height(t, 11.0, 17.0);
+        let h = self.wrapped_height(t, 12.0, 17.0);
         self.push(WKind::Text, t, "", "", None, h);
     }
 
     fn dim_text(&mut self, t: &str) {
-        let h = self.wrapped_height(t, 11.0, 16.0);
+        let h = self.wrapped_height(t, 12.0, 16.0);
         self.push(WKind::DimText, t, "", "", None, h);
     }
 
     fn divider(&mut self) {
-        self.gap(16.0);
+        self.gap(20.0);
         self.push(WKind::Divider, "", "", "", None, 1.0);
+        self.gap(10.0);
     }
 
     fn toggle(&mut self, label: &str, on: bool, act: Act) {
@@ -1166,15 +1218,26 @@ impl<'a> Builder<'a> {
             if on { "on" } else { "off" },
             if on { "on" } else { "off" },
             Some(act),
-            40.0,
+            38.0,
         );
     }
 
     fn toggle_disabled(&mut self, label: &str) {
-        self.push(WKind::ToggleDisabled, label, "off", "off", None, 40.0);
+        self.push(WKind::ToggleDisabled, label, "off", "off", None, 38.0);
+    }
+
+    fn seg_height(label: &str, n: usize) -> f32 {
+        if label.is_empty() {
+            36.0
+        } else if n <= 4 {
+            40.0
+        } else {
+            56.0
+        }
     }
 
     fn segs(&mut self, label: &str, options: Vec<(&'static str, &'static str)>, active: &str, key: &'static str) {
+        let h = Self::seg_height(label, options.len());
         let opts: Vec<SegOption> = options
             .into_iter()
             .map(|(value, label)| SegOption {
@@ -1183,14 +1246,13 @@ impl<'a> Builder<'a> {
                 enabled: true,
             })
             .collect();
-        let h = if label.is_empty() { 36.0 } else { 56.0 };
         self.push(WKind::Segs(opts), label, "", active, Some(Act::SetKey(key, None)), h);
-        self.gap(4.0);
     }
 
     /// Segmented control where single options can be greyed out (e.g. FPS
     /// above monitor refresh rate or not supported by the encoder).
     fn segs_choices(&mut self, label: &str, options: Vec<(&'static str, &'static str, bool)>, active: &str, key: &'static str) {
+        let h = Self::seg_height(label, options.len());
         let opts: Vec<SegOption> = options
             .into_iter()
             .map(|(value, label, enabled)| SegOption {
@@ -1199,12 +1261,11 @@ impl<'a> Builder<'a> {
                 enabled,
             })
             .collect();
-        let h = if label.is_empty() { 36.0 } else { 56.0 };
         self.push(WKind::Segs(opts), label, "", active, Some(Act::SetKey(key, None)), h);
-        self.gap(4.0);
     }
 
     fn segs_row(&mut self, label: &str, options: Vec<(&'static str, &'static str)>, active: &str, key: &'static str, row: usize) {
+        let h = Self::seg_height(label, options.len());
         let opts: Vec<SegOption> = options
             .into_iter()
             .map(|(value, label)| SegOption {
@@ -1213,7 +1274,6 @@ impl<'a> Builder<'a> {
                 enabled: true,
             })
             .collect();
-        let h = if label.is_empty() { 36.0 } else { 56.0 };
         let rect = Rect::new(self.x, self.y, self.w, px(h, self.s));
         self.y += px(h, self.s);
         self.push_row(
@@ -1228,7 +1288,6 @@ impl<'a> Builder<'a> {
             },
             row,
         );
-        self.gap(4.0);
     }
 
     fn dropdown(&mut self, label: &str, value: &str, act: Act) {
@@ -1242,9 +1301,8 @@ impl<'a> Builder<'a> {
             value,
             "",
             Some(Act::Slider(id)),
-            50.0,
+            48.0,
         );
-        self.gap(4.0);
     }
 
     fn hotkey(&mut self, label: &str, key: &str, capturing: bool, target: HotkeyTarget) {
@@ -1274,8 +1332,8 @@ impl<'a> Builder<'a> {
     fn audio_row(&mut self, label: &str, key: &str, checked: bool, frac: f32, icon: AudioIcon) {
         let frac = frac.clamp(0.0, 1.0);
         let pct = format!("{} %", (frac * 100.0).round() as u32);
-        let rect = Rect::new(self.x, self.y, self.w, px(48.0, self.s));
-        self.y += px(48.0, self.s);
+        let rect = Rect::new(self.x, self.y, self.w, px(44.0, self.s));
+        self.y += px(44.0, self.s);
         self.widgets.push(Widget {
             rect,
             kind: WKind::AudioRow { checked, frac, enabled: true, icon },
@@ -1350,18 +1408,18 @@ fn audio_app_display(name: &str) -> String {
 
 fn build_library(b: &mut Builder, app: &super::App) {
     let c = &app.config;
-    b.sub("Watched folders", "The gallery shows clips, screenshots and long recordings from these folders");
+    b.sub("Watched folders", "Folders shown in the library");
     let dirs = c.resolved_watch_dirs();
     for (i, dir) in dirs.iter().enumerate() {
         b.text(&dir.to_string_lossy());
         b.button("Remove", false, Act::RemoveWatchDir(i));
     }
     b.button("Add folder…", false, Act::Button("add_watch_dir"));
-    b.dim_text("Reads subfolders down to 3 levels (game subfolders included), maximum 2000 entries per watched folder. Files stay on disk when a folder is removed.");
+    b.dim_text("Scans up to 3 levels, 2000 files per folder. Files stay on disk.");
     b.gap(8.0);
     let target = c.resolved_save_dir().to_string_lossy().into_owned();
-    b.dropdown("Save clips to:", &target, Act::Popup(PopupKind::SaveDir));
-    b.dim_text("If the target folder is missing or not writable, the clip is saved to the default folder with a message.");
+    b.dropdown("Save to", &target, Act::Popup(PopupKind::SaveDir));
+    b.dim_text("Falls back to the default folder if this one is missing.");
     if let Some(note) = &app.folder_notice {
         b.text(note);
     }
@@ -1375,7 +1433,6 @@ fn build_capture_hotkeys(b: &mut Builder, app: &super::App) {
     let c = &app.config;
 
     // ---------------- Capture hotkeys ----------------
-    b.sub("Capture Hotkeys", "");
     b.hotkey(
         "Clip 1 hotkey",
         &c.hotkey,
@@ -1432,7 +1489,6 @@ fn build_capture_hotkeys(b: &mut Builder, app: &super::App) {
 
 fn build_recorder_settings(b: &mut Builder, app: &super::App) {
     let c = &app.config;
-    b.sub("Recorder Settings", "When the recorder captures");
     b.toggle(
         "Capture clips",
         c.clips_enabled,
@@ -1467,7 +1523,6 @@ fn build_recorder_settings(b: &mut Builder, app: &super::App) {
 
 fn build_quality(b: &mut Builder, app: &super::App) {
     let c = &app.config;
-    b.sub("Quality", "Profile for this PC, or set resolution, frame rate and bitrate yourself");
     b.segs(
         "Profile",
         vec![
@@ -1638,37 +1693,29 @@ fn build_audio(b: &mut Builder, app: &super::App) {
             AudioIcon::App(display.clone()),
         );
     }
-    b.gap(4.0);
-    b.dim_text("Additional apps will appear here when they start playing audio while saintclip is running.");
-    b.gap(8.0);
-    b.divider();
+    b.dim_text("More apps appear when they play audio.");
+    b.sub("Tracks", "");
     b.toggle(
         "Separate audio tracks",
         c.separate_audio_tracks,
         Act::SetKey("separate_audio_tracks", None),
     );
-    b.dim_text("Writes two audio tracks in each new clip: track 1 is PC sound and track 2 is the microphone. The player has a switch for the two tracks. Push-to-talk, mono and noise suppression apply to the microphone track. Off writes one mixed track as before.");
-    b.divider();
-    b.sub("Microphone", "Input device and live test");
-    b.dropdown("Microphone device", &app.microphone_label(), Act::Popup(PopupKind::Microphone));
+    b.dim_text("PC sound and microphone as two tracks. Off mixes both into one.");
+    b.sub("Microphone", "");
+    b.dropdown("Device", &app.microphone_label(), Act::Popup(PopupKind::Microphone));
     if app.microphone_label() == "No microphone found" {
-        b.dim_text("No microphone found. Connect a microphone in Windows and reopen Settings.");
+        b.dim_text("Connect a microphone in Windows, then reopen Settings.");
     }
     let test_on = app.mic_test;
-    b.toggle("Mic test (live level)", test_on, Act::SetKey("mic_test", None));
+    b.toggle("Live level", test_on, Act::SetKey("mic_test", None));
     if test_on {
-        b.meter("Input level", app.mic_level());
-        b.text("Speak into the microphone: the bar should move.");
+        b.meter("Input", app.mic_level());
     }
 
     // ---------------- Audio extras ----------------
-    b.divider();
-    b.sub(
-        "Audio extras",
-        "Mono output, push-to-talk and microphone noise suppression",
-    );
+    b.sub("Processing", "");
     b.toggle("Mono", c.audio_mono, Act::SetKey("audio_mono", None));
-    b.dim_text("Writes one audio channel: PC sound and microphone mixed to the center.");
+    b.dim_text("Mixes both sources to one centered channel.");
     b.toggle(
         "Push to talk",
         c.ptt_enabled,
@@ -1680,20 +1727,16 @@ fn build_audio(b: &mut Builder, app: &super::App) {
         app.hotkey_target == Some(HotkeyTarget::Ptt),
         HotkeyTarget::Ptt,
     );
-    b.dim_text("Single key, default V. Microphone is mixed in only while the key is held; PC sound plays always. Works only while recording.");
+    b.dim_text("Microphone only while the key is held, during a recording.");
     b.toggle(
         "Noise suppression",
         c.noise_suppression,
         Act::SetKey("noise_suppression", None),
     );
-    b.dim_text("Soft gate and high-pass filter on the microphone before mixing; no ML model.");
+    b.dim_text("Soft gate and high-pass filter, no model.");
 
     // ---------------- Voice clipping ----------------
-    b.divider();
-    b.sub(
-        "Voice clipping",
-        "Start a clip with your voice; offline Windows speech recognition, no network",
-    );
+    b.sub("Voice commands", "Say a phrase to save a clip. Works offline.");
     if app.voice_lang.is_some() {
         b.toggle(
             "Voice clipping",
@@ -1710,7 +1753,7 @@ fn build_audio(b: &mut Builder, app: &super::App) {
             "Phrases: {}",
             crate::voice::phrases_hint(lang)
         ));
-        b.dim_text("Pauses while the player/editor is open and during a long recording.");
+        b.dim_text("Pauses while the player or editor is open.");
     } else {
         b.dim_text("Install a speech pack in Windows Settings → Language → Speech.");
     }
@@ -1720,11 +1763,7 @@ fn build_audio(b: &mut Builder, app: &super::App) {
 
 fn build_video_overlays(b: &mut Builder, app: &super::App) {
     let c = &app.config;
-    b.divider();
-    b.sub(
-        "Webcam",
-        "Camera picture in a corner of the recorded video; saved into the clip, no overlay window",
-    );
+    b.sub("Webcam", "Camera picture in a corner of the clip");
     let has_camera = !app.cameras.is_empty();
     if has_camera {
         b.toggle(
@@ -1760,17 +1799,13 @@ fn build_video_overlays(b: &mut Builder, app: &super::App) {
             "webcam_corner",
         );
         b.toggle("Mirror", c.webcam_mirror, Act::SetKey("webcam_mirror", None));
-        b.dim_text("The camera runs only while the clip buffer or a recording is active. 15 fps camera, margin fits the size.");
+        b.dim_text("Runs only while the buffer or a recording is active.");
     } else {
-        b.dim_text("Connect a camera to use the webcam overlay.");
+        b.dim_text("Connect a camera to use the overlay.");
     }
 
     // ---------------- Input overlay ----------------
-    b.divider();
-    b.sub(
-        "Input overlay",
-        "Shows recent keys and mouse clicks in a corner of the recorded video; local, only while recording",
-    );
+    b.sub("Input overlay", "Recent keys and clicks in a corner");
     b.toggle(
         "Input overlay",
         c.input_overlay,
@@ -1796,17 +1831,16 @@ fn build_video_overlays(b: &mut Builder, app: &super::App) {
     );
     b.toggle("Keys", c.input_keys, Act::SetKey("input_keys", None));
     b.toggle("Mouse clicks", c.input_mouse, Act::SetKey("input_mouse", None));
-    b.dim_text("Shows up to 3 recent keys or clicks for about 1 s, then fades out. Nothing is stored or sent.");
+    b.dim_text("Shows up to 3 recent keys for about 1 s. Local only.");
 
     b.gap(24.0);
 }
 
 fn build_screen_recording(b: &mut Builder, app: &super::App) {
     let c = &app.config;
-    b.sub("Screen Recording", "Monitor, mouse cursor and aspect ratio");
     b.dropdown(
+        "Monitor",
         &app.selected_monitor_label(),
-        "Choose monitor",
         Act::Popup(PopupKind::Monitor),
     );
     b.toggle(
@@ -1830,7 +1864,6 @@ fn build_screen_recording(b: &mut Builder, app: &super::App) {
 
 fn build_custom_games(b: &mut Builder, app: &super::App) {
     let c = &app.config;
-    b.sub("Custom Game Settings", "Per game: recording mode and own quality");
     if c.custom_games.is_empty() {
         b.text("No custom game settings. All games use the settings above.");
     }
@@ -1860,8 +1893,8 @@ fn build_custom_games(b: &mut Builder, app: &super::App) {
         );
         b.button("Remove game", false, Act::RemoveGame(i));
     }
-    b.button("Add game from .exe file…", false, Act::Button("add_game"));
-    b.text("Opens a file picker. Pick the game's .exe file; the game name comes from the file.");
+    b.button("Add game…", false, Act::Button("add_game"));
+    b.dim_text("Pick the game's .exe file. The name comes from the file.");
     if let Some(msg) = &app.notice {
         b.text(msg);
     }
@@ -1870,7 +1903,7 @@ fn build_custom_games(b: &mut Builder, app: &super::App) {
 
 fn build_storage(b: &mut Builder, app: &super::App) {
     let c = &app.config;
-    b.sub("Capture folder", "Where clips and screenshots are saved");
+    b.sub("Capture folder", "Where clips and screenshots go");
     b.text(&c.resolved_save_dir().to_string_lossy());
     let used = app.used_bytes();
     let drive = app.drive_label();
@@ -1878,7 +1911,7 @@ fn build_storage(b: &mut Builder, app: &super::App) {
     b.button("Change folder", false, Act::Button("change_folder"));
     b.button("Open folder", false, Act::Button("open_folder"));
 
-    b.sub("Storage limit", "Oldest files are deleted after saving a clip when the limit is reached");
+    b.sub("Storage limit", "Oldest files go first when the limit is reached");
     let lim = c.storage_limit_gb;
     let is_preset = crate::config::STORAGE_LIMIT_PRESETS.contains(&lim);
     b.segs(
@@ -1921,27 +1954,24 @@ fn build_storage(b: &mut Builder, app: &super::App) {
         c.use_recycle_bin,
         Act::SetKey("use_recycle_bin", None),
     );
-    b.text("When on, Delete moves files to the Windows recycle bin.");
+    b.dim_text("Delete moves files to the Windows recycle bin.");
     b.gap(24.0);
 }
 
 fn build_video_editor(b: &mut Builder, _app: &super::App) {
-    b.sub("Video Editor", "");
-    b.dim_text("The video editor has no separate settings. Trim, text, stickers and playback speed are in the clip editor.");
+    b.dim_text("No settings here. Trim, text, stickers and speed are in the clip editor.");
     b.gap(24.0);
 }
 
 fn build_sound_alerts(b: &mut Builder, app: &super::App) {
     let c = &app.config;
-    b.sub("Sound Alerts", "Short quiet sound on clip, bookmark and screenshot");
     b.toggle("Sound alerts", c.sound_alerts, Act::SetKey("sound_alerts", None));
-    b.dim_text("Volume and on/off for saintclip sounds in the clip are in Settings → Audio.");
+    b.dim_text("Short quiet sound on clip, bookmark and screenshot.");
     b.gap(24.0);
 }
 
 fn build_overlay(b: &mut Builder, app: &super::App) {
     let c = &app.config;
-    b.sub("Overlay", "Small toast when a clip is saved; shown above fullscreen games");
     b.toggle("Toast", c.toast, Act::SetKey("toast", None));
     let pos = if c.toast { c.toast_position.as_str() } else { "" };
     b.segs(
@@ -1960,7 +1990,7 @@ fn build_overlay(b: &mut Builder, app: &super::App) {
 
 fn build_general(b: &mut Builder, app: &super::App) {
     let c = &app.config;
-    b.sub("Discord", "Shows what you are doing in Discord (local pipe only)");
+    b.sub("Discord", "Shows your game in Discord, local only");
     if crate::discord::app_id_configured() {
         b.toggle(
             "Show what I'm doing on Discord",
@@ -1980,8 +2010,7 @@ fn build_general(b: &mut Builder, app: &super::App) {
         b.dim_text("Discord is not connected. Start Discord to show your activity.");
     }
 
-    b.sub("Settings backup", "Save all settings to a file, or load them from one");
-    b.text("The file contains profiles, hotkeys, paths, audio and every other setting.");
+    b.sub("Settings backup", "One file with every setting");
     b.button("Save settings…", false, Act::Button("save_settings"));
     b.button("Load settings…", false, Act::Button("load_settings"));
     if let Some(msg) = &app.notice {
@@ -2004,7 +2033,6 @@ fn build_general(b: &mut Builder, app: &super::App) {
 
 fn build_advanced(b: &mut Builder, app: &super::App) {
     let c = &app.config;
-    b.sub("Advanced", "Fine tuning");
     let arena = app.last_status.mem_video_arena;
     b.slider(
         "Buffer size (RAM)",
@@ -2027,7 +2055,7 @@ fn build_advanced(b: &mut Builder, app: &super::App) {
 
 fn build_updates(b: &mut Builder, app: &super::App) {
     let c = &app.config;
-    b.sub("Updates", "Checks GitHub Releases only: no telemetry, no account, no upload");
+    b.dim_text("Checks GitHub Releases. No telemetry, no account.");
     b.toggle(
         "Download updates automatically",
         c.auto_download_updates,
@@ -2046,15 +2074,14 @@ fn build_updates(b: &mut Builder, app: &super::App) {
     if app.update_show_install() {
         b.button("Install update", true, Act::Button("install_update"));
     }
-    b.text("Updates are installed only when idle (no long recording, player closed).");
+    b.dim_text("Installs only when idle.");
     b.gap(24.0);
 }
 
 fn build_help_feedback(b: &mut Builder, _app: &super::App) {
-    b.sub("Help / Feedback", "");
     b.button("Report a bug", false, Act::Button("report_bug"));
     b.button("Open logs", false, Act::Button("open_logs"));
-    b.text("Report a bug opens an email to renderdrx@gmail.com.");
+    b.dim_text("Report a bug opens an email to renderdrx@gmail.com.");
     b.gap(24.0);
 }
 

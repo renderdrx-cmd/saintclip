@@ -26,9 +26,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const CLASS_NAME: PCWSTR = w!("SaintclipToast");
 const TOAST_TIMER: usize = 1;
 const TOAST_MS: u32 = 2000;
+/// Short fade-in so the toast appears instead of popping.
+const FADE_TIMER: usize = 2;
+const FADE_STEP_MS: u32 = 25;
+const FADE_START: u8 = 96;
+const FADE_END: u8 = 242;
+
+static TOAST_ALPHA: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(FADE_END as u32);
 
 const TOAST_BG: u32 = 0x181818;
-const TOAST_BORDER: u32 = 0x2c2c2c;
+const TOAST_BORDER: u32 = 0x2e2e2e;
 const TOAST_TEXT: u32 = 0xe9e9e9;
 
 pub struct Toast {
@@ -70,7 +78,7 @@ impl Toast {
                 None,
             )
             .context("toast window could not be created")?;
-            SetLayeredWindowAttributes(hwnd, COLORREF(0), 242, LWA_ALPHA)?;
+            SetLayeredWindowAttributes(hwnd, COLORREF(0), FADE_END, LWA_ALPHA)?;
             Ok(Self { hwnd })
         }
     }
@@ -110,7 +118,7 @@ impl Toast {
                 "bottom_left" => (work.left + margin, work.bottom - h - margin),
                 _ => (work.right - w - margin, work.bottom - h - margin),
             };
-            let radius = (12.0 * scale) as i32;
+            let radius = (8.0 * scale) as i32;
             let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius, radius);
             let _ = SetWindowRgn(self.hwnd, rgn, true);
             let _ = SetWindowPos(
@@ -126,6 +134,10 @@ impl Toast {
             let _ = InvalidateRect(self.hwnd, None, true);
             let _ = KillTimer(self.hwnd, TOAST_TIMER);
             SetTimer(self.hwnd, TOAST_TIMER, TOAST_MS, None);
+            TOAST_ALPHA.store(FADE_START as u32, std::sync::atomic::Ordering::Relaxed);
+            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), FADE_START, LWA_ALPHA);
+            let _ = KillTimer(self.hwnd, FADE_TIMER);
+            SetTimer(self.hwnd, FADE_TIMER, FADE_STEP_MS, None);
         }
     }
 
@@ -166,7 +178,18 @@ unsafe extern "system" fn toast_proc(
     match msg {
         WM_TIMER if wparam.0 == TOAST_TIMER => {
             let _ = KillTimer(hwnd, TOAST_TIMER);
+            let _ = KillTimer(hwnd, FADE_TIMER);
             let _ = ShowWindow(hwnd, SW_HIDE);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == FADE_TIMER => {
+            let now = TOAST_ALPHA.load(std::sync::atomic::Ordering::Relaxed);
+            let next = (now + 26).min(FADE_END as u32);
+            TOAST_ALPHA.store(next, std::sync::atomic::Ordering::Relaxed);
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), next as u8, LWA_ALPHA);
+            if next >= FADE_END as u32 {
+                let _ = KillTimer(hwnd, FADE_TIMER);
+            }
             LRESULT(0)
         }
         WM_PAINT => {
@@ -193,8 +216,8 @@ unsafe extern "system" fn toast_proc(
                 rc.top + inset,
                 rc.right - inset,
                 rc.bottom - inset,
-                (12.0 * scale) as i32,
-                (12.0 * scale) as i32,
+                (8.0 * scale) as i32,
+                (8.0 * scale) as i32,
             );
             SelectObject(hdc, old_brush);
             SelectObject(hdc, old_pen);
@@ -205,7 +228,7 @@ unsafe extern "system" fn toast_proc(
             let text = String::from_utf16_lossy(&buf[..len.min(buf.len())]);
             let mut wide: Vec<u16> = text.encode_utf16().collect();
             let font: HFONT = CreateFontW(
-                -((13.0 * scale).round() as i32),
+                -((12.5 * scale).round() as i32),
                 0,
                 0,
                 0,

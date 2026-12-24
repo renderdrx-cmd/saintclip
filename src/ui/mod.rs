@@ -77,6 +77,8 @@ const HKID_LONG: i32 = 11;
 const HKID_BOOKMARK: i32 = 12;
 const HKID_GAME_TOGGLE: i32 = 13;
 const TIMER_ID: usize = 1;
+/// Short fade for overlays (draw.rs sets and clears this timer).
+const ANIM_TIMER_ID: usize = 3;
 /// Message to the running instance: bring the window to the front.
 pub const WM_SHOW_FROM_SECOND: u32 = WM_APP + 2;
 /// Internal message: process one import file, then post again.
@@ -387,6 +389,7 @@ pub struct App {
     last_event: u32,
     last_status: Status,
     mouse: (f32, f32),
+    mouse_down: bool,
     kb_focus: Option<KbFocus>,
     drag: Option<SliderId>,
     popup: Option<Popup>,
@@ -604,6 +607,10 @@ impl App {
         }
     }
 
+    pub(crate) fn mouse_pressed(&self) -> bool {
+        self.mouse_down
+    }
+
     fn read_client_size(&mut self) {
         let mut rc = RECT::default();
         if unsafe { GetClientRect(self.hwnd, &mut rc) }.is_ok() {
@@ -659,6 +666,23 @@ impl App {
                     ("Recording".to_string(), false)
                 }
             }
+        }
+    }
+
+    /// Label of the action button in the empty library state.
+    pub(crate) fn empty_action_label(&self) -> String {
+        if !self.shown.is_empty() {
+            return String::new();
+        }
+        if !self.search.is_empty() {
+            "Clear search".to_string()
+        } else if self.active_album.is_some()
+            || self.tab == Tab::Favorites
+            || self.active_filter() != Filter::All
+        {
+            "Show all clips".to_string()
+        } else {
+            "Open recording settings".to_string()
         }
     }
 
@@ -3454,6 +3478,7 @@ impl App {
 
     fn on_mouse_down(&mut self, x: f32, y: f32, shift: bool) {
         self.mouse = (x, y);
+        self.mouse_down = true;
         let l = compute(self);
 
         // Remove-folder confirmation is modal.
@@ -3588,10 +3613,6 @@ impl App {
             self.request_save();
             return;
         }
-        if m.quick_clip.contains(x, y) {
-            self.request_save();
-            return;
-        }
         if m.quick_long.contains(x, y) {
             self.request_long_toggle();
             return;
@@ -3712,6 +3733,26 @@ impl App {
                 self.invalidate();
                 return;
             }
+        }
+        // Empty library: the action button under the hint.
+        if m.empty_action.w > 0.0 && m.empty_action.contains(x, y) {
+            if !self.search.is_empty() {
+                self.search.clear();
+                self.search_focus = false;
+            } else if self.active_album.is_some() {
+                self.active_album = None;
+            } else if self.tab == Tab::Favorites || self.active_filter() != Filter::All {
+                self.tab = Tab::Library;
+                self.filter = Filter::All;
+            } else {
+                self.open_settings(Section::RecorderSettings);
+                return;
+            }
+            self.selected_clips.clear();
+            self.gallery_scroll = 0.0;
+            self.refresh_shown();
+            self.invalidate();
+            return;
         }
         // Cards
         if m.cards_area.contains(x, y) {
@@ -3846,20 +3887,18 @@ impl App {
         };
         let seg_pick = |wd: &layout::Widget| -> Option<String> {
             if let layout::WKind::Segs(options) = &wd.kind {
-                let seg_y = if wd.label.is_empty() {
-                    wd.rect.y
-                } else {
-                    wd.rect.y + 22.0 * self.scale
-                };
-                let seg_h = (wd.rect.bottom() - seg_y).min(32.0 * self.scale).max(1.0);
-                if y >= seg_y && y <= seg_y + seg_h {
-                    let n = options.len().max(1) as f32;
-                    let gap = 5.0 * self.scale;
-                    let seg_w = ((wd.rect.w - gap * (n - 1.0)) / n).max(1.0);
-                    let idx = (((x - wd.rect.x) / (seg_w + gap)).floor() as isize).max(0) as usize;
-                    if let Some(opt) = options.get(idx.min(options.len().saturating_sub(1))) {
-                        if opt.enabled {
-                            return Some(opt.value.to_string());
+                let (_, rects, _) = layout::segs_geometry(
+                    wd.rect,
+                    !wd.label.is_empty(),
+                    options.len(),
+                    self.scale,
+                );
+                for (i, r) in rects.iter().enumerate() {
+                    if r.contains(x, y) {
+                        if let Some(opt) = options.get(i) {
+                            if opt.enabled {
+                                return Some(opt.value.to_string());
+                            }
                         }
                     }
                 }
@@ -4274,6 +4313,8 @@ impl App {
     }
 
     fn on_mouse_up(&mut self) {
+        self.mouse_down = false;
+        self.invalidate();
         if let Some(ed) = self.editor.as_mut() {
             ed.dragging = None;
         }
@@ -6602,6 +6643,12 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         WM_TIMER => {
             if wparam.0 == TIMER_ID {
                 app.tick();
+            } else if wparam.0 == ANIM_TIMER_ID {
+                let _ = InvalidateRect(hwnd, None, false);
+                let active = app.renderer.as_ref().is_some_and(|r| r.anim_active());
+                if !active {
+                    let _ = KillTimer(hwnd, ANIM_TIMER_ID);
+                }
             }
             LRESULT(0)
         }
@@ -6864,6 +6911,7 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         last_event: 0,
         last_status: Status::default(),
         mouse: (-1000.0, -1000.0),
+        mouse_down: false,
         kb_focus: None,
         drag: None,
         popup: None,

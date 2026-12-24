@@ -1,8 +1,8 @@
 //! Direct2D/DirectWrite drawing of all views (monochrome, theme colors).
 
 use super::layout::{
-    compute, filter_label, slider_knob_x, Card, Layout, Rect, SettingsLayout, Widget, WKind,
-    SPACE_1, SPACE_2, SPACE_3, SPACE_4,
+    compute, filter_label, segs_geometry, slider_knob_x, Card, Layout, Rect, SettingsLayout, Widget,
+    WKind, SPACE_1, SPACE_2,
 };
 use super::{App, Filter, Tab, View};
 use crate::editor;
@@ -18,13 +18,15 @@ use windows::Win32::Foundation::{HWND, RECT, SIZE, D2DERR_RECREATE_TARGET};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1Layer,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LAYER_OPTIONS_NONE,
+    D2D1_LAYER_PARAMETERS, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
@@ -45,22 +47,27 @@ use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_BIGGERSIZEOK,
     SIIGBF_THUMBNAILONLY,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, SetTimer};
 
-/// Typography scale (logical px). One size per role across all views.
-const FONT_PAGE_TITLE: f32 = 22.0;
-const FONT_DISPLAY: f32 = 18.0;
-const FONT_SECTION: f32 = 15.0;
+/// Short fade for menus, popups and dialogs (ms).
+const ANIM_TIMER_ID: usize = 3;
+const ANIM_FADE_MS: f32 = 160.0;
+
+/// Typography scale (logical px). One family (Segoe UI), three main sizes;
+/// weight and colour carry the hierarchy.
+const FONT_PAGE_TITLE: f32 = 20.0;
+const FONT_DISPLAY: f32 = 15.0;
+const FONT_SECTION: f32 = 14.0;
 const FONT_ROW: f32 = 13.0;
-const FONT_BODY: f32 = 12.0;
-const FONT_HELP: f32 = 11.0;
-const FONT_CAPTION: f32 = 10.5;
-const FONT_ICON: f32 = 9.0;
+const FONT_BODY: f32 = 12.5;
+const FONT_HELP: f32 = 12.0;
+const FONT_CAPTION: f32 = 11.0;
+const FONT_ICON: f32 = 10.0;
 
-/// Shared corner radii and stroke widths.
-const RADIUS_SM: f32 = 6.0;
-const RADIUS_MD: f32 = 8.0;
-const RADIUS_LG: f32 = 12.0;
+/// Shared corner radii: controls 4, cards 6, surfaces 10.
+const RADIUS_SM: f32 = 4.0;
+const RADIUS_MD: f32 = 6.0;
+const RADIUS_LG: f32 = 10.0;
 
 /// Upper bound for cached card bitmaps. Only visible cards are kept, so this
 /// is a hard ceiling for very large windows; least recently used entries go
@@ -93,6 +100,9 @@ pub struct Renderer {
     player_bitmap: Option<(u64, ID2D1Bitmap)>,
     /// Decoded photo of the big in-app view (copied into D2D, no file handle).
     photo_bitmap: Option<(u64, ID2D1Bitmap)>,
+    /// Start time of the current overlay fade and whether an overlay was open.
+    overlay_t0: Option<std::time::Instant>,
+    overlay_was_open: bool,
 }
 
 impl Renderer {
@@ -114,6 +124,8 @@ impl Renderer {
                 photo_bytes: 0,
                 player_bitmap: None,
                 photo_bitmap: None,
+                overlay_t0: None,
+                overlay_was_open: false,
             })
         }
     }
@@ -278,9 +290,78 @@ impl Renderer {
         }
     }
 
+    pub fn anim_active(&self) -> bool {
+        self.overlay_t0.is_some() && self.overlay_alpha() < 1.0
+    }
+
+    fn overlay_alpha(&self) -> f32 {
+        match self.overlay_t0 {
+            Some(t0) => {
+                let e = (t0.elapsed().as_secs_f32() * 1000.0 / ANIM_FADE_MS).clamp(0.0, 1.0);
+                1.0 - (1.0 - e) * (1.0 - e)
+            }
+            None => 1.0,
+        }
+    }
+
+    fn overlay_open(app: &App) -> bool {
+        app.popup.is_some()
+            || app.ctx_menu.is_some()
+            || app.rename.is_some()
+            || app.tag_edit.is_some()
+            || app.album_modal.is_some()
+            || app.confirm_remove.is_some()
+            || app.album_pick.is_some()
+    }
+
+    fn push_overlay_layer(&self, app: &App) -> bool {
+        let alpha = self.overlay_alpha();
+        if alpha >= 0.999 {
+            return false;
+        }
+        let params = D2D1_LAYER_PARAMETERS {
+            contentBounds: d2d_rect(Rect::new(0.0, 0.0, app.client_w, app.client_h)),
+            geometricMask: std::mem::ManuallyDrop::new(None),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2 {
+                M11: 1.0,
+                M12: 0.0,
+                M21: 0.0,
+                M22: 1.0,
+                M31: 0.0,
+                M32: 0.0,
+            },
+            opacity: alpha,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+        };
+        unsafe {
+            self.rt().PushLayer(&params, None::<&ID2D1Layer>);
+        }
+        true
+    }
+
+    fn pop_overlay_layer(&self, pushed: bool) {
+        if pushed {
+            unsafe {
+                self.rt().PopLayer();
+            }
+        }
+    }
+
     pub fn paint(&mut self, hwnd: HWND, app: &App) -> Result<()> {
         self.ensure_target(hwnd)?;
         let l = compute(app);
+        let open = Self::overlay_open(app);
+        if open && !self.overlay_was_open {
+            self.overlay_t0 = Some(std::time::Instant::now());
+            unsafe {
+                let _ = SetTimer(hwnd, ANIM_TIMER_ID, 15, None);
+            }
+        } else if !open {
+            self.overlay_t0 = None;
+        }
+        self.overlay_was_open = open;
         if app.view == View::Player && app.photo.is_some() {
             if self.player_bitmap.is_some() {
                 self.player_bitmap = None;
@@ -517,6 +598,37 @@ impl Renderer {
         Ok(())
     }
 
+    /// Raised surface for menus, popups and dialogs: one fill, one hairline.
+    fn surface(&self, r: Rect, radius: f32, t: &Theme, s: f32) -> Result<()> {
+        let fill = mix(t.bg, t.text, if t.dark { 0.06 } else { 0.03 });
+        self.fill_round(r, radius * s, fill, 1.0)?;
+        self.stroke_round(r, radius * s, t.text, 0.10, s)
+    }
+
+    /// Small key tag (e.g. "F9") next to a quiet action. Returns its width.
+    fn keycap(&self, right_x: f32, cy: f32, label: &str, t: &Theme, s: f32) -> Result<f32> {
+        if label.is_empty() || label == "Not set" {
+            return Ok(0.0);
+        }
+        let w = (10.0 + label.chars().count() as f32 * 6.0) * s;
+        let h = 18.0 * s;
+        let r = Rect::new(right_x - w, cy - h * 0.5, w, h);
+        self.fill_round(r, 3.0 * s, t.text, 0.08)?;
+        self.text(
+            label,
+            r,
+            FONT_CAPTION,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            t.secondary,
+            1.0,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+            true,
+            s,
+        )?;
+        Ok(w)
+    }
+
     fn fill_circle(&self, cx: f32, cy: f32, radius: f32, hex: u32, alpha: f32) -> Result<()> {
         let b = self.brush(hex, alpha)?;
         let e = D2D1_ELLIPSE {
@@ -636,12 +748,14 @@ impl Renderer {
                 }
             }
         }
+        let faded = self.push_overlay_layer(app);
         if let Some(popup) = &app.popup {
             self.draw_popup(popup, t, s, app)?;
         }
         // Dialogs are window-level overlays: draw them after the active view
         // and after popups, so they are visible in every layout.
         self.draw_modals(app, l, t, s)?;
+        self.pop_overlay_layer(faded);
         Ok(())
     }
 
@@ -654,17 +768,16 @@ impl Renderer {
         let mouse = app.mouse;
         let px = move |v: f32| v * s;
 
-        // Sidebar
-        self.fill_rect(m.sidebar, t.line, 0.35)?;
-        self.fill_rect(Rect::new(m.sidebar.right() - 1.0, 0.0, 1.0, m.sidebar.h), t.line, 1.0)?;
-        let logo_hover = m.logo.contains(mouse.0, mouse.1);
+        // Sidebar: same surface as the window, one hairline on the right.
+        self.fill_rect(Rect::new(m.sidebar.right() - 1.0, 0.0, 1.0, m.sidebar.h), t.line, 0.8)?;
+        let _logo_hover = m.logo.contains(mouse.0, mouse.1);
         self.text(
             "saintclip",
             m.logo,
             FONT_DISPLAY,
             DWRITE_FONT_WEIGHT_BOLD,
-            if logo_hover { t.text } else { t.secondary },
-            1.0,
+            t.text,
+            0.95,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             false,
             false,
@@ -687,9 +800,9 @@ impl Renderer {
         ] {
             let hover = rect.contains(mouse.0, mouse.1);
             if active {
-                self.fill_round(rect, RADIUS_MD * s, t.text, 0.10)?;
+                self.fill_round(rect, RADIUS_SM * s, t.text, 0.08)?;
             } else if hover {
-                self.fill_round(rect, RADIUS_MD * s, t.text, 0.05)?;
+                self.fill_round(rect, RADIUS_SM * s, t.text, 0.04)?;
             }
             self.text(
                 label,
@@ -717,38 +830,31 @@ impl Renderer {
             )?;
         }
 
-        // Albums
+        // Albums: quiet heading, quiet entry, no boxes.
         self.text(
-            "Albums",
+            "ALBUMS",
             m.albums_title,
             FONT_CAPTION,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             t.dimmed,
-            1.0,
+            0.85,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             false,
             false,
             s,
         )?;
         let new_hover = m.new_album.contains(mouse.0, mouse.1);
-        self.stroke_round(
-            m.new_album,
-            6.0 * s,
-            if new_hover { t.text } else { t.line },
-            1.0,
-            s,
-        )?;
         if new_hover {
-            self.fill_round(m.new_album, 6.0 * s, t.text, 0.06)?;
+            self.fill_round(m.new_album, RADIUS_SM * s, t.text, 0.05)?;
         }
         self.text(
             "+ New album",
-            m.new_album,
-            FONT_HELP,
+            Rect::new(m.new_album.x + SPACE_2 * s, m.new_album.y, m.new_album.w - px(16.0), m.new_album.h),
+            FONT_BODY,
             DWRITE_FONT_WEIGHT_MEDIUM,
             if new_hover { t.text } else { t.secondary },
             1.0,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
             false,
             false,
             s,
@@ -757,18 +863,15 @@ impl Renderer {
             if row.rect.bottom() < m.albums_area.y || row.rect.y > m.albums_area.bottom() {
                 continue;
             }
-            let active = if row.is_all {
-                app.active_album.is_none() && app.tab == Tab::Library
-            } else {
-                app.active_album
-                    .as_deref()
-                    .is_some_and(|a| a.eq_ignore_ascii_case(&row.name))
-            };
+            let active = app
+                .active_album
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(&row.name));
             let hover = row.rect.contains(mouse.0, mouse.1);
             if active {
-                self.fill_round(row.rect, 6.0 * s, t.text, 0.10)?;
+                self.fill_round(row.rect, RADIUS_SM * s, t.text, 0.08)?;
             } else if hover {
-                self.fill_round(row.rect, 6.0 * s, t.text, 0.05)?;
+                self.fill_round(row.rect, RADIUS_SM * s, t.text, 0.04)?;
             }
             self.text(
                 &row.name,
@@ -796,27 +899,15 @@ impl Renderer {
             )?;
         }
 
-        // Sidebar bottom: storage, version, gear
+        // Sidebar bottom: one quiet storage line, hairline, Settings entry.
         let used = app.used_bytes();
         let drive = app.drive_label();
         self.text(
-            &format!("Clips: {}", crate::storage::format_bytes(used)),
+            &format!("{} · {drive}", crate::storage::format_bytes(used)),
             Rect::new(m.storage.x, m.storage.y, m.storage.w, px(18.0)),
-            FONT_HELP,
+            FONT_CAPTION,
             DWRITE_FONT_WEIGHT_NORMAL,
-            t.secondary,
-            1.0,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            false,
-            true,
-            s,
-        )?;
-        self.text(
-            &format!("Drive: {drive}"),
-            Rect::new(m.storage.x, m.storage.y + 18.0 * s, m.storage.w, 18.0 * s),
-            FONT_HELP,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            t.secondary,
+            t.dimmed,
             1.0,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             false,
@@ -824,10 +915,10 @@ impl Renderer {
             s,
         )?;
         self.fill_round(
-            Rect::new(m.storage.x, m.storage.y + 40.0 * s, m.storage.w, 4.0 * s),
-            2.0 * s,
-            t.line,
-            1.0,
+            Rect::new(m.storage.x, m.storage.y + px(24.0), m.storage.w, px(2.0)),
+            s,
+            t.text,
+            0.12,
         )?;
         if let Some((_, total)) = app.drive_space() {
             if total > 0 {
@@ -835,10 +926,10 @@ impl Renderer {
                 let w = m.storage.w * frac;
                 if w > 1.0 {
                     self.fill_round(
-                        Rect::new(m.storage.x, m.storage.y + 40.0 * s, w, 4.0 * s),
-                        2.0 * s,
+                        Rect::new(m.storage.x, m.storage.y + px(24.0), w, px(2.0)),
+                        s,
                         t.text,
-                        0.55,
+                        0.40,
                     )?;
                 }
             }
@@ -847,22 +938,29 @@ impl Renderer {
         self.text(
             &format!("v{}", env!("CARGO_PKG_VERSION")),
             m.version,
-            FONT_HELP,
+            FONT_CAPTION,
             DWRITE_FONT_WEIGHT_NORMAL,
             if ver_hover { t.text } else { t.dimmed },
             1.0,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
             false,
             false,
             s,
         )?;
         let gear_hover = m.gear.contains(mouse.0, mouse.1);
         if gear_hover {
-            self.fill_round(m.gear, RADIUS_MD * s, t.text, 0.06)?;
+            self.fill_round(m.gear, RADIUS_SM * s, t.text, 0.06)?;
         }
+        self.draw_icon(
+            Icon::Gear,
+            Rect::new(m.gear.x + px(6.0), m.gear.y, px(24.0), m.gear.h),
+            if gear_hover { t.text } else { t.secondary },
+            1.0,
+            s,
+        )?;
         self.text(
             "Settings",
-            Rect::new(m.gear.x + SPACE_2 * s, m.gear.y, m.gear.w - px(16.0), m.gear.h),
+            Rect::new(m.gear.x + px(30.0), m.gear.y, m.gear.w - px(36.0), m.gear.h),
             FONT_ROW,
             DWRITE_FONT_WEIGHT_MEDIUM,
             if gear_hover { t.text } else { t.secondary },
@@ -873,18 +971,22 @@ impl Renderer {
             s,
         )?;
 
-        // Recorder panel
-        self.fill_round(m.panel, 10.0 * s, t.line, 0.45)?;
-        self.stroke_round(m.panel, 10.0 * s, t.line, 1.0, s)?;
+        // Recorder header: no box, just air and alignment.
         let st = &app.last_status;
         let (status_text, _dot_filled) = app.status_line();
-        let dot_x = m.status.x + SPACE_2 * s;
+        let dot_x = m.status.x + px(4.0);
         let dot_y = m.status.y + m.status.h * 0.5;
         let active = st.long_recording || st.game.is_some() || status_text == "Recording";
-        self.fill_circle(dot_x, dot_y, 4.0 * s, if active { t.text } else { t.secondary }, 1.0)?;
+        self.fill_circle(
+            dot_x,
+            dot_y,
+            3.5 * s,
+            if active { t.text } else { t.secondary },
+            if active { 1.0 } else { 0.55 },
+        )?;
         self.text(
             &status_text,
-            Rect::new(m.status.x + px(24.0), m.status.y, m.status.w - px(24.0), m.status.h),
+            Rect::new(m.status.x + px(16.0), m.status.y, m.status.w - px(16.0), m.status.h),
             FONT_DISPLAY,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             if status_text == "Paused" || status_text == "Waiting for game" { t.secondary } else { t.text },
@@ -939,105 +1041,89 @@ impl Renderer {
             )?;
         }
 
-        // Quick buttons
+        // Two quiet actions, each with its hotkey as a small key tag.
         let clips_on = app.config.clips_enabled;
-        for (rect, label, enabled) in [
-            (
-                m.quick_clip,
-                format!("Clip  {}", crate::config::hotkey_label(&app.config.hotkey)),
-                clips_on,
-            ),
+        let long_on = st.long_recording;
+        for (rect, label, key, enabled) in [
             (
                 m.quick_long,
-                format!("Long  {}", crate::config::hotkey_label(&app.config.long_hotkey)),
+                if long_on { "Long recording on" } else { "Long recording off" },
+                crate::config::hotkey_label(&app.config.long_hotkey),
                 true,
             ),
             (
                 m.quick_shot,
-                format!("Shot  {}", crate::config::hotkey_label(&app.config.screenshot_hotkey)),
+                "Screenshot",
+                crate::config::hotkey_label(&app.config.screenshot_hotkey),
                 true,
             ),
         ] {
-            let hover = enabled && rect.contains(mouse.0, mouse.1);
-            self.stroke_round(
-                rect,
-                RADIUS_MD * s,
-                if hover { t.text } else { t.line },
-                1.0,
-                s,
-            )?;
-            if hover {
-                self.fill_round(rect, RADIUS_MD * s, t.text, 0.06)?;
+            if rect.w <= 0.0 {
+                continue;
             }
+            let hover = enabled && rect.contains(mouse.0, mouse.1);
+            let lit = hover || (label == "Long recording on");
+            if hover {
+                self.fill_round(rect, RADIUS_SM * s, t.text, 0.06)?;
+            }
+            let key_w = self.keycap(rect.right() - px(8.0), rect.y + rect.h * 0.5, &key, t, s)?;
             self.text(
-                &label,
-                Rect::new(rect.x + px(4.0), rect.y, rect.w - px(8.0), rect.h),
+                label,
+                Rect::new(rect.x + px(8.0), rect.y, rect.w - px(16.0) - key_w, rect.h),
                 FONT_BODY,
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                if !enabled { t.dimmed } else if hover { t.text } else { t.secondary },
+                if lit { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_MEDIUM },
+                if !enabled { t.dimmed } else if lit { t.text } else { t.secondary },
                 1.0,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
                 false,
                 true,
                 s,
             )?;
         }
-        let long_on = st.long_recording;
-        if long_on {
-            self.fill_round(m.quick_long, RADIUS_MD * s, t.text, 0.14)?;
-        }
 
-        // Big main clip button
+        // One primary action for the clip area. The hotkey sits next to it.
         let clip_hover = clips_on && m.big_clip.contains(mouse.0, mouse.1) && app.popup.is_none();
         let clip_bg = if !clips_on {
-            t.line
+            mix(t.bg, t.text, 0.10)
+        } else if clip_hover && app.mouse_pressed() {
+            mix(t.text, t.bg, 0.14)
         } else if clip_hover {
             t.accent_hover
         } else {
             t.text
         };
-        self.fill_round(m.big_clip, 10.0 * s, clip_bg, 1.0)?;
+        self.fill_round(m.big_clip, RADIUS_MD * s, clip_bg, 1.0)?;
         let clip_fg = if clips_on { t.bg } else { t.dimmed };
         self.text(
             "Save clip",
-            Rect::new(m.big_clip.x + SPACE_4 * s, m.big_clip.y, m.big_clip.w - px(32.0), m.big_clip.h * 0.58),
-            FONT_DISPLAY,
+            m.big_clip,
+            FONT_ROW,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             clip_fg,
             1.0,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
             false,
             false,
             s,
         )?;
-        self.text(
-            &format!(
-                "{} s, {}",
-                app.config.clip_seconds,
-                crate::config::hotkey_label(&app.config.hotkey)
-            ),
-            Rect::new(m.big_clip.x + SPACE_4 * s, m.big_clip.y + m.big_clip.h * 0.52, m.big_clip.w - px(32.0), m.big_clip.h * 0.36),
-            FONT_BODY,
-            DWRITE_FONT_WEIGHT_MEDIUM,
-            clip_fg,
-            0.72,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            false,
-            false,
+        let _ = self.keycap(
+            m.big_clip.x - px(10.0),
+            m.big_clip.y + m.big_clip.h * 0.5,
+            &crate::config::hotkey_label(&app.config.hotkey),
+            t,
             s,
         )?;
 
-        // Gallery header: search, filters, sort
-        self.fill_round(m.search, RADIUS_SM * s, t.line, 0.55)?;
-        self.stroke_round(
-            m.search,
-            RADIUS_SM * s,
-            if app.search_focus { t.text } else { t.line },
+        // Gallery header: one quiet search line, text tabs, quiet sort.
+        let search_hover = m.search.contains(mouse.0, mouse.1);
+        let search_line = if app.search_focus || search_hover { t.text } else { t.line };
+        self.fill_rect(
+            Rect::new(m.search.x, m.search.bottom() - s, m.search.w, s),
+            search_line,
             1.0,
-            s,
         )?;
         let search_text = if app.search.is_empty() && !app.search_focus {
-            "Search".to_string()
+            "Search clips".to_string()
         } else if app.search.is_empty() {
             "|".to_string()
         } else if app.search_focus {
@@ -1047,7 +1133,7 @@ impl Renderer {
         };
         self.text(
             &search_text,
-            Rect::new(m.search.x + SPACE_3 * s, m.search.y, m.search.w - px(24.0), m.search.h),
+            Rect::new(m.search.x + px(2.0), m.search.y, m.search.w - px(4.0), m.search.h - s),
             FONT_ROW,
             DWRITE_FONT_WEIGHT_NORMAL,
             if app.search.is_empty() && !app.search_focus { t.dimmed } else { t.text },
@@ -1061,16 +1147,16 @@ impl Renderer {
             let active = app.active_filter() == *f;
             let hover = rect.contains(mouse.0, mouse.1);
             if active {
-                self.fill_round(*rect, RADIUS_MD * s, t.text, 1.0)?;
+                self.fill_round(*rect, RADIUS_SM * s, t.text, 0.09)?;
             } else if hover {
-                self.fill_round(*rect, RADIUS_MD * s, t.text, 0.08)?;
+                self.fill_round(*rect, RADIUS_SM * s, t.text, 0.05)?;
             }
             self.text(
                 filter_label(*f),
                 *rect,
                 FONT_BODY,
                 if active { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_MEDIUM },
-                if active { t.bg } else if hover { t.text } else { t.secondary },
+                if active { t.text } else if hover { t.text } else { t.secondary },
                 1.0,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 false,
@@ -1078,18 +1164,19 @@ impl Renderer {
                 s,
             )?;
         }
-        // Sort dropdown
+        // Sort: quiet label with a chevron, no box.
         let sort_hover = m.sort.contains(mouse.0, mouse.1) || app.popup.as_ref().is_some_and(|p| p.kind == super::PopupKind::Sort);
-        let sort_bg = if sort_hover { mix(t.line, t.text, 0.10) } else { t.line };
-        self.fill_round(m.sort, RADIUS_MD * s, sort_bg, 1.0)?;
+        if sort_hover {
+            self.fill_round(m.sort, RADIUS_SM * s, t.text, 0.05)?;
+        }
         self.text(
-            &format!("Sort: {}", crate::ui::layout::sort_label(app.sort_order)),
-            Rect::new(m.sort.x + px(10.0), m.sort.y, m.sort.w - px(28.0), m.sort.h),
+            crate::ui::layout::sort_label(app.sort_order),
+            Rect::new(m.sort.x, m.sort.y, m.sort.w - px(18.0), m.sort.h),
             FONT_BODY,
             DWRITE_FONT_WEIGHT_MEDIUM,
-            t.text,
+            if sort_hover { t.text } else { t.secondary },
             1.0,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
             false,
             true,
             s,
@@ -1149,23 +1236,21 @@ impl Renderer {
             )?;
         }
 
-        // Tag filter row
+        // Tag filter row: quiet text chips, no boxes at rest.
         for (tag, rect) in &m.tag_filters {
             let active = app.tag_filter.iter().any(|t| t.eq_ignore_ascii_case(tag));
             let hover = rect.contains(mouse.0, mouse.1);
             if active {
-                self.fill_round(*rect, 11.0 * s, t.text, 1.0)?;
+                self.fill_round(*rect, RADIUS_SM * s, t.text, 0.09)?;
             } else if hover {
-                self.fill_round(*rect, 11.0 * s, t.text, 0.08)?;
-            } else {
-                self.fill_round(*rect, 11.0 * s, t.line, 1.0)?;
+                self.fill_round(*rect, RADIUS_SM * s, t.text, 0.05)?;
             }
             self.text(
                 tag,
                 *rect,
                 FONT_CAPTION,
                 if active { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_MEDIUM },
-                if active { t.bg } else if hover { t.text } else { t.secondary },
+                if active { t.text } else if hover { t.text } else { t.secondary },
                 1.0,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 false,
@@ -1174,9 +1259,13 @@ impl Renderer {
             )?;
         }
 
-        // Import progress row
+        // Import progress row: one line, no panel.
         if let (Some(row), Some(job)) = (m.import_row, &app.import) {
-            self.fill_round(row, 6.0 * s, t.line, 0.55)?;
+            self.fill_rect(
+                Rect::new(row.x, row.bottom() - s, row.w, s),
+                t.line,
+                0.8,
+            )?;
             let current = job.processed + 1;
             let text = if job.current_name.is_empty() {
                 format!("Importing {}/{} …", current.min(job.total), job.total)
@@ -1212,10 +1301,9 @@ impl Renderer {
             }
         }
 
-        // Selection bar above the cards.
+        // Selection bar above the cards: a quiet strip, no box.
         if m.sel_bar.h > 0.0 && !app.selected_clips.is_empty() {
-            self.fill_round(m.sel_bar, 8.0 * s, t.line, 0.45)?;
-            self.stroke_round(m.sel_bar, 8.0 * s, t.line, 1.0, s)?;
+            self.fill_round(m.sel_bar, RADIUS_SM * s, t.text, 0.04)?;
             self.text(
                 &format!("{} selected", app.selected_clips.len()),
                 Rect::new(m.sel_bar.x + px(12.0), m.sel_bar.y, m.sel_bar.w, m.sel_bar.h),
@@ -1267,27 +1355,29 @@ impl Renderer {
         if app.shown.is_empty() {
             let area = m.cards_area;
             let (title, hint) = if !app.search.is_empty() {
-                ("No clips match your search.".to_string(), "Try another word or clear the search.".to_string())
+                ("Nothing matches your search.".to_string(), "Try a shorter word.".to_string())
             } else if app.active_album.is_some() {
-                (
-                    "No clips in this album.".to_string(),
-                    "Right-click a clip and choose Add to album.".to_string(),
-                )
+                ("This album is empty.".to_string(), "Add clips with a right click.".to_string())
             } else if app.tab == Tab::Favorites || app.active_filter() == Filter::Favorites {
-                ("No favorites yet.".to_string(), "Star a clip to add it here.".to_string())
+                ("No favorites yet.".to_string(), "Star a clip to keep it here.".to_string())
             } else if app.active_filter() != Filter::All {
-                ("No clips in this filter.".to_string(), "Switch the filter to All.".to_string())
+                ("Nothing in this filter.".to_string(), "Show all clips instead.".to_string())
             } else {
                 (
                     "No clips yet.".to_string(),
                     format!(
-                        "{} saves the last {} s.",
+                        "Press {} and the last {} seconds are saved.",
                         crate::config::hotkey_label(&app.config.hotkey),
                         app.config.clip_seconds
                     ),
                 )
             };
             self.empty_state(area, &title, &hint, t, s)?;
+            let label = app.empty_action_label();
+            if !label.is_empty() && m.empty_action.w > 0.0 {
+                let hover = m.empty_action.contains(mouse.0, mouse.1);
+                self.draw_button_rect(m.empty_action, &label, true, hover, t, s)?;
+            }
         } else {
             for card in &m.cards {
                 if card.rect.bottom() < m.cards_area.y || card.rect.y > m.cards_area.bottom() {
@@ -1304,17 +1394,17 @@ impl Renderer {
             self.fill_round(thumb, thumb.w * 0.5, t.text, 0.35)?;
         }
 
-        // Context menu
+        // Context menu: one surface, quiet rows.
         if let Some(ctx) = &m.ctx {
-            self.fill_round(ctx.panel, 8.0 * s, t.line, 1.0)?;
-            self.stroke_round(ctx.panel, 8.0 * s, t.text, 0.10, s)?;
+            let faded = self.push_overlay_layer(app);
+            self.surface(ctx.panel, RADIUS_MD, t, s)?;
             let kb_item = app.ctx_menu.as_ref().and_then(|m| m.focus);
             for (i, (label, act, rect)) in ctx.items.iter().enumerate() {
                 let disabled = matches!(act, super::CtxAct::EditDisabled | super::CtxAct::Disabled);
                 let hover = !disabled && rect.contains(mouse.0, mouse.1);
                 let active = hover || (!disabled && kb_item == Some(i));
                 if active {
-                    self.fill_round(*rect, 6.0 * s, t.text, 0.10)?;
+                    self.fill_round(*rect, RADIUS_SM * s, t.text, 0.08)?;
                 }
                 self.text(
                     label,
@@ -1335,6 +1425,7 @@ impl Renderer {
                     s,
                 )?;
             }
+            self.pop_overlay_layer(faded);
         }
 
         Ok(())
@@ -1364,8 +1455,8 @@ impl Renderer {
                 false,
                 s,
             )?;
-            self.fill_round(rm.input, RADIUS_SM * s, t.line, 0.6)?;
-            self.stroke_round(rm.input, RADIUS_SM * s, t.text, 1.0, s)?;
+            self.fill_round(rm.input, RADIUS_SM * s, mix(t.bg, t.text, 0.05), 1.0)?;
+            self.stroke_round(rm.input, RADIUS_SM * s, t.text, 0.65, s)?;
             self.text(
                 &format!("{}|", state.buffer),
                 Rect::new(rm.input.x + px(12.0), rm.input.y, rm.input.w - px(24.0), rm.input.h),
@@ -1403,8 +1494,8 @@ impl Renderer {
                 false,
                 s,
             )?;
-            self.fill_round(am.input, RADIUS_SM * s, t.line, 0.6)?;
-            self.stroke_round(am.input, RADIUS_SM * s, t.text, 1.0, s)?;
+            self.fill_round(am.input, RADIUS_SM * s, mix(t.bg, t.text, 0.05), 1.0)?;
+            self.stroke_round(am.input, RADIUS_SM * s, t.text, 0.65, s)?;
             self.text(
                 &format!("{}|", state.buffer),
                 Rect::new(am.input.x + px(12.0), am.input.y, am.input.w - px(24.0), am.input.h),
@@ -1490,10 +1581,7 @@ impl Renderer {
             }
             for (tag, rect) in &te.chips {
                 let hover = rect.contains(mouse.0, mouse.1);
-                self.fill_round(*rect, 11.0 * s, t.line, 1.0)?;
-                if hover {
-                    self.fill_round(*rect, 11.0 * s, t.text, 0.10)?;
-                }
+                self.fill_round(*rect, RADIUS_SM * s, t.text, if hover { 0.12 } else { 0.07 })?;
                 self.text(
                     &format!("{tag} ×"),
                     *rect,
@@ -1507,8 +1595,8 @@ impl Renderer {
                     s,
                 )?;
             }
-            self.fill_round(te.input, RADIUS_SM * s, t.line, 0.6)?;
-            self.stroke_round(te.input, RADIUS_SM * s, t.text, 1.0, s)?;
+            self.fill_round(te.input, RADIUS_SM * s, mix(t.bg, t.text, 0.05), 1.0)?;
+            self.stroke_round(te.input, RADIUS_SM * s, t.text, 0.65, s)?;
             self.text(
                 &format!("{}|", state.buffer),
                 Rect::new(te.input.x + px(12.0), te.input.y, te.input.w - px(24.0), te.input.h),
@@ -1564,11 +1652,12 @@ impl Renderer {
                 Rect::new(r.x, r.y + 2.0 * s, r.w, r.h),
                 RADIUS_LG * s,
                 0x000000,
-                0.08,
+                0.05,
             )?;
         }
-        self.fill_round(r, RADIUS_LG * s, t.bg, 1.0)?;
-        self.stroke_round(r, RADIUS_LG * s, t.line, 1.0, s)?;
+        let fill = mix(t.bg, t.text, if t.dark { 0.06 } else { 0.03 });
+        self.fill_round(r, RADIUS_LG * s, fill, 1.0)?;
+        self.stroke_round(r, RADIUS_LG * s, t.text, 0.10, s)?;
         Ok(())
     }
 
@@ -1582,10 +1671,10 @@ impl Renderer {
         let selected = app.selected_clips.contains(&clip.path);
         let kb_focused = app.kb_focus == Some(super::KbFocus::Card(clip.path.clone()));
         if hovered {
-            self.fill_round(card.rect, 9.0 * s, t.text, 0.04)?;
+            self.fill_round(card.rect, RADIUS_MD * s, t.text, 0.03)?;
         }
         if selected {
-            self.fill_round(card.rect, 9.0 * s, t.text, 0.07)?;
+            self.fill_round(card.rect, RADIUS_MD * s, t.text, 0.05)?;
         }
         let is_photo = clip.kind == MediaKind::Photo;
         let source = thumbs::preview_for(&clip.path, is_photo).unwrap_or_else(|| clip.path.clone());
@@ -1616,7 +1705,7 @@ impl Renderer {
                 );
             }
         } else {
-            self.fill_round(card.thumb, 8.0 * s, t.line, 1.0)?;
+            self.fill_round(card.thumb, RADIUS_MD * s, t.line, 0.6)?;
             self.text(
                 "No preview",
                 card.thumb,
@@ -1659,14 +1748,14 @@ impl Renderer {
         // It sits right of the checkbox so both stay readable.
         if !is_photo && app.library.has_no_audio(&clip.path) {
             let label = "no audio";
-            let w = px(12.0) + label.chars().count() as f32 * px(5.6);
+            let w = px(12.0) + label.chars().count() as f32 * px(5.8);
             let r = Rect::new(
                 card.thumb.x + 40.0 * s,
                 card.thumb.y + SPACE_2 * s,
                 w,
                 px(18.0),
             );
-            self.fill_round(r, RADIUS_SM * s, 0x000000, 0.62)?;
+            self.fill_round(r, RADIUS_SM * s, 0x000000, 0.66)?;
             self.text(
                 label,
                 r,
@@ -1693,11 +1782,11 @@ impl Renderer {
             let w = px(14.0) + chip_label.chars().count() as f32 * px(6.6);
             let chip = Rect::new(
                 card.thumb.right() - w - SPACE_2 * s,
-                card.thumb.bottom() - 24.0 * s,
+                card.thumb.bottom() - 22.0 * s,
                 w,
-                20.0 * s,
+                18.0 * s,
             );
-            self.fill_round(chip, RADIUS_SM * s, 0x000000, 0.62)?;
+            self.fill_round(chip, RADIUS_SM * s, 0x000000, 0.66)?;
             self.text(
                 &chip_label,
                 chip,
@@ -1716,7 +1805,7 @@ impl Renderer {
         // Star chip on the thumbnail.
         let fav = app.clip_favorite(clip);
         let star_hover = card.star.contains(mouse.0, mouse.1) && app.ctx_menu.is_none();
-        self.fill_round(card.star, 6.0 * s, 0x000000, if fav || star_hover { 0.62 } else { 0.42 })?;
+        self.fill_round(card.star, RADIUS_SM * s, 0x000000, if fav || star_hover { 0.58 } else { 0.34 })?;
         self.text(
             if fav { "★" } else { "☆" },
             card.star,
@@ -1759,20 +1848,18 @@ impl Renderer {
             }
         }
 
-        // Multi-select checkbox on every card (top left of the thumbnail).
-        // Always visible, monochrome: dark translucent box with a light
-        // border, filled with the theme text colour and a check when selected.
+        // Multi-select checkbox: small quiet square on the thumbnail.
         {
-            let inset = px(3.0);
+            let size = px(16.0);
             let box_rect = Rect::new(
-                card.select.x + inset,
-                card.select.y + inset,
-                (card.select.w - 2.0 * inset).max(1.0),
-                (card.select.h - 2.0 * inset).max(1.0),
+                card.select.x + (card.select.w - size) * 0.5,
+                card.select.y + (card.select.h - size) * 0.5,
+                size,
+                size,
             );
             let hover = card.select.contains(mouse.0, mouse.1) && app.ctx_menu.is_none();
             if selected {
-                self.fill_round(box_rect, 4.0 * s, t.text, if hover { 1.0 } else { 0.92 })?;
+                self.fill_round(box_rect, RADIUS_SM * s, t.text, if hover { 1.0 } else { 0.92 })?;
                 self.text(
                     "✓",
                     box_rect,
@@ -1786,12 +1873,12 @@ impl Renderer {
                     s,
                 )?;
             } else {
-                self.fill_round(box_rect, 4.0 * s, 0x000000, if hover { 0.62 } else { 0.42 })?;
+                self.fill_round(box_rect, RADIUS_SM * s, 0x000000, if hover { 0.58 } else { 0.36 })?;
                 self.stroke_round(
                     box_rect,
-                    4.0 * s,
+                    RADIUS_SM * s,
                     0xe9e9e9,
-                    if hover { 0.95 } else { 0.70 },
+                    if hover { 0.90 } else { 0.62 },
                     s,
                 )?;
             }
@@ -1825,9 +1912,9 @@ impl Renderer {
         self.text(
             &meta,
             Rect::new(tx, card.thumb.bottom() + 28.0 * s, tw, 17.0 * s),
-            FONT_HELP,
+            FONT_CAPTION,
             DWRITE_FONT_WEIGHT_NORMAL,
-            t.secondary,
+            t.dimmed,
             1.0,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             false,
@@ -1839,7 +1926,7 @@ impl Renderer {
         {
             let more_hover = card.more.contains(mouse.0, mouse.1) && app.ctx_menu.is_none();
             if more_hover {
-                self.fill_round(card.more, 6.0 * s, t.text, 0.10)?;
+                self.fill_round(card.more, RADIUS_SM * s, t.text, 0.08)?;
             }
             self.text(
                 "…",
@@ -1857,10 +1944,10 @@ impl Renderer {
 
         // Selected tint border and keyboard focus ring.
         if selected {
-            self.stroke_round(card.rect, 9.0 * s, t.text, 0.38, s)?;
+            self.stroke_round(card.rect, RADIUS_MD * s, t.text, 0.28, s)?;
         }
         if kb_focused {
-            self.stroke_round(card.rect, 9.0 * s, t.text, 0.95, 2.0 * s)?;
+            self.stroke_round(card.rect, RADIUS_MD * s, t.text, 0.90, 2.0 * s)?;
         }
         Ok(())
     }
@@ -1874,9 +1961,8 @@ impl Renderer {
         let mouse = app.mouse;
         let px = move |v: f32| v * s;
 
-        // Sidebar
-        self.fill_rect(sl.sidebar, t.line, 0.35)?;
-        self.fill_rect(Rect::new(sl.sidebar.right() - 1.0, 0.0, 1.0, sl.sidebar.h), t.line, 1.0)?;
+        // Sidebar: one hairline, quiet rows.
+        self.fill_rect(Rect::new(sl.sidebar.right() - 1.0, 0.0, 1.0, sl.sidebar.h), t.line, 0.8)?;
         self.text(
             "saintclip",
             sl.logo,
@@ -1891,7 +1977,7 @@ impl Renderer {
         )?;
         let back_hover = sl.back.contains(mouse.0, mouse.1);
         if back_hover {
-            self.fill_round(sl.back, RADIUS_MD * s, t.text, 0.06)?;
+            self.fill_round(sl.back, RADIUS_SM * s, t.text, 0.05)?;
         }
         self.text(
             "‹  Library",
@@ -1905,17 +1991,15 @@ impl Renderer {
             false,
             s,
         )?;
-        // Search settings
-        self.fill_round(sl.search, RADIUS_MD * s, t.line, 0.55)?;
-        self.stroke_round(
-            sl.search,
-            RADIUS_MD * s,
-            if app.settings_search_focus { t.text } else { t.line },
+        // Search settings: quiet bottom line, no box.
+        let s_hover = sl.search.contains(mouse.0, mouse.1);
+        self.fill_rect(
+            Rect::new(sl.search.x, sl.search.bottom() - s, sl.search.w, s),
+            if app.settings_search_focus || s_hover { t.text } else { t.line },
             1.0,
-            s,
         )?;
         let s_text = if app.settings_search.is_empty() && !app.settings_search_focus {
-            "Search Settings".to_string()
+            "Search settings".to_string()
         } else if app.settings_search.is_empty() {
             "|".to_string()
         } else if app.settings_search_focus {
@@ -1925,7 +2009,7 @@ impl Renderer {
         };
         self.text(
             &s_text,
-            Rect::new(sl.search.x + SPACE_3 * s, sl.search.y, sl.search.w - px(24.0), sl.search.h),
+            Rect::new(sl.search.x + px(2.0), sl.search.y, sl.search.w - px(4.0), sl.search.h - s),
             FONT_BODY,
             DWRITE_FONT_WEIGHT_NORMAL,
             if app.settings_search.is_empty() && !app.settings_search_focus {
@@ -1969,9 +2053,9 @@ impl Renderer {
                 let active = app.settings_section == *sec;
                 let hover = rect.contains(mouse.0, mouse.1);
                 if active {
-                    self.fill_round(*rect, RADIUS_MD * s, t.text, 0.10)?;
+                    self.fill_round(*rect, RADIUS_SM * s, t.text, 0.08)?;
                 } else if hover {
-                    self.fill_round(*rect, RADIUS_MD * s, t.text, 0.05)?;
+                    self.fill_round(*rect, RADIUS_SM * s, t.text, 0.04)?;
                 }
                 self.text(
                     super::layout::section_nav_title(*sec),
@@ -2028,12 +2112,12 @@ impl Renderer {
             )?;
         }
 
-        // Page heading
+        // Page heading: one size above everything else on the page.
         self.text(
             super::layout::section_title(app.settings_section),
-            Rect::new(sl.content.x, px(16.0), sl.content.w, px(34.0)),
+            Rect::new(sl.content.x, px(14.0), sl.content.w, px(34.0)),
             FONT_PAGE_TITLE,
-            DWRITE_FONT_WEIGHT_BOLD,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
             t.text,
             1.0,
             DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2121,7 +2205,7 @@ impl Renderer {
                 let on = wd.value == "on";
                 self.text(
                     &wd.label,
-                    Rect::new(r.x, r.y, r.w - px(56.0), r.h),
+                    Rect::new(r.x, r.y, r.w - px(64.0), r.h),
                     FONT_ROW,
                     DWRITE_FONT_WEIGHT_MEDIUM,
                     t.text,
@@ -2131,21 +2215,31 @@ impl Renderer {
                     true,
                     s,
                 )?;
-                let tr = Rect::new(r.right() - px(46.0), r.y + (r.h - px(22.0)) * 0.5, px(42.0), px(22.0));
-                let bg = if on { t.text } else { t.line };
-                if hover && !on {
-                    self.fill_round(tr, 11.0 * s, mix(t.line, t.text, 0.12), 1.0)?;
+                let tr = Rect::new(
+                    r.right() - px(38.0),
+                    r.y + (r.h - px(20.0)) * 0.5,
+                    px(38.0),
+                    px(20.0),
+                );
+                let bg = if on {
+                    t.text
                 } else {
-                    self.fill_round(tr, 11.0 * s, bg, 1.0)?;
-                }
-                let knob_c = if on { t.bg } else { t.secondary };
-                let kx = if on { tr.right() - px(11.0) } else { tr.x + px(11.0) };
-                self.fill_circle(kx, tr.y + tr.h * 0.5, 7.5 * s, knob_c, 1.0)?;
+                    mix(t.bg, t.text, if hover { 0.22 } else { 0.14 })
+                };
+                self.fill_round(tr, 10.0 * s, bg, 1.0)?;
+                let kx = if on { tr.right() - px(10.0) } else { tr.x + px(10.0) };
+                self.fill_circle(
+                    kx,
+                    tr.y + tr.h * 0.5,
+                    6.5 * s,
+                    if on { t.bg } else { t.secondary },
+                    1.0,
+                )?;
             }
             WKind::ToggleDisabled => {
                 self.text(
                     &wd.label,
-                    Rect::new(r.x, r.y, r.w - px(56.0), r.h),
+                    Rect::new(r.x, r.y, r.w - px(64.0), r.h),
                     FONT_ROW,
                     DWRITE_FONT_WEIGHT_MEDIUM,
                     t.dimmed,
@@ -2155,20 +2249,18 @@ impl Renderer {
                     true,
                     s,
                 )?;
-                let tr = Rect::new(r.right() - px(46.0), r.y + (r.h - px(22.0)) * 0.5, px(42.0), px(22.0));
-                self.fill_round(tr, 11.0 * s, t.line, 1.0)?;
-                let kx = tr.x + px(11.0);
-                self.fill_circle(kx, tr.y + tr.h * 0.5, 7.5 * s, t.dimmed, 1.0)?;
+                let tr = Rect::new(
+                    r.right() - px(38.0),
+                    r.y + (r.h - px(20.0)) * 0.5,
+                    px(38.0),
+                    px(20.0),
+                );
+                self.fill_round(tr, 10.0 * s, mix(t.bg, t.text, 0.06), 1.0)?;
+                self.fill_circle(tr.x + px(10.0), tr.y + tr.h * 0.5, 6.5 * s, t.dimmed, 0.6)?;
             }
             WKind::Segs(options) => {
-                let (label_rect, seg_y) = if wd.label.is_empty() {
-                    (Rect::default(), r.y)
-                } else {
-                    (
-                        Rect::new(r.x, r.y, r.w, px(20.0)),
-                        r.y + px(22.0),
-                    )
-                };
+                let (_, rects, label_rect) =
+                    segs_geometry(r, !wd.label.is_empty(), options.len(), s);
                 if !wd.label.is_empty() {
                     self.text(
                         &wd.label,
@@ -2183,40 +2275,36 @@ impl Renderer {
                         s,
                     )?;
                 }
-                let seg_h = (r.bottom() - seg_y).min(px(32.0)).max(px(20.0));
-                let n = options.len().max(1) as f32;
-                let gap = px(4.0);
-                let seg_w = ((r.w - gap * (n - 1.0)) / n).max(px(20.0));
                 for (i, opt) in options.iter().enumerate() {
-                    let value = opt.value;
-                    let label = opt.label;
-                    let enabled = opt.enabled;
-                    let sr = Rect::new(r.x + i as f32 * (seg_w + gap), seg_y, seg_w, seg_h);
-                    let active = enabled && wd.active == value;
-                    let sh = enabled && hover && sr.contains(mouse.0, mouse.1);
+                    let Some(sr) = rects.get(i).copied() else {
+                        continue;
+                    };
+                    let active = opt.enabled && wd.active == opt.value;
+                    let sh = opt.enabled && sr.contains(mouse.0, mouse.1);
                     if active {
                         self.fill_round(sr, RADIUS_SM * s, t.text, 1.0)?;
-                    } else if !enabled {
-                        self.fill_round(sr, RADIUS_SM * s, t.line, 0.5)?;
-                    } else {
-                        let bg = if sh { mix(t.line, t.text, 0.14) } else { t.line };
-                        self.fill_round(sr, RADIUS_SM * s, bg, 1.0)?;
+                    } else if sh {
+                        self.fill_round(sr, RADIUS_SM * s, t.text, 0.07)?;
                     }
                     self.text(
-                        label,
-                        Rect::new(sr.x + px(4.0), sr.y, sr.w - px(8.0), sr.h),
+                        opt.label,
+                        sr,
                         FONT_BODY,
-                        if active { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_MEDIUM },
+                        if active {
+                            DWRITE_FONT_WEIGHT_SEMI_BOLD
+                        } else {
+                            DWRITE_FONT_WEIGHT_MEDIUM
+                        },
                         if active {
                             t.bg
-                        } else if !enabled {
+                        } else if !opt.enabled {
                             t.dimmed
                         } else if sh {
                             t.text
                         } else {
                             t.secondary
                         },
-                        if enabled { 1.0 } else { 0.8 },
+                        if opt.enabled { 1.0 } else { 0.7 },
                         DWRITE_TEXT_ALIGNMENT_CENTER,
                         false,
                         true,
@@ -2227,7 +2315,7 @@ impl Renderer {
             WKind::Dropdown => {
                 self.text(
                     &wd.label,
-                    Rect::new(r.x, r.y, r.w * 0.42, r.h),
+                    Rect::new(r.x, r.y, r.w * 0.40 - px(8.0), r.h),
                     FONT_ROW,
                     DWRITE_FONT_WEIGHT_MEDIUM,
                     t.text,
@@ -2237,12 +2325,12 @@ impl Renderer {
                     true,
                     s,
                 )?;
-                let box_r = Rect::new(r.x + r.w * 0.42, r.y + px(4.0), r.w * 0.58, r.h - px(8.0));
-                let bg = if hover { mix(t.line, t.text, 0.10) } else { t.line };
+                let box_r = Rect::new(r.x + r.w * 0.40, r.y + px(4.0), r.w * 0.60, r.h - px(8.0));
+                let bg = mix(t.bg, t.text, if hover { 0.10 } else { 0.055 });
                 self.fill_round(box_r, RADIUS_SM * s, bg, 1.0)?;
                 self.text(
                     &wd.value,
-                    Rect::new(box_r.x + px(11.0), box_r.y, box_r.w - px(42.0), box_r.h),
+                    Rect::new(box_r.x + px(10.0), box_r.y, box_r.w - px(38.0), box_r.h),
                     FONT_BODY,
                     DWRITE_FONT_WEIGHT_MEDIUM,
                     t.text,
@@ -2285,7 +2373,7 @@ impl Renderer {
             WKind::Hotkey { key, capturing } => {
                 self.text(
                     &wd.label,
-                    Rect::new(r.x, r.y, r.w * 0.42, r.h),
+                    Rect::new(r.x, r.y, r.w * 0.40 - px(8.0), r.h),
                     FONT_ROW,
                     DWRITE_FONT_WEIGHT_MEDIUM,
                     t.text,
@@ -2295,22 +2383,22 @@ impl Renderer {
                     true,
                     s,
                 )?;
-                let box_r = Rect::new(r.x + r.w * 0.42, r.y + px(4.0), r.w * 0.58, r.h - px(8.0));
-                let fill = if *capturing {
-                    mix(t.line, t.text, 0.12)
-                } else if hover {
-                    mix(t.line, t.text, 0.10)
-                } else {
-                    t.line
-                };
+                let box_r = Rect::new(r.x + r.w * 0.40, r.y + px(4.0), r.w * 0.60, r.h - px(8.0));
+                let fill = mix(
+                    t.bg,
+                    t.text,
+                    if *capturing || hover { 0.10 } else { 0.055 },
+                );
                 self.fill_round(box_r, RADIUS_SM * s, fill, 1.0)?;
-                self.stroke_round(box_r, RADIUS_SM * s, if *capturing { t.text } else { t.line }, 1.0, s)?;
+                if *capturing {
+                    self.stroke_round(box_r, RADIUS_SM * s, t.text, 0.65, s)?;
+                }
                 self.text(
                     key,
-                    Rect::new(box_r.x + px(11.0), box_r.y, box_r.w - px(22.0), box_r.h),
+                    Rect::new(box_r.x + px(10.0), box_r.y, box_r.w - px(20.0), box_r.h),
                     FONT_BODY,
                     DWRITE_FONT_WEIGHT_MEDIUM,
-                    t.text,
+                    if key == "Not set" { t.dimmed } else { t.text },
                     1.0,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     false,
@@ -2319,7 +2407,12 @@ impl Renderer {
                 )?;
             }
             WKind::Button { primary } => {
-                let br = Rect::new(r.x, r.y + px(4.0), r.w.min(px(320.0)), r.h - px(10.0));
+                let br = Rect::new(
+                    r.x,
+                    r.y + (r.h - px(30.0)) * 0.5,
+                    r.w.min(px(240.0)),
+                    px(30.0),
+                );
                 self.draw_button_rect(br, &wd.label, *primary, hover, t, s)?;
             }
             WKind::Meter { level } => {
@@ -2346,11 +2439,18 @@ impl Renderer {
                 self.fill_rect(
                     Rect::new(r.x, r.bottom() - 1.0, r.w, 1.0),
                     t.line,
-                    0.7,
+                    0.55,
                 )?;
-                let cr = super::layout::audio_check_rect(r, s);
+                let hit = super::layout::audio_check_rect(r, s);
+                let size = px(16.0);
+                let cr = Rect::new(
+                    hit.x + (hit.w - size) * 0.5,
+                    hit.y + (hit.h - size) * 0.5,
+                    size,
+                    size,
+                );
                 if *checked {
-                    self.fill_round(cr, 4.0 * s, t.text, 1.0)?;
+                    self.fill_round(cr, RADIUS_SM * s, t.text, 1.0)?;
                     let cx = cr.x + cr.w * 0.5;
                     let cy = cr.y + cr.h * 0.5;
                     self.line(
@@ -2374,9 +2474,9 @@ impl Renderer {
                 } else {
                     self.stroke_round(
                         cr,
-                        4.0 * s,
+                        RADIUS_SM * s,
                         if hover { t.text } else { t.line },
-                        1.5,
+                        1.2,
                         s,
                     )?;
                 }
@@ -2621,6 +2721,26 @@ impl Renderer {
                 alpha,
                 sw,
             ),
+            Icon::Gear => {
+                let r1 = h * 0.52;
+                let ring = arc_points(cx, cy, r1, 0.0, 360.0, 24);
+                self.polyline(&ring, hex, alpha, sw)?;
+                let inner = arc_points(cx, cy, h * 0.18, 0.0, 360.0, 12);
+                self.polyline(&inner, hex, alpha, sw)?;
+                for i in 0..8 {
+                    let a = i as f32 * std::f32::consts::TAU / 8.0;
+                    self.line(
+                        cx + a.cos() * r1,
+                        cy + a.sin() * r1,
+                        cx + a.cos() * (r1 + h * 0.26),
+                        cy + a.sin() * (r1 + h * 0.26),
+                        hex,
+                        alpha,
+                        sw,
+                    )?;
+                }
+                Ok(())
+            }
             Icon::Delete => {
                 self.line(cx - h * 0.25, cy - h * 0.72, cx + h * 0.25, cy - h * 0.72, hex, alpha, sw)?;
                 self.line(cx - h * 0.70, cy - h * 0.48, cx + h * 0.70, cy - h * 0.48, hex, alpha, sw)?;
@@ -2683,9 +2803,9 @@ impl Renderer {
                 s,
             )
         } else {
-            self.stroke_round(r, RADIUS_SM * s, if hover { t.text } else { t.line }, 1.0, s)?;
+            // Quiet action: text only. A soft fill marks hover; no border.
             if hover {
-                self.fill_round(r, RADIUS_SM * s, t.text, 0.06)?;
+                self.fill_round(r, RADIUS_SM * s, t.text, 0.07)?;
             }
             self.text(
                 label,
@@ -2707,8 +2827,12 @@ impl Renderer {
         let inset = 8.0 * s;
         let x0 = r.x + inset;
         let x1 = r.right() - inset;
-        let th = 4.0 * s;
-        let track_color = if enabled { t.line } else { mix(t.line, t.bg, 0.45) };
+        let th = 3.0 * s;
+        let track_color = if enabled {
+            mix(t.bg, t.text, 0.14)
+        } else {
+            mix(t.bg, t.text, 0.06)
+        };
         self.fill_round(
             Rect::new(x0, cy - th * 0.5, (x1 - x0).max(1.0), th),
             th * 0.5,
@@ -2724,7 +2848,7 @@ impl Renderer {
                 1.0,
             )?;
         }
-        let kr = 6.0 * s;
+        let kr = 5.5 * s;
         self.fill_circle(kx, cy, kr + 2.0 * s, t.bg, 1.0)?;
         self.fill_circle(kx, cy, kr, if enabled { t.text } else { t.dimmed }, 1.0)?;
         Ok(())
@@ -2791,20 +2915,28 @@ impl Renderer {
             s,
         )?;
         let save_hover = e.save.contains(mouse.0, mouse.1) && !ed.saving;
-        let save_fill = if ed.saving {
-            0.04
-        } else if save_hover {
-            0.16
+        if ed.saving {
+            self.fill_round(e.save, RADIUS_SM * s, mix(t.bg, t.text, 0.10), 1.0)?;
         } else {
-            0.10
-        };
-        self.fill_round(e.save, 6.0 * s, t.text, save_fill)?;
+            self.fill_round(
+                e.save,
+                RADIUS_SM * s,
+                if save_hover && app.mouse_pressed() {
+                    mix(t.text, t.bg, 0.14)
+                } else if save_hover {
+                    t.accent_hover
+                } else {
+                    t.text
+                },
+                1.0,
+            )?;
+        }
         self.text(
             if ed.saving { "Saving…" } else { "Save clip" },
             e.save,
             FONT_ROW,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            if ed.saving { t.secondary } else { t.text },
+            if ed.saving { t.secondary } else { t.bg },
             1.0,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             false,
@@ -2812,7 +2944,7 @@ impl Renderer {
             s,
         )?;
         self.text(
-            "Space: play or pause. Arrows: move In/Out handle (Shift = 1 s). Click the preview, then arrows move text or sticker.",
+            "Space plays. Arrows move In and Out (Shift: 1 s).",
             e.hint,
             FONT_CAPTION,
             DWRITE_FONT_WEIGHT_NORMAL,
@@ -2931,7 +3063,7 @@ impl Renderer {
 
         // --- Timeline with In/Out handles ---
         let tl = e.timeline;
-        self.fill_round(tl, 8.0 * s, t.line, 0.85)?;
+        self.fill_round(tl, RADIUS_SM * s, mix(t.bg, t.text, 0.07), 1.0)?;
         let dur = ed.duration.max(0.001);
         let edge = 3.0 * s;
         let track_x = tl.x + edge;
@@ -2997,19 +3129,15 @@ impl Renderer {
             s,
         )?;
         let field_hover = e.text_field.contains(mouse.0, mouse.1);
-        self.stroke_round(
+        self.fill_round(
             e.text_field,
-            6.0 * s,
-            if ed.text_active {
-                t.text
-            } else if field_hover {
-                t.secondary
-            } else {
-                t.line
-            },
-            if ed.text_active { 0.8 } else { 0.9 },
-            1.0 * s,
+            RADIUS_SM * s,
+            mix(t.bg, t.text, if field_hover { 0.07 } else { 0.05 }),
+            1.0,
         )?;
+        if ed.text_active {
+            self.stroke_round(e.text_field, RADIUS_SM * s, t.text, 0.65, s)?;
+        }
         let field_text = if ed.text_active {
             format!("{}|", ed.options.text)
         } else {
@@ -3091,17 +3219,16 @@ impl Renderer {
         // --- Play / speed row ---
         let play_hover = e.play.contains(mouse.0, mouse.1);
         if snap.playing {
-            self.fill_round(e.play, 6.0 * s, t.text, 0.16)?;
-            self.stroke_round(e.play, 6.0 * s, t.text, 0.35, 1.0 * s)?;
+            self.fill_round(e.play, RADIUS_MD * s, t.text, 1.0)?;
         } else if play_hover {
-            self.fill_round(e.play, 6.0 * s, t.text, 0.08)?;
+            self.fill_round(e.play, RADIUS_MD * s, t.text, 0.10)?;
         } else {
-            self.stroke_round(e.play, 6.0 * s, t.line, 0.8, 1.0 * s)?;
+            self.fill_round(e.play, RADIUS_MD * s, t.text, 0.06)?;
         }
         self.draw_icon(
             if snap.playing { Icon::Pause } else { Icon::Play },
             e.play,
-            if snap.playing || play_hover { t.text } else { t.secondary },
+            if snap.playing { t.bg } else { t.text },
             1.0,
             s,
         )?;
@@ -3150,9 +3277,7 @@ impl Renderer {
             editor::TrimPlan::Reencode { .. } => "re-encode",
         };
         self.text(
-            &format!(
-                "Save clip: {method}. Original stays unchanged, new file gets _trim."
-            ),
+            &format!("Saves a new file with _trim ({method}). Original stays."),
             e.info,
             FONT_HELP,
             DWRITE_FONT_WEIGHT_NORMAL,
@@ -3195,12 +3320,9 @@ impl Renderer {
     ) -> Result<()> {
         let hover = r.contains(mouse.0, mouse.1);
         if active {
-            self.fill_round(r, 6.0 * s, t.text, 0.16)?;
-            self.stroke_round(r, 6.0 * s, t.text, 0.35, 1.0 * s)?;
+            self.fill_round(r, RADIUS_SM * s, t.text, 0.12)?;
         } else if hover {
-            self.fill_round(r, 6.0 * s, t.text, 0.08)?;
-        } else {
-            self.stroke_round(r, 6.0 * s, t.line, 0.8, 1.0 * s)?;
+            self.fill_round(r, RADIUS_SM * s, t.text, 0.06)?;
         }
         self.text(
             label,
@@ -3318,7 +3440,7 @@ impl Renderer {
                     break;
                 }
                 let r = Rect::new(tx, p.tags.y, tw, p.tags.h);
-                self.fill_round(r, 11.0 * s, t.line, 1.0)?;
+                self.fill_round(r, RADIUS_SM * s, t.text, 0.06)?;
                 self.text(
                     tag,
                     r,
@@ -3424,9 +3546,8 @@ impl Renderer {
             ] {
                 let hov = enabled && r.contains(mouse.0, mouse.1);
                 if hov {
-                    self.fill_round(r, 8.0 * s, t.text, 0.10)?;
+                    self.fill_round(r, RADIUS_MD * s, t.text, 0.07)?;
                 }
-                self.stroke_round(r, 8.0 * s, if hov { t.text } else { t.line }, 1.0, s)?;
                 self.draw_icon(
                     icon,
                     r,
@@ -3466,7 +3587,18 @@ impl Renderer {
 
         // Controls: play/pause, -5 s, +5 s, timeline, time, mute
         let play_hover = p.play.contains(mouse.0, mouse.1);
-        self.fill_round(p.play, 8.0 * s, if play_hover { t.text } else { t.line }, 1.0)?;
+        self.fill_round(
+            p.play,
+            RADIUS_MD * s,
+            if play_hover && app.mouse_pressed() {
+                mix(t.text, t.bg, 0.14)
+            } else if play_hover {
+                t.accent_hover
+            } else {
+                t.text
+            },
+            1.0,
+        )?;
         self.draw_icon(
             if snap.playing {
                 Icon::Pause
@@ -3476,16 +3608,15 @@ impl Renderer {
                 Icon::Play
             },
             p.play,
-            if play_hover { t.bg } else { t.text },
+            t.bg,
             1.0,
             s,
         )?;
         for (r, icon) in [(p.minus5, Icon::Back5), (p.plus5, Icon::Plus5)] {
             let hov = r.contains(mouse.0, mouse.1);
             if hov {
-                self.fill_round(r, 8.0 * s, t.text, 0.10)?;
+                self.fill_round(r, RADIUS_MD * s, t.text, 0.07)?;
             }
-            self.stroke_round(r, 8.0 * s, if hov { t.text } else { t.line }, 1.0, s)?;
             self.draw_icon(
                 icon,
                 r,
@@ -3504,11 +3635,16 @@ impl Renderer {
         let cy = tl.y + tl.h * 0.5;
         let x0 = tl.x + 6.0 * s;
         let x1 = tl.right() - 6.0 * s;
-        let th = 4.0 * s;
-        self.fill_round(Rect::new(x0, cy - th * 0.5, (x1 - x0).max(1.0), th), th * 0.5, t.line, 1.0)?;
+        let th = 3.0 * s;
+        self.fill_round(
+            Rect::new(x0, cy - th * 0.5, (x1 - x0).max(1.0), th),
+            th * 0.5,
+            mix(t.bg, t.text, 0.14),
+            1.0,
+        )?;
         let kx = x0 + frac * (x1 - x0).max(1.0);
         self.fill_round(Rect::new(x0, cy - th * 0.5, (kx - x0).max(0.0), th), th * 0.5, t.text, 1.0)?;
-        self.fill_circle(kx, cy, 6.0 * s, t.text, 1.0)?;
+        self.fill_circle(kx, cy, 5.5 * s, t.text, 1.0)?;
 
         let time_text = format!(
             "{} / {}",
@@ -3531,15 +3667,8 @@ impl Renderer {
         if snap.audio_tracks > 1 && !is_photo {
             let trk_hover = p.audio_track.contains(mouse.0, mouse.1);
             if trk_hover {
-                self.fill_round(p.audio_track, 8.0 * s, t.text, 0.10)?;
+                self.fill_round(p.audio_track, RADIUS_SM * s, t.text, 0.07)?;
             }
-            self.stroke_round(
-                p.audio_track,
-                8.0 * s,
-                if trk_hover { t.text } else { t.line },
-                1.0,
-                s,
-            )?;
             let label = crate::player::audio_track_label(snap.audio_track);
             self.text(
                 label,
@@ -3557,9 +3686,8 @@ impl Renderer {
 
         let mute_hover = p.mute.contains(mouse.0, mouse.1);
         if mute_hover {
-            self.fill_round(p.mute, 8.0 * s, t.text, 0.10)?;
+            self.fill_round(p.mute, RADIUS_SM * s, t.text, 0.07)?;
         }
-        self.stroke_round(p.mute, 8.0 * s, if mute_hover { t.text } else { t.line }, 1.0, s)?;
         let mute_icon = if snap.has_audio && !snap.muted {
             Icon::VolumeOn
         } else {
@@ -3578,7 +3706,7 @@ impl Renderer {
 
     /// Calm centered empty state: a quiet title and an optional one-line hint.
     fn empty_state(&self, area: Rect, title: &str, hint: &str, t: &Theme, s: f32) -> Result<()> {
-        let title_y = area.y + area.h * 0.5 - 24.0 * s;
+        let title_y = area.y + area.h * 0.5 - 32.0 * s;
         self.text(
             title,
             Rect::new(area.x, title_y, area.w, 24.0 * s),
@@ -3609,8 +3737,7 @@ impl Renderer {
     }
 
     fn draw_popup(&self, popup: &super::Popup, t: &Theme, s: f32, app: &App) -> Result<()> {
-        self.fill_round(popup.panel, RADIUS_MD * s, t.line, 1.0)?;
-        self.stroke_round(popup.panel, RADIUS_MD * s, t.text, 0.10, s)?;
+        self.surface(popup.panel, RADIUS_MD, t, s)?;
         let mouse = app.mouse;
         for (rect, label, _value, selected) in &popup.items {
             let hovered = rect.contains(mouse.0, mouse.1);
@@ -3658,6 +3785,7 @@ enum Icon {
     Folder,
     Edit,
     Delete,
+    Gear,
 }
 
 fn arc_points(cx: f32, cy: f32, r: f32, a0_deg: f32, a1_deg: f32, n: usize) -> Vec<(f32, f32)> {
