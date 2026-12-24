@@ -3656,10 +3656,6 @@ impl App {
             return;
         }
         // Recorder panel
-        if m.big_clip.contains(x, y) {
-            self.request_save();
-            return;
-        }
         if m.quick_long.contains(x, y) {
             self.request_long_toggle();
             return;

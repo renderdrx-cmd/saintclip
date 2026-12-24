@@ -108,7 +108,6 @@ pub struct MainLayout {
     pub mic_bar: Rect,
     pub quick_long: Rect,
     pub quick_shot: Rect,
-    pub big_clip: Rect,
     pub search: Rect,
     pub filters: Vec<(Filter, Rect)>,
     pub sort: Rect,
@@ -454,20 +453,17 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
     }
 
     // Recorder panel
-    // Recorder header: no box, just aligned rows. One primary action on the
-    // right; hotkey hints are small key tags next to the quiet buttons.
+    // Recorder header: no box, just aligned rows. Hotkey hints are small key
+    // tags next to the quiet buttons.
     let panel = Rect::new(content.x, content.y, content.w, px(112.0, s));
-    let pad = px(0.0, s);
-    let big_w = px(156.0, s);
-    let left_w = (panel.w - 2.0 * pad - big_w - px(48.0, s)).max(px(120.0, s));
-    let big_clip = Rect::new(panel.right() - pad - big_w, panel.y + px(8.0, s), big_w, px(42.0, s));
-    let status = Rect::new(panel.x + pad, panel.y + px(8.0, s), left_w, px(26.0, s));
-    let message = Rect::new(panel.x + pad, panel.y + px(34.0, s), left_w, px(18.0, s));
-    let mic_label = Rect::new(panel.x + pad, panel.y + px(58.0, s), px(30.0, s), px(16.0, s));
-    let mic_bar = Rect::new(panel.x + pad + px(36.0, s), panel.y + px(63.0, s), px(120.0, s), px(4.0, s));
+    let left_w = panel.w;
+    let status = Rect::new(panel.x, panel.y + px(8.0, s), left_w, px(26.0, s));
+    let message = Rect::new(panel.x, panel.y + px(34.0, s), left_w, px(18.0, s));
+    let mic_label = Rect::new(panel.x, panel.y + px(58.0, s), px(30.0, s), px(16.0, s));
+    let mic_bar = Rect::new(panel.x + px(36.0, s), panel.y + px(63.0, s), px(120.0, s), px(4.0, s));
     let qy = panel.y + px(76.0, s);
     let qh = px(30.0, s);
-    let quick_long = Rect::new(panel.x + pad, qy, px(196.0, s), qh);
+    let quick_long = Rect::new(panel.x, qy, px(196.0, s), qh);
     let quick_shot = Rect::new(quick_long.right() + px(12.0, s), qy, px(140.0, s), qh);
 
     // Gallery header
@@ -834,7 +830,6 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         mic_bar,
         quick_long,
         quick_shot,
-        big_clip,
         search,
         filters,
         sort,

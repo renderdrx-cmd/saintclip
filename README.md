@@ -147,7 +147,8 @@ Segoe UI.
 - Small microphone level bar.
 - Quick buttons: **Clip** (main clip hotkey), **Long** (long recording hotkey),
   **Shot** (screenshot hotkey).
-- Large **Save clip** button (hotkey and clip length).
+- The status line shows the main hotkey and the clip length; a clip is saved
+  with the main hotkey only.
 - Message line for the last save, errors and hints.
 - The PC auto-tune button (**Auto-tune for this PC**) is in Settings -> Quality.
 
@@ -788,7 +789,7 @@ Not executed (Windows runtime): Direct2D drawing, theme switch, mouse/keyboard h
 - [ ] Layout at 100 %, 125 %, 150 % DPI and 1280x720, 1920x1080, maximized: sidebar, recorder panel, gallery cards, settings (including scrolling settings sidebar and content), player and editor; Search Settings filters the page list.
 - [ ] Second start brings the window to front, no second tray icon; tray menu (Save clip, Show window, Open clips folder, Settings, Exit) and tooltip.
 - [ ] Hotkeys: F9 (30 s), F10 (60 s), F11 screenshot, F12 long recording, F8 bookmark, F7 toggle, push-to-talk V; change hotkeys in Settings -> Capture Hotkeys (conflict message, Esc cancels/clears).
-- [ ] Recorder panel: status texts, mic level, quick buttons Clip/Long/Shot, Save clip button; "Capture clips" off disables saving with a hint.
+- [ ] Recorder panel: status texts (hotkey and clip length), mic level, quick buttons Long/Shot, main hotkey saves a clip, no Save clip button; "Capture clips" off disables saving with a hint.
 - [ ] Quality: profiles Quality/Balanced/Potato/Custom, Auto-tune for this PC, resolution Native/4K/1440p/1080p/720p, FPS 30/60/120/144 with greyed-out reasons, bitrate slider, encoder GPU/CPU, audio bitrate; changes apply without restart.
 - [ ] Encoder: log shows QSV / NVENC / AMF when available and software fallback; 4K/144 fps only selectable when the encoder and monitor support it.
 - [ ] Audio: Recording Audio page, All apps / Specific apps, Game Audio / Microphone / saintclip Sound rows, per-app volumes, mic device and Mic test; Audio extras Mono, Push to talk, Noise suppression; Voice clipping toggle, language, phrases and status (off by default).

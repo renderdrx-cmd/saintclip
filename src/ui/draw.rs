@@ -1046,7 +1046,6 @@ impl Renderer {
         }
 
         // Two quiet actions, each with its hotkey as a small key tag.
-        let clips_on = app.config.clips_enabled;
         let long_on = st.long_recording;
         for (rect, label, key, enabled) in [
             (
@@ -1084,39 +1083,6 @@ impl Renderer {
                 s,
             )?;
         }
-
-        // One primary action for the clip area. The hotkey sits next to it.
-        let clip_hover = clips_on && m.big_clip.contains(mouse.0, mouse.1) && app.popup.is_none();
-        let clip_bg = if !clips_on {
-            mix(t.bg, t.text, 0.10)
-        } else if clip_hover && app.mouse_pressed() {
-            mix(t.text, t.bg, 0.14)
-        } else if clip_hover {
-            t.accent_hover
-        } else {
-            t.text
-        };
-        self.fill_round(m.big_clip, RADIUS_MD * s, clip_bg, 1.0)?;
-        let clip_fg = if clips_on { t.bg } else { t.dimmed };
-        self.text(
-            "Save clip",
-            m.big_clip,
-            FONT_ROW,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            clip_fg,
-            1.0,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            false,
-            false,
-            s,
-        )?;
-        let _ = self.keycap(
-            m.big_clip.x - px(10.0),
-            m.big_clip.y + m.big_clip.h * 0.5,
-            &crate::config::hotkey_label(&app.config.hotkey),
-            t,
-            s,
-        )?;
 
         // Gallery header: one quiet search line, text tabs, quiet sort.
         let search_hover = m.search.contains(mouse.0, mouse.1);
