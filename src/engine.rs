@@ -608,6 +608,25 @@ enum ModeAction {
     NoChange,
 }
 
+/// What the game toggle hotkey (F7) does to the clip scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotkeyAction {
+    Pause,
+    Resume,
+}
+
+/// Decides what the toggle hotkey does. Only the clip pipelines and the clip
+/// pause state matter. A running long recording (F12) is an independent
+/// session and must never keep the toggle in pause mode after the clip
+/// capture was paused once.
+fn hotkey_action(clip_running: bool, paused: bool) -> HotkeyAction {
+    if clip_running && !paused {
+        HotkeyAction::Pause
+    } else {
+        HotkeyAction::Resume
+    }
+}
+
 /// Decides what a game-mode change must do from the current pause/scene state.
 /// In toggle mode a pause with a non-off scene came from the toggle hotkey and
 /// stays paused. Every other pause came from the game scene and resumes.
@@ -1795,7 +1814,7 @@ fn run_engine(
                     set_status(status, |s| {
                         s.message = "The toggle hotkey works only in \"Hotkey on/off\" mode.".to_string();
                     });
-                } else if video.is_some() || long.is_some() {
+                } else if hotkey_action(video.is_some(), paused) == HotkeyAction::Pause {
                     log::info("Recording paused by hotkey.");
                     if let Some(v) = video.take() {
                         v.stop();
@@ -2309,12 +2328,10 @@ fn detect_auto_tag() -> Option<String> {
         .filter(|g| !crate::autotag::is_browser_exe(&g.exe))
         .map(|g| g.name);
     if game.is_some() {
-        return crate::autotag::choose_tag(game.as_deref(), None, None, None);
+        return crate::autotag::choose_tag(game.as_deref(), None, None);
     }
     match crate::game::foreground_browser_window() {
-        Some((exe, title, cmdline)) => {
-            crate::autotag::choose_tag(None, Some(&exe), Some(&title), cmdline.as_deref())
-        }
+        Some((exe, title)) => crate::autotag::choose_tag(None, Some(&exe), Some(&title)),
         None => None,
     }
 }
@@ -2992,5 +3009,33 @@ mod tests {
         assert_eq!(mode_action("always", false, "off", false), Active);
         assert_eq!(mode_action("toggle", false, "clips", false), Active);
         assert_eq!(mode_action("other", false, "clips", false), NoChange);
+    }
+
+    #[test]
+    fn hotkey_toggle_cycles_pause_and_resume_with_long_session() {
+        use HotkeyAction::*;
+        // Clip capture runs while a long recording (F12) runs in parallel.
+        let mut clip_running = true;
+        let mut paused = false;
+        // pause -> resume -> pause -> resume, arbitrary many times.
+        for _ in 0..3 {
+            assert_eq!(hotkey_action(clip_running, paused), Pause);
+            clip_running = false;
+            paused = true;
+            // The long session is still running here. It does not affect the
+            // clip toggle, so the next F7 press resumes.
+            assert_eq!(hotkey_action(clip_running, paused), Resume);
+            clip_running = true;
+            paused = false;
+        }
+        // A hotkey pause kept when switching to Hotkey on/off does not block
+        // the next F7 resume.
+        assert_eq!(
+            mode_action("toggle", true, "clips", false),
+            ModeAction::KeepHotkeyPause
+        );
+        assert_eq!(hotkey_action(false, true), Resume);
+        // Game-scene pause in toggle mode resumes on mode change, not kept.
+        assert_eq!(mode_action("toggle", true, "off", false), ModeAction::Resume);
     }
 }

@@ -7,9 +7,13 @@
 //! Chess.com is recognized in two ways:
 //! 1. Normal browser tab: the window title contains "chess.com".
 //! 2. Installed browser web app (PWA): the title has no "chess.com" (for
-//!    example "Chess - Play & Learn" in Brave), so the title must match one of
-//!    the known whole-title patterns below, or the process command line must
-//!    name a known chess.com web app id.
+//!    example "Chess - Play & Learn" in Brave), so the window title must match
+//!    one of the known whole-title patterns below.
+//!
+//! The browser process command line is not used. It belongs to the whole
+//! process, not to one window: after a PWA was started, every later normal
+//! window of the same browser process would carry the web app flag and get a
+//! false tag. The window title is the only per-window signal we can trust.
 //!
 //! Add new patterns to the tables below; keep them narrow so other pages never
 //! get the tag.
@@ -35,13 +39,6 @@ const CHESS_PWA_TITLES: &[&str] = &[
     "chess - play & learn",
 ];
 
-/// Lower-case command-line markers of installed chess.com web apps. The
-/// Chromium web app flag carries the exact app id.
-const CHESS_PWA_CMDLINE: &[&str] = &[
-    // Brave web app id of chess.com: --app-id=kinpkbniadkppecjaginbegiljofpcfc
-    "--app-id=kinpkbniadkppecjaginbegiljofpcfc",
-];
-
 pub fn is_browser_exe(exe: &str) -> bool {
     let lower = exe.trim().to_ascii_lowercase();
     BROWSERS.iter().any(|b| *b == lower)
@@ -57,12 +54,6 @@ pub fn title_is_chess_pwa(title: &str) -> bool {
     CHESS_PWA_TITLES.iter().any(|p| *p == lower)
 }
 
-/// True when the process command line names a known chess.com web app.
-pub fn command_line_is_chess_pwa(cmdline: &str) -> bool {
-    let lower = cmdline.to_lowercase();
-    CHESS_PWA_CMDLINE.iter().any(|m| lower.contains(m))
-}
-
 /// True when a browser window title belongs to chess.com: a normal tab with
 /// "chess.com" in the title or an installed web app title.
 pub fn title_matches_chess(title: &str) -> bool {
@@ -70,13 +61,12 @@ pub fn title_matches_chess(title: &str) -> bool {
 }
 
 /// Chooses the automatic tag: detected game first, otherwise `chess.com` when
-/// the foreground window is a browser with a chess.com title, a chess.com web
-/// app title, or a chess.com web app command line.
+/// the foreground window is a browser with a chess.com title or a known
+/// chess.com web app title.
 pub fn choose_tag(
     game: Option<&str>,
     foreground_exe: Option<&str>,
     window_title: Option<&str>,
-    command_line: Option<&str>,
 ) -> Option<String> {
     if let Some(g) = game.map(str::trim).filter(|g| !g.is_empty()) {
         return Some(g.to_string());
@@ -87,9 +77,7 @@ pub fn choose_tag(
     if !is_browser_exe(exe) {
         return None;
     }
-    let title_ok = window_title.is_some_and(title_matches_chess);
-    let cmd_ok = command_line.is_some_and(command_line_is_chess_pwa);
-    if title_ok || cmd_ok {
+    if window_title.is_some_and(title_matches_chess) {
         return Some(CHESS_TAG.to_string());
     }
     None
@@ -105,118 +93,92 @@ mod tests {
             choose_tag(
                 None,
                 Some("chrome.exe"),
-                Some("Chess.com - Play Chess Online - Free Games"),
-                None
+                Some("Chess.com - Play Chess Online - Free Games")
             ),
             Some("chess.com".to_string())
         );
         assert_eq!(
-            choose_tag(None, Some("BRAVE.EXE"), Some("CHEss.CoM puzzle"), None),
+            choose_tag(None, Some("BRAVE.EXE"), Some("CHEss.CoM puzzle")),
             Some("chess.com".to_string())
         );
         assert_eq!(
-            choose_tag(None, Some("firefox.exe"), Some("YouTube"), None),
+            choose_tag(None, Some("firefox.exe"), Some("YouTube")),
             None
         );
         assert_eq!(
-            choose_tag(None, Some("notepad.exe"), Some("chess.com notes"), None),
+            choose_tag(None, Some("notepad.exe"), Some("chess.com notes")),
             None
         );
-        assert_eq!(choose_tag(None, Some("chrome.exe"), None, None), None);
-        assert_eq!(
-            choose_tag(None, Some("chrome.exe"), Some(""), None),
-            None
-        );
-        assert_eq!(choose_tag(None, None, Some("chess.com"), None), None);
+        assert_eq!(choose_tag(None, Some("chrome.exe"), None), None);
+        assert_eq!(choose_tag(None, Some("chrome.exe"), Some("")), None);
+        assert_eq!(choose_tag(None, None, Some("chess.com")), None);
     }
 
     #[test]
     fn chess_tag_for_brave_pwa_title() {
         // Installed Brave web app: no "chess.com" in the window title.
         assert_eq!(
-            choose_tag(
-                None,
-                Some("brave.exe"),
-                Some("Chess - Play & Learn"),
-                None
-            ),
+            choose_tag(None, Some("brave.exe"), Some("Chess - Play & Learn")),
             Some("chess.com".to_string())
         );
         // Case and spaces around the title do not matter.
         assert_eq!(
-            choose_tag(
-                None,
-                Some("chrome.exe"),
-                Some("  chess - PLAY & learn "),
-                None
-            ),
+            choose_tag(None, Some("chrome.exe"), Some("  chess - PLAY & learn ")),
             Some("chess.com".to_string())
         );
         // The same title from a non-browser process is no tag.
         assert_eq!(
-            choose_tag(None, Some("notepad.exe"), Some("Chess - Play & Learn"), None),
+            choose_tag(None, Some("notepad.exe"), Some("Chess - Play & Learn")),
             None
         );
         // A PWA title of another app or a page with a similar title is no tag.
         assert_eq!(
-            choose_tag(None, Some("brave.exe"), Some("Chess - Play & Learn - News"), None),
+            choose_tag(None, Some("brave.exe"), Some("Chess - Play & Learn - News")),
             None
         );
         assert_eq!(
-            choose_tag(None, Some("brave.exe"), Some("Chess - Learn"), None),
+            choose_tag(None, Some("brave.exe"), Some("Chess - Learn")),
             None
         );
     }
 
     #[test]
-    fn chess_tag_for_web_app_command_line() {
-        let cmd = "\"C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe\" --app-id=kinpkbniadkppecjaginbegiljofpcfc --profile-directory=Default";
+    fn chess_pwa_and_normal_brave_windows_are_separated() {
+        // Case 1: the real PWA window (title of the installed web app) is
+        // tagged, also in the same Brave process that shows other windows.
         assert_eq!(
-            choose_tag(None, Some("brave.exe"), Some("Chess"), Some(cmd)),
+            choose_tag(None, Some("brave.exe"), Some("Chess - Play & Learn")),
             Some("chess.com".to_string())
         );
-        // Small chess.com window title from another browser tab without the
-        // app flag stays untagged.
+        // Case 2: a normal tab with chess.com in the title is tagged.
         assert_eq!(
             choose_tag(
                 None,
                 Some("brave.exe"),
-                Some("Chess"),
-                Some("\"brave.exe\" --profile-directory=Default")
+                Some("Chess.com - Play Chess Online - Brave")
             ),
-            None
+            Some("chess.com".to_string())
         );
-        // App id only counts for a browser process.
+        // Case 3: another Brave window of the same process never gets the tag.
+        // It was started after the PWA, but the process flag is not a window
+        // signal, so the title alone decides.
         assert_eq!(
-            choose_tag(None, Some("notepad.exe"), Some("Chess"), Some(cmd)),
+            choose_tag(None, Some("brave.exe"), Some("Example Domain - Brave")),
             None
         );
-        // Other Brave window with another title stays untagged.
-        assert_eq!(
-            choose_tag(
-                None,
-                Some("brave.exe"),
-                Some("New Tab"),
-                Some("\"brave.exe\"")
-            ),
-            None
-        );
+        assert_eq!(choose_tag(None, Some("brave.exe"), Some("Chess - Brave")), None);
+        assert_eq!(choose_tag(None, Some("brave.exe"), Some("New Tab")), None);
     }
 
     #[test]
     fn game_wins_over_chess_com() {
         assert_eq!(
-            choose_tag(
-                Some("VALORANT"),
-                Some("chrome.exe"),
-                Some("Chess.com - Play"),
-                None
-            ),
+            choose_tag(Some("VALORANT"), Some("chrome.exe"), Some("Chess.com - Play")),
             Some("VALORANT".to_string())
         );
         // Empty game name counts as no game.
         assert_eq!(
-            choose_tag(Some("  "), Some("msedge.exe"), Some("chess.com"), None),
+            choose_tag(Some("  "), Some("msedge.exe"), Some("chess.com")),
             Some("chess.com".to_string())
         );
     }
