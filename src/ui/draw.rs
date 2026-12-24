@@ -311,6 +311,7 @@ impl Renderer {
             || app.tag_edit.is_some()
             || app.album_modal.is_some()
             || app.confirm_remove.is_some()
+            || app.confirm_delete.is_some()
             || app.album_pick.is_some()
     }
 
@@ -903,7 +904,7 @@ impl Renderer {
         let used = app.used_bytes();
         let drive = app.drive_label();
         self.text(
-            &format!("{} · {drive}", crate::storage::format_bytes(used)),
+            &format!("Storage: {} · {drive}", crate::storage::format_bytes(used)),
             Rect::new(m.storage.x, m.storage.y, m.storage.w, px(18.0)),
             FONT_CAPTION,
             DWRITE_FONT_WEIGHT_NORMAL,
@@ -1002,8 +1003,10 @@ impl Renderer {
             n.clone()
         } else if let Some(e) = &st.error {
             e.clone()
-        } else {
+        } else if app.status_message_visible(&st.message) {
             st.message.clone()
+        } else {
+            String::new()
         };
         self.text(
             &msg,
@@ -1171,7 +1174,7 @@ impl Renderer {
         }
         self.text(
             crate::ui::layout::sort_label(app.sort_order),
-            Rect::new(m.sort.x, m.sort.y, m.sort.w - px(18.0), m.sort.h),
+            Rect::new(m.sort.x, m.sort.y, m.sort.w - px(30.0), m.sort.h),
             FONT_BODY,
             DWRITE_FONT_WEIGHT_MEDIUM,
             if sort_hover { t.text } else { t.secondary },
@@ -1236,21 +1239,28 @@ impl Renderer {
             )?;
         }
 
-        // Tag filter row: quiet text chips, no boxes at rest.
+        // Tag filter row: small chips with a clear on/off state.
         for (tag, rect) in &m.tag_filters {
             let active = app.tag_filter.iter().any(|t| t.eq_ignore_ascii_case(tag));
             let hover = rect.contains(mouse.0, mouse.1);
             if active {
-                self.fill_round(*rect, RADIUS_SM * s, t.text, 0.09)?;
-            } else if hover {
-                self.fill_round(*rect, RADIUS_SM * s, t.text, 0.05)?;
+                self.fill_round(*rect, RADIUS_SM * s, t.text, 1.0)?;
+            } else {
+                self.fill_round(*rect, RADIUS_SM * s, t.text, if hover { 0.10 } else { 0.05 })?;
+                self.stroke_round(
+                    *rect,
+                    RADIUS_SM * s,
+                    t.text,
+                    if hover { 0.28 } else { 0.14 },
+                    s,
+                )?;
             }
             self.text(
-                tag,
+                &format!("#{tag}"),
                 *rect,
                 FONT_CAPTION,
                 if active { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_MEDIUM },
-                if active { t.text } else if hover { t.text } else { t.secondary },
+                if active { t.bg } else if hover { t.text } else { t.secondary },
                 1.0,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 false,
@@ -1542,6 +1552,52 @@ impl Renderer {
             )?;
             self.draw_button(cm.cancel, "Cancel", false, cm.cancel.contains(mouse.0, mouse.1), t, s)?;
             self.draw_button(cm.ok, "Remove", true, cm.ok.contains(mouse.0, mouse.1), t, s)?;
+        }
+
+        // Delete confirmation (clips, screenshots, albums)
+        if let (Some(dm), Some(state)) = (&m.confirm_delete, &app.confirm_delete) {
+            self.fill_rect(Rect::new(0.0, 0.0, app.client_w, app.client_h), 0x000000, scrim)?;
+            self.modal_panel(dm.panel, t, s)?;
+            let (title, body) = match state {
+                super::DeleteConfirmState::Clips { count, .. } => (
+                    format!("Delete {count} item{}?", if *count == 1 { "" } else { "s" }),
+                    if app.config.use_recycle_bin {
+                        "Files go to the Recycle Bin.".to_string()
+                    } else {
+                        "Files are removed permanently.".to_string()
+                    },
+                ),
+                super::DeleteConfirmState::Album { name } => (
+                    format!("Delete album \u{201c}{name}\u{201d}?"),
+                    "The album is removed. Clips are kept.".to_string(),
+                ),
+            };
+            self.text(
+                &title,
+                Rect::new(dm.panel.x + px(24.0), dm.panel.y + px(16.0), dm.panel.w - px(48.0), px(28.0)),
+                FONT_SECTION,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                t.text,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+                true,
+                s,
+            )?;
+            self.text(
+                &body,
+                dm.input,
+                FONT_HELP,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                t.secondary,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+                true,
+                s,
+            )?;
+            self.draw_button(dm.cancel, "Cancel", false, dm.cancel.contains(mouse.0, mouse.1), t, s)?;
+            self.draw_button(dm.ok, "Delete", true, dm.ok.contains(mouse.0, mouse.1), t, s)?;
         }
 
         // Edit tags dialog
@@ -2413,7 +2469,26 @@ impl Renderer {
                     r.w.min(px(240.0)),
                     px(30.0),
                 );
-                self.draw_button_rect(br, &wd.label, *primary, hover, t, s)?;
+                if *primary {
+                    self.draw_button_rect(br, &wd.label, true, hover, t, s)?;
+                } else {
+                    // Quiet text link: left aligned like the text on the page.
+                    if hover {
+                        self.fill_round(br, RADIUS_SM * s, t.text, 0.07)?;
+                    }
+                    self.text(
+                        &wd.label,
+                        Rect::new(br.x + px(8.0), br.y, br.w - px(16.0), br.h),
+                        FONT_ROW,
+                        DWRITE_FONT_WEIGHT_MEDIUM,
+                        if hover { t.text } else { t.secondary },
+                        1.0,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        false,
+                        true,
+                        s,
+                    )?;
+                }
             }
             WKind::Meter { level } => {
                 self.text(
@@ -2667,7 +2742,7 @@ impl Renderer {
                 Ok(())
             }
             Icon::Prev | Icon::Next => {
-                let dir = if matches!(icon, Icon::Prev) { -1.0 } else { 1.0 };
+                let dir = if matches!(icon, Icon::Prev) { 1.0 } else { -1.0 };
                 self.polyline(
                     &[
                         (cx + h * 0.35 * dir, cy - h * 0.72),

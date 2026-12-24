@@ -130,6 +130,7 @@ pub struct MainLayout {
     pub tag_edit: Option<TagEditLayout>,
     pub album_modal: Option<ModalLayout>,
     pub confirm_remove: Option<ModalLayout>,
+    pub confirm_delete: Option<ModalLayout>,
 }
 
 pub struct EditorLayout {
@@ -522,7 +523,7 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         let tag_h = px(24.0, s);
         let mut tx = content.x;
         for tag in all_tags {
-            let tw = px(18.0, s) + tag.chars().count() as f32 * px(6.0, s);
+            let tw = px(18.0, s) + (tag.chars().count() + 1) as f32 * px(6.0, s);
             if tx + tw > content.right() {
                 break;
             }
@@ -743,6 +744,18 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         ModalLayout { panel, input, ok, cancel }
     });
 
+    let confirm_delete = app.confirm_delete.as_ref().map(|_| {
+        let panel = modal_frame(440.0, 164.0);
+        let input = Rect::new(
+            panel.x + px(24.0, s),
+            panel.y + px(56.0, s),
+            panel.w - px(48.0, s),
+            px(56.0, s),
+        );
+        let (ok, cancel) = modal_buttons(panel);
+        ModalLayout { panel, input, ok, cancel }
+    });
+
     let tag_edit = app.tag_edit.as_ref().map(|state| {
         let panel = modal_frame(480.0, 404.0);
         let mut chips = Vec::new();
@@ -841,6 +854,7 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
         tag_edit,
         album_modal,
         confirm_remove,
+        confirm_delete,
     }
 }
 

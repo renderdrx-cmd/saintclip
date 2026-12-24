@@ -90,8 +90,8 @@ const WM_EXIT_FOR_UPDATE: u32 = WM_APP + 6;
 const WINDOW_CLASS_NAME: PCWSTR = w!("SaintclipMainWindow");
 const WINDOW_TITLE: PCWSTR = w!("saintclip");
 /// Minimum logical client size (the layout stays clean at and above this).
-const MIN_CLIENT_W: f32 = 1080.0;
-const MIN_CLIENT_H: f32 = 640.0;
+const MIN_CLIENT_W: f32 = 1024.0;
+const MIN_CLIENT_H: f32 = 560.0;
 /// Initial logical client size.
 const INITIAL_W: f32 = 1280.0;
 const INITIAL_H: f32 = 800.0;
@@ -312,6 +312,19 @@ pub struct ConfirmState {
     pub(crate) dir_index: usize,
 }
 
+/// Pending delete confirmation. Clips/screenshots are deleted to disk only
+/// after the user presses Delete in the dialog; albums only lose assignments.
+pub enum DeleteConfirmState {
+    Clips { paths: Vec<PathBuf>, count: usize },
+    Album { name: String },
+}
+
+fn is_saved_notice(msg: &str) -> bool {
+    msg.starts_with("Clip saved")
+        || msg.starts_with("Long recording saved")
+        || msg.starts_with("Screenshot saved")
+}
+
 pub struct EditorState {
     pub(crate) path: PathBuf,
     pub(crate) duration: f64,
@@ -415,6 +428,8 @@ pub struct App {
     album_modal: Option<AlbumModalState>,
     album_pick: Option<AlbumPickState>,
     confirm_remove: Option<ConfirmState>,
+    confirm_delete: Option<DeleteConfirmState>,
+    saved_msg_until: u32,
     folder_notice: Option<String>,
     watch_snapshot: Vec<(String, u64, u128)>,
     sort_order: SortOrder,
@@ -688,6 +703,11 @@ impl App {
 
     pub(crate) fn used_bytes(&self) -> u64 {
         self.used_bytes
+    }
+
+    /// Saved notices stay in the status line for a few seconds, not forever.
+    pub(crate) fn status_message_visible(&self, message: &str) -> bool {
+        !is_saved_notice(message) || self.saved_msg_until != 0
     }
 
     pub(crate) fn drive_space(&self) -> Option<(u64, u64)> {
@@ -2443,6 +2463,11 @@ impl App {
         }
         // Esc: leave fullscreen, cancel inputs, close popups, leave player.
         if vk == 0x1B {
+            if self.confirm_delete.is_some() {
+                self.confirm_delete = None;
+                self.invalidate();
+                return;
+            }
             if self.confirm_remove.is_some() {
                 self.confirm_remove = None;
                 self.invalidate();
@@ -2501,6 +2526,14 @@ impl App {
                     return;
                 }
                 self.close_player();
+            }
+            return;
+        }
+        // Delete confirmation: Enter/Space choose the default Cancel.
+        if self.confirm_delete.is_some() {
+            if vk == 0x0D || vk == 0x20 {
+                self.confirm_delete = None;
+                self.invalidate();
             }
             return;
         }
@@ -3132,7 +3165,7 @@ impl App {
                         .to_string(),
                 });
             }
-            Some(CtxAct::Delete) => self.delete_clip(index),
+            Some(CtxAct::Delete) => self.ask_delete_clip(index),
             Some(CtxAct::AddToAlbum) => {
                 let paths = action_paths(self);
                 self.open_album_picker(Rect::new(x, y, 1.0, 1.0), paths);
@@ -3245,13 +3278,34 @@ impl App {
                 self.refresh_shown();
                 self.invalidate();
             }
-            BulkAct::Delete => self.bulk_delete(),
+            BulkAct::Delete => self.ask_bulk_delete(),
             BulkAct::Clear => self.clear_selection(),
         }
     }
 
-    fn bulk_delete(&mut self) {
+    fn open_delete_confirm(&mut self, state: DeleteConfirmState) {
+        self.popup = None;
+        self.ctx_menu = None;
+        self.confirm_delete = Some(state);
+        self.invalidate();
+    }
+
+    fn ask_delete_clip(&mut self, index: usize) {
+        let Some(clip) = self.clips.get(index).cloned() else {
+            return;
+        };
+        let paths = Self::clip_paths(&clip);
+        if paths.is_empty() {
+            return;
+        }
+        self.open_delete_confirm(DeleteConfirmState::Clips { paths, count: 1 });
+    }
+
+    fn ask_bulk_delete(&mut self) {
         let selected_primary: Vec<PathBuf> = self.selected_clips.iter().cloned().collect();
+        if selected_primary.is_empty() {
+            return;
+        }
         let mut all_paths: Vec<PathBuf> = Vec::new();
         let mut seen = HashSet::new();
         for path in &selected_primary {
@@ -3265,9 +3319,37 @@ impl App {
                 all_paths.push(path.clone());
             }
         }
+        if all_paths.is_empty() {
+            return;
+        }
+        self.open_delete_confirm(DeleteConfirmState::Clips {
+            paths: all_paths,
+            count: selected_primary.len(),
+        });
+    }
+
+    fn ask_delete_album(&mut self) {
+        let Some(name) = self.active_album.clone() else {
+            return;
+        };
+        self.open_delete_confirm(DeleteConfirmState::Album { name });
+    }
+
+    fn confirm_delete_now(&mut self) {
+        let Some(state) = self.confirm_delete.take() else {
+            return;
+        };
+        match state {
+            DeleteConfirmState::Clips { paths, count } => self.delete_paths(&paths, count),
+            DeleteConfirmState::Album { name } => self.delete_album_now(&name),
+        }
+        self.invalidate();
+    }
+
+    fn delete_paths(&mut self, all_paths: &[PathBuf], count: usize) {
         let mut failed = 0usize;
         let mut current_gone = false;
-        for path in &all_paths {
+        for path in all_paths {
             let file_name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -3295,7 +3377,6 @@ impl App {
                 }
             }
         }
-        let deleted_sessions = selected_primary.len().min(all_paths.len());
         self.save_library();
         let _ = self.favorites.save();
         if current_gone {
@@ -3306,8 +3387,8 @@ impl App {
             self.kb_focus = None;
         }
         self.reload_gallery();
-        if deleted_sessions > 0 {
-            log::info(&format!("Deleted {deleted_sessions} selected card(s)"));
+        if count > 0 {
+            log::info(&format!("Deleted {count} selected card(s)"));
         }
         self.notice = if failed > 0 {
             if failed == 1 {
@@ -3315,57 +3396,11 @@ impl App {
             } else {
                 Some(format!("Could not delete {failed} files. Close any app that uses them and try again."))
             }
-        } else if deleted_sessions > 0 {
-            Some(format!("Deleted {deleted_sessions} item(s)."))
+        } else if count > 0 {
+            Some(format!("Deleted {count} item(s)."))
         } else {
             None
         };
-        self.invalidate();
-    }
-
-    fn delete_clip(&mut self, index: usize) {
-        let Some(clip) = self.clips.get(index).cloned() else {
-            return;
-        };
-        let paths = Self::clip_paths(&clip);
-        let mut failed = 0usize;
-        let mut deleted_any = false;
-        let mut current_gone = false;
-        for path in &paths {
-            let file_name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            match storage::delete_file(path, self.config.use_recycle_bin) {
-                Ok(()) => {
-                    log::info(&format!("Deleted: {}", path.display()));
-                    self.library.remove_clip(path);
-                    self.favorites.set_clip(path, &file_name, false);
-                    thumbs::remove_thumb(path);
-                    deleted_any = true;
-                    if self.player_path.as_ref() == Some(path) {
-                        current_gone = true;
-                    }
-                }
-                Err(e) => {
-                    failed += 1;
-                    log::error(&format!("Delete failed: {}: {e}", path.display()));
-                    self.set_notice("Could not delete this file. It may be open in another app.");
-                }
-            }
-        }
-        if deleted_any {
-            let _ = self.favorites.save();
-            self.selected_clips.remove(&clip.path);
-            self.save_library();
-            if current_gone {
-                self.close_player();
-            }
-            if failed == 0 {
-                self.notice = None;
-            }
-            self.reload_gallery();
-        }
     }
 
     fn commit_rename(&mut self) {
@@ -3481,6 +3516,18 @@ impl App {
         self.mouse_down = true;
         let l = compute(self);
 
+        // Delete confirmation is modal.
+        if self.confirm_delete.is_some() {
+            if let Some(dm) = l.main.confirm_delete {
+                if dm.ok.contains(x, y) {
+                    self.confirm_delete_now();
+                } else if dm.cancel.contains(x, y) {
+                    self.confirm_delete = None;
+                    self.invalidate();
+                }
+            }
+            return;
+        }
         // Remove-folder confirmation is modal.
         if self.confirm_remove.is_some() {
             if let Some(cm) = l.main.confirm_remove {
@@ -3710,7 +3757,7 @@ impl App {
                 return;
             }
             if m.album_delete.contains(x, y) {
-                self.delete_active_album();
+                self.ask_delete_album();
                 return;
             }
         }
@@ -4272,7 +4319,7 @@ impl App {
                 .current_clip()
                 .and_then(|c| self.clips.iter().position(|x| x.path == c.path))
             {
-                self.delete_clip(index);
+                self.ask_delete_clip(index);
             }
         }
     }
@@ -4285,6 +4332,8 @@ impl App {
             && self.rename.is_none()
             && self.tag_edit.is_none()
             && self.album_modal.is_none()
+            && self.confirm_remove.is_none()
+            && self.confirm_delete.is_none()
         {
             let l = compute(self);
             if let Some(card) = l.main.cards.iter().find(|c| c.rect.contains(x, y)) {
@@ -4324,6 +4373,9 @@ impl App {
     }
 
     fn on_mouse_wheel(&mut self, delta: i16) {
+        if self.confirm_delete.is_some() {
+            return;
+        }
         let l = compute(self);
         match self.view {
             View::Main => {
@@ -5149,18 +5201,20 @@ impl App {
         self.invalidate();
     }
 
-    fn delete_active_album(&mut self) {
-        let Some(name) = self.active_album.clone() else {
-            return;
-        };
-        if self.library.delete_album(&name) {
+    fn delete_album_now(&mut self, name: &str) {
+        if self.library.delete_album(name) {
             log::info(&format!("Album deleted: {name}"));
-            self.active_album = None;
+            if self
+                .active_album
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(name))
+            {
+                self.active_album = None;
+            }
             self.selected_clips.clear();
             self.save_library();
             self.reload_gallery();
             self.notice = Some(format!("Album deleted: {name}. Clips are kept."));
-            self.invalidate();
         }
     }
 
@@ -6046,6 +6100,13 @@ impl App {
             || st.game != self.last_status.game
             || st.webcam != self.last_status.webcam
             || long_changed;
+        if self.saved_msg_until != 0 && self.tick >= self.saved_msg_until {
+            self.saved_msg_until = 0;
+            changed = true;
+        }
+        if st.message != self.last_status.message && is_saved_notice(&st.message) {
+            self.saved_msg_until = self.tick + 8;
+        }
         let clip_added = st.clip_count > self.last_clip_count;
         let bookmark_added = st.last_event != self.last_event;
         if clip_added {
@@ -6220,6 +6281,9 @@ impl App {
             if th != self.theme {
                 self.theme = th;
                 th.apply_titlebar(self.hwnd);
+                if let Some(t) = self.toast.as_mut() {
+                    t.set_theme(th);
+                }
                 changed = true;
             }
         }
@@ -6935,6 +6999,8 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         album_modal: None,
         album_pick: None,
         confirm_remove: None,
+        confirm_delete: None,
+        saved_msg_until: 0,
         folder_notice,
         watch_snapshot,
         sort_order: SortOrder::Newest,
@@ -7096,7 +7162,10 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
 
     // Toast (hidden until a clip is saved)
     match Toast::new() {
-        Ok(t) => app.toast = Some(t),
+        Ok(mut t) => {
+            t.set_theme(theme);
+            app.toast = Some(t);
+        }
         Err(e) => log::warn(&format!("Could not create the toast: {e:#}")),
     }
 

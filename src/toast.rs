@@ -34,10 +34,19 @@ const FADE_END: u8 = 242;
 
 static TOAST_ALPHA: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(FADE_END as u32);
+static TOAST_BG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x181818);
+static TOAST_BORDER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x2e2e2e);
+static TOAST_TEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0xe9e9e9);
 
-const TOAST_BG: u32 = 0x181818;
-const TOAST_BORDER: u32 = 0x2e2e2e;
-const TOAST_TEXT: u32 = 0xe9e9e9;
+fn mix_hex(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |shift: u32| -> u32 {
+        let av = ((a >> shift) & 0xff) as f32;
+        let bv = ((b >> shift) & 0xff) as f32;
+        ((av + (bv - av) * t).round() as u32).min(255)
+    };
+    (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
 
 pub struct Toast {
     hwnd: HWND,
@@ -80,6 +89,24 @@ impl Toast {
             .context("toast window could not be created")?;
             SetLayeredWindowAttributes(hwnd, COLORREF(0), FADE_END, LWA_ALPHA)?;
             Ok(Self { hwnd })
+        }
+    }
+
+    /// Folgt dem Windows-Theme: dunkle Pill im dunklen Thema, helle im hellen.
+    pub fn set_theme(&mut self, theme: crate::theme::Theme) {
+        let bg = mix_hex(theme.bg, theme.text, if theme.dark { 0.05 } else { 0.04 });
+        let border = if theme.dark {
+            mix_hex(theme.bg, theme.text, 0.14)
+        } else {
+            theme.line
+        };
+        TOAST_BG.store(bg, std::sync::atomic::Ordering::Relaxed);
+        TOAST_BORDER.store(border, std::sync::atomic::Ordering::Relaxed);
+        TOAST_TEXT.store(theme.text, std::sync::atomic::Ordering::Relaxed);
+        if !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, true);
+            }
         }
     }
 
@@ -198,13 +225,16 @@ unsafe extern "system" fn toast_proc(
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             let scale = (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0);
-            let bg = CreateSolidBrush(rgb(TOAST_BG));
+            let bg_hex = TOAST_BG.load(std::sync::atomic::Ordering::Relaxed);
+            let border_hex = TOAST_BORDER.load(std::sync::atomic::Ordering::Relaxed);
+            let text_hex = TOAST_TEXT.load(std::sync::atomic::Ordering::Relaxed);
+            let bg = CreateSolidBrush(rgb(bg_hex));
             FillRect(hdc, &rc, bg);
             let _ = DeleteObject(bg);
 
             // Dezente Kontur innerhalb der abgerundeten Fensterform.
             let inset = (0.5 * scale).round() as i32;
-            let pen = CreatePen(PS_SOLID, 1, rgb(TOAST_BORDER));
+            let pen = CreatePen(PS_SOLID, 1, rgb(border_hex));
             let old_pen = SelectObject(hdc, pen);
             let null_brush = windows::Win32::Graphics::Gdi::GetStockObject(
                 windows::Win32::Graphics::Gdi::NULL_BRUSH,
@@ -245,7 +275,7 @@ unsafe extern "system" fn toast_proc(
             );
             let old_font: HGDIOBJ = SelectObject(hdc, font);
             SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, rgb(TOAST_TEXT));
+            SetTextColor(hdc, rgb(text_hex));
             let pad = (16.0 * scale) as i32;
             let mut text_rc = RECT {
                 left: rc.left + pad,
