@@ -1006,6 +1006,10 @@ impl Renderer {
             e.clone()
         } else if app.status_message_visible(&st.message) {
             st.message.clone()
+        } else if matches!(st.state.as_str(), "Recording" | "Starting") {
+            // Timed notice (clip, screenshot, bookmark) has expired: back to
+            // the current recording hint without restarting the capture.
+            app.recording_hint()
         } else {
             String::new()
         };

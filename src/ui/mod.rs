@@ -323,6 +323,9 @@ fn is_saved_notice(msg: &str) -> bool {
     msg.starts_with("Clip saved")
         || msg.starts_with("Long recording saved")
         || msg.starts_with("Screenshot saved")
+        || msg
+            .strip_prefix("Bookmark ")
+            .is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
 }
 
 pub struct EditorState {
@@ -708,6 +711,12 @@ impl App {
     /// Saved notices stay in the status line for a few seconds, not forever.
     pub(crate) fn status_message_visible(&self, message: &str) -> bool {
         !is_saved_notice(message) || self.saved_msg_until != 0
+    }
+
+    /// Current recording hint shown in the recorder panel after a timed notice
+    /// has expired: hotkey and clip length from the live configuration.
+    pub(crate) fn recording_hint(&self) -> String {
+        crate::engine::recording_hint(&self.config.hotkey, self.config.clip_seconds)
     }
 
     pub(crate) fn drive_space(&self) -> Option<(u64, u64)> {

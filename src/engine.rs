@@ -278,7 +278,7 @@ fn set_status(status: &SharedStatus, f: impl FnOnce(&mut Status)) {
 
 /// Recording hint in the recorder panel, for example
 /// `Recording. F9 saves the last 30 s.`
-fn recording_hint(hotkey: &str, clip: u32) -> String {
+pub(crate) fn recording_hint(hotkey: &str, clip: u32) -> String {
     format!(
         "Recording. {} saves the last {clip} s.",
         crate::config::hotkey_label(hotkey)
