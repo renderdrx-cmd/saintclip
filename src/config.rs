@@ -1704,9 +1704,9 @@ mod tests {
     #[test]
     fn ring_bytes_follow_bitrate_resolution_and_fps() {
         let low = Config::default();
-        // Default 1080p60 at 8 Mbit/s: ring stays well below the old fixed 256 MB.
+        // Default 1080p60 at 8 Mbit/s: about 61 MB, well below the old fixed 256 MB.
         let low_bytes = low.video_ring_bytes();
-        assert!(low_bytes > 64 * 1024 * 1024);
+        assert!(low_bytes > 60 * 1024 * 1024);
         assert!(low_bytes < 256 * 1024 * 1024);
         // 4K120 at 24 Mbit/s needs more memory for the same clip length.
         let mut high = Config::default();

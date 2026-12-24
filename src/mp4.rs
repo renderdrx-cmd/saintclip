@@ -1009,27 +1009,36 @@ mod tests {
         let types = box_types(&mp4);
         assert_eq!(types.iter().filter(|t| *t == "trak").count(), 3);
         assert_eq!(types.iter().filter(|t| *t == "mp4a").count(), 2);
-        assert_eq!(types.iter().filter(|t| *t == "esds").count(), 2);
+        // esds sits inside each mp4a sample entry.
+        assert_eq!(mp4.windows(4).filter(|w| *w == b"esds").count(), 2);
         let mdat_pos = mp4.windows(4).position(|w| w == b"mdat").unwrap() - 4;
         let mdat_size = u32::from_be_bytes(mp4[mdat_pos..mdat_pos + 4].try_into().unwrap()) as usize;
         // 3 video samples (6 bytes) + 4 game + 4 microphone (3 bytes each).
         assert_eq!(mdat_size, 8 + 3 * 6 + 4 * 3 + 4 * 3);
         // Both audio tracks have the same duration (4 AAC frames).
-        let mut traks = 0usize;
-        let mut i = 0usize;
-        while i + 8 <= mp4.len() {
-            let size = u32::from_be_bytes(mp4[i..i + 4].try_into().unwrap()) as usize;
-            if size >= 8 && i + size <= mp4.len() && &mp4[i + 4..i + 8] == b"mdhd" {
-                let timescale = u32::from_be_bytes(mp4[i + 20..i + 24].try_into().unwrap());
-                let dur = u32::from_be_bytes(mp4[i + 24..i + 28].try_into().unwrap());
-                if timescale == 48_000 {
-                    assert_eq!(dur, 4 * 1024, "audio track duration");
-                    traks += 1;
+        fn collect_mdhd(data: &[u8], out: &mut Vec<(u32, u32)>) {
+            let mut i = 0usize;
+            while i + 8 <= data.len() {
+                let size = u32::from_be_bytes(data[i..i + 4].try_into().unwrap()) as usize;
+                if size < 8 || i + size > data.len() {
+                    break;
                 }
+                let tag = &data[i + 4..i + 8];
+                if tag == b"mdhd" && size >= 28 {
+                    let timescale = u32::from_be_bytes(data[i + 20..i + 24].try_into().unwrap());
+                    let dur = u32::from_be_bytes(data[i + 24..i + 28].try_into().unwrap());
+                    out.push((timescale, dur));
+                } else if matches!(tag, b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl") {
+                    collect_mdhd(&data[i + 8..i + size], out);
+                }
+                i += size;
             }
-            i += if size >= 8 { size } else { 1 };
         }
-        assert_eq!(traks, 2);
+        let mut mdhd = Vec::new();
+        collect_mdhd(&mp4, &mut mdhd);
+        let audio: Vec<(u32, u32)> = mdhd.into_iter().filter(|(ts, _)| *ts == 48_000).collect();
+        assert_eq!(audio.len(), 2);
+        assert!(audio.iter().all(|(_, dur)| *dur == 4 * 1024), "audio track duration");
     }
 
     #[test]

@@ -896,12 +896,11 @@ mod tests {
     fn timestamp_gap_does_not_break_clip_selection() {
         // Encoder gap of 20 s between 5 s and 25 s, then 5 s more material.
         let mut ring = SampleRing::new(40 * 10_000_000);
-        for pts in [0i64, 1_000_000_000, 2_000_000_000, 3_000_000_000, 4_000_000_000, 5_000_000_000]
-        {
+        for pts in [0i64, 10_000_000, 20_000_000, 30_000_000, 40_000_000, 50_000_000] {
             ring.push(frame(pts, true, 4));
         }
         for sec in 25..=30i64 {
-            ring.push(frame(sec * 1_000_000_000, true, 4));
+            ring.push(frame(sec * 10_000_000, true, 4));
         }
         let (samples, range) = ring.samples_for_clip(30 * 10_000_000).unwrap();
         assert!(samples[0].keyframe);
@@ -918,7 +917,8 @@ mod tests {
         let mut ring = SampleRing::new(10 * 10_000_000);
         ring.set_max_bytes(Some(4096));
         for i in 0..200i64 {
-            ring.push(frame(i * 1_000_000, i % 10 == 0, 512));
+            // Keyframes every 4 ms so the retained 8 ms still hold one.
+            ring.push(frame(i * 1_000_000, i % 4 == 0, 512));
             assert!(ring.bytes() <= 4096, "payload limit exceeded");
             assert!(ring.arena_capacity() <= 4096, "arena grew beyond the limit");
         }

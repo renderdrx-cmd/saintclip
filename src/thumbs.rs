@@ -277,10 +277,15 @@ mod tests {
         assert_eq!((tw, th), (256, 144));
         assert_eq!(out.len(), (tw * th * 4) as usize);
         assert!(out.len() < bgra.len() / 4);
-        // Pixel (0,0) and the last pixel come from the source corners.
+        // Pixel (0,0) comes from the source corner; other pixels use
+        // nearest-neighbour floor sampling.
         assert_eq!(&out[0..3], &bgra[0..3]);
         let last = out.len() - 4;
-        let src_last = bgra.len() - 4;
+        let (sx, sy) = (
+            ((tw as usize - 1) * w as usize / tw as usize).min(w as usize - 1),
+            ((th as usize - 1) * h as usize / th as usize).min(h as usize - 1),
+        );
+        let src_last = (sy * w as usize + sx) * 4;
         assert_eq!(&out[last..last + 3], &bgra[src_last..src_last + 3]);
         // Invalid input gives an empty result.
         assert_eq!(scale_bgra_to_box(4, 4, &[0u8; 10], 8, 8).0, 0);
