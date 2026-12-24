@@ -2500,11 +2500,6 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
             if let Some(note) = &dir_note {
                 saved_msg.push_str(&format!(", {note}"));
             }
-            if mic_silent {
-                saved_msg.push_str(
-                    " Microphone track is silent (no microphone sound was recorded).",
-                );
-            }
             set_status(status, |s| {
                 s.last_clip = Some(path.clone());
                 s.clip_count = s.clip_count.saturating_add(1);
@@ -2771,7 +2766,7 @@ fn handle_save(
             audio_seconds,
             audio_measure,
             partial_audio,
-            mic_silent,
+            _,
             dir_note,
             keyframe_late,
         ))) => {
@@ -2891,13 +2886,6 @@ fn handle_save(
                 s.last_game = game_at_save;
                 s.last_session_id = None;
                 let base = clip_length_message(seconds, requested_secs, short_reason);
-                let base = if mic_silent {
-                    format!(
-                        "{base}. Microphone track is silent (no microphone sound was recorded)."
-                    )
-                } else {
-                    base
-                };
                 s.message = match &dir_note {
                     Some(note) => format!("{base}, {note}"),
                     None => base,
