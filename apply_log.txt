@@ -1,6 +1,8 @@
 Traceback (most recent call last):
-  File "/home/runner/work/saintclip/saintclip/apply_ui.py", line 15, in <module>
-    data = gzip.decompress(raw)
-  File "/usr/lib/python3.14/gzip.py", line 659, in decompress
-    raise BadGzipFile("CRC check failed")
-gzip.BadGzipFile: CRC check failed
+  File "/home/runner/work/saintclip/saintclip/apply_ui.py", line 14, in <module>
+    subprocess.run(['git', 'apply', '--whitespace=nowarn', '-'], input=data, check=True)
+    ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.14/subprocess.py", line 578, in run
+    raise CalledProcessError(retcode, process.args,
+                             output=stdout, stderr=stderr)
+subprocess.CalledProcessError: Command '['git', 'apply', '--whitespace=nowarn', '-']' returned non-zero exit status 1.
