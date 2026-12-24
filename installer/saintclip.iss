@@ -6,7 +6,7 @@
 ; are never touched by the installer or the uninstaller.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.1"
+  #define AppVersion "0.1.2"
 #endif
 
 #define AppName "saintclip"

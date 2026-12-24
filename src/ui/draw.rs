@@ -445,10 +445,11 @@ impl Renderer {
                 .map(|t| t.attempts.saturating_add(1))
                 .unwrap_or(1);
             let loaded = self.load_thumbnail(&source).or_else(|| {
-                if source == clip.path {
+                if is_photo {
                     None
                 } else {
-                    // Legacy clip without cached thumb: ask the shell once.
+                    // Video without a cached thumbnail (external, trimmed or
+                    // older clip): ask the Windows shell while visible.
                     self.load_shell_thumbnail(&clip.path)
                 }
             });

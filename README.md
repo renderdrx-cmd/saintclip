@@ -3,7 +3,7 @@
 Lightweight clipping software for Windows: a Medal-style layout for weak PCs.
 A single EXE. No Electron and no webview.
 
-**Status:** v0.1.1.
+**Status:** v0.1.2.
 
 **Network and privacy:** saintclip does not upload anything and needs no account.
 It has no cloud storage and no telemetry. The only network requests are the
@@ -18,6 +18,48 @@ Windows and is cross-checked on Linux with `cargo-xwin` for
 `x86_64-pc-windows-msvc`. The Windows runtime (Direct2D UI, WGC, encoders, audio,
 tray, hotkeys, toast, player, thumbnails) must be tested on the target PC - see
 the checklist below.
+
+## Screenshots
+
+![Library in dark theme](docs/screenshots/library_dark.png)
+
+Library in dark theme.
+
+![Library in light theme with a saved-clip toast](docs/screenshots/library_light.png)
+
+Library in light theme with a saved-clip toast.
+
+![Library at 150 % DPI scale](docs/screenshots/library_dpi150_dark.png)
+
+Library at 150 % DPI scale.
+
+![Player in light theme](docs/screenshots/player_light.png)
+
+Player in light theme.
+
+![Clip editor](docs/screenshots/editor_light.png)
+
+Clip editor.
+
+![Photo view](docs/screenshots/photo_dark.png)
+
+Photo view with the arrow buttons.
+
+![Recording Audio settings in dark theme](docs/screenshots/settings_audio_dark.png)
+
+Recording Audio settings in dark theme.
+
+![Recording Audio settings in light theme](docs/screenshots/settings_audio_light.png)
+
+Recording Audio settings in light theme.
+
+![Delete confirmation dialog in dark theme](docs/screenshots/dialog_delete_dark.png)
+
+Delete confirmation dialog in dark theme.
+
+![Delete confirmation dialog in light theme](docs/screenshots/dialog_delete_light.png)
+
+Delete confirmation dialog in light theme.
 
 ## Features
 
@@ -75,7 +117,7 @@ Segoe UI.
 - Standard window: maximize button in the title bar, double-click on the title
   bar maximizes, resizable from every edge.
 - **F11** toggles fullscreen; **Esc** leaves fullscreen.
-- Minimum client size is 1080 x 640 logical pixels; the layout is clean at
+- Minimum client size is 1024 x 560 logical pixels; the layout is clean at
   1280 x 720, 1920 x 1080 and maximized, including the player and editor.
 - Closing the window hides it to the tray. Quit from the tray menu.
 - Tray menu: **Save clip (hotkey)**, **Show window**, **Open clips folder**,
@@ -94,9 +136,9 @@ Segoe UI.
   named album with its clip count, and **+ New album**. Scroll the list with the
   mouse wheel. An album is only a collection: clips can be in several albums and
   no file is copied.
-- Bottom: storage display (`Clips: ...`, `Drive: ...`), app version (`v0.1.1`)
-  and the gear (**Settings**).
-- Shift+click on the logo or a click on `v0.1.1` opens Settings -> **Updates**.
+- Bottom: storage display (`Storage: <used> · <free drive space>`), app
+  version (`v0.1.2`) and the gear (**Settings**).
+- Shift+click on the logo or a click on `v0.1.2` opens Settings -> **Updates**.
 
 ### Recorder panel (top)
 
@@ -138,8 +180,10 @@ Segoe UI.
   the selection, the menu key opens the card menu.
 - Card menu (three-dot button or right click): **Open**, **Edit** (videos, one
   part), **Open folder**, **Copy path**, **Rename**, **Add to album**, **Remove
-  from album** (inside an album view), **Edit tags…**, **Delete**. Sessions show
-  **Edit** disabled with the note that trim is not available for sessions.
+  from album** (inside an album view), **Edit tags…**, **Delete**. **Delete**
+  opens a confirmation dialog with **Cancel** and **Delete**; Esc cancels.
+  Sessions show **Edit** disabled with the note that trim is not available for
+  sessions.
 - Import supports `mp4`, `mkv`, `mov`, `webm`, `avi`, `m4v`. Other files are
   skipped with a warning in the log and counted as skipped. Folders are read
   recursively. Files are copied into the capture/library folder
@@ -158,7 +202,8 @@ Segoe UI.
   missing or broken `library.json` logs a WARN and starts with an empty library.
 - Previews: one small JPEG per saved video clip is written once from a captured
   frame into `%APPDATA%\saintclip\thumbs`. Screenshots use the PNG itself. Other
-  videos use the Windows shell thumbnail while visible.
+  videos (external, trimmed or older clips without a cached thumbnail) use the
+  Windows shell thumbnail while visible.
 
 ### Player
 
@@ -525,7 +570,7 @@ Build the installer (builds `saintclip.exe` in release mode first, version from
 powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 ```
 
-Result: `dist\saintclip-0.1.1-setup.exe`. With `-SkipBuild` the existing
+Result: `dist\saintclip-0.1.2-setup.exe`. With `-SkipBuild` the existing
 `target\release\saintclip.exe` is packaged.
 
 - **Location:** per-user installation without admin rights into
@@ -754,6 +799,7 @@ Not executed (Windows runtime): Direct2D drawing, theme switch, mouse/keyboard h
 - [ ] Long recording: F12 start/stop, file `saintclip_long_...mp4`, bookmarks in `<Name>.bookmarks.txt`; per-game Session mode groups parts into one `Session · N parts` card.
 - [ ] Custom game settings: add from .exe file, modes Clips / Session / Off, quality, remove entry; verify status and recording when the game starts and ends.
 - [ ] Library: Favorites, albums (create, rename, delete; clips stay), tags (edit, suggestions, filters, AND), search, filters, sort, three-dot and right-click menu, multi-select (checkbox, Ctrl+click, Ctrl+A, selection bar, keyboard), copy path, rename keeps extension and moves metadata, delete uses recycle bin.
+- [ ] Delete confirmation: Delete in the card menu or selection bar opens the dialog with Cancel and Delete; Esc cancels; the file is only deleted after Delete.
 - [ ] Import: Import clips (multiple files), drag & drop files/folders (recursive), skipped files reported, conflict names `name (2).mp4`, duplicates skipped, progress with Cancel, thumbnails appear one after another; inside an album view imports land in that album.
 - [ ] Medal import: `Import from Medal` reads `%USERPROFILE%\Videos\Medal` recursively, folder/file game names become lowercase tags, missing Medal folder shows a clear message.
 - [ ] Library folders: watched folders add/remove (files stay), "Save clips to:" target and fallback message; files missing from disk disappear from the library on rescan; corrupt/missing `library.json` logs WARN and starts empty.
@@ -769,14 +815,16 @@ Not executed (Windows runtime): Direct2D drawing, theme switch, mouse/keyboard h
 - [ ] Idle RAM/CPU/GPU usage with default settings, during a 120 s / 1024 MB buffer and during a long recording.
 - [ ] Exe icon in Explorer (native Windows build with `rc.exe` only).
 
-## Known limits (v0.1.1)
+## Known limits (v0.1.2)
 
 - No window/screen picker, only whole monitors; a monitor resolution change at runtime is not detected automatically (the video pipeline restarts on a settings change, auto-tune or game scene change).
 - saintclip uploads nothing and needs no account. The only network requests are the update check against the GitHub Releases API and the installer download from GitHub Releases (`renderdrx-cmd/saintclip`); no other server is contacted. Discord Rich Presence uses the local Discord pipe only.
 - Hardware encoders run via Media Foundation; if a vendor MFT rejects input or fails, the next hardware encoder or the software fallback is used (check the log).
-- Imported videos without a cached thumbnail use the Windows shell thumbnail; without a codec/provider the card shows a "No preview" placeholder.
+- Imported, trimmed and older videos without a cached thumbnail use the Windows
+  shell thumbnail while the card is visible; without a codec/provider the card
+  shows a "No preview" placeholder.
 - Game detection is a heuristic (known process names or a fullscreen window of another process); borderless windowed games are recognized by process name.
 - Per-app volume uses Windows process loopback (Windows 10 2004 or newer) and starts one capture thread per active audio app only when app values are set.
 - A long recording keeps its encoded packets in RAM until it stops; the file is written when it stops.
 - Voice clipping needs a Windows speech language pack (English preferred, then German) and fixed command phrases only; no free dictation. It pauses while the player/editor is open and during a long recording.
-- Editor trim is not available for multi-part sessions or photo cards. Re-encode uses the hardware encoder with software fallback; no code signing, so Windows SmartScreen may warn on first start.
+- Editor trim is not available for multi-part sessions or photo cards. Re-encode uses the hardware encoder with software fallback.

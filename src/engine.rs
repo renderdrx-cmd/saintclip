@@ -276,6 +276,15 @@ fn set_status(status: &SharedStatus, f: impl FnOnce(&mut Status)) {
     }
 }
 
+/// Recording hint in the recorder panel, for example
+/// `Recording. F9 saves the last 30 s.`
+fn recording_hint(hotkey: &str, clip: u32) -> String {
+    format!(
+        "Recording. {} saves the last {clip} s.",
+        crate::config::hotkey_label(hotkey)
+    )
+}
+
 fn engine_thread_main(
     config: Config,
     status: SharedStatus,
@@ -1551,8 +1560,7 @@ fn run_engine(
                     continue;
                 }
                 let fps = fps.max(1);
-                let hotkey = config.hotkey.clone();
-                let clip = config.clip_seconds;
+                let hint = recording_hint(&config.hotkey, config.clip_seconds);
                 set_status(status, |s| {
                     s.capture =
                         format!("{source_width}x{source_height} -> {width}x{height} @ max. {fps} fps");
@@ -1560,10 +1568,9 @@ fn run_engine(
                         s.state = "Recording".to_string();
                         s.error = None;
                     }
-                    let base = format!("Recording. {hotkey} saves the last {clip} s.");
                     s.message = match &s.video_note {
-                        Some(note) => format!("{note} {base}"),
-                        None => base,
+                        Some(note) => format!("{note} {hint}"),
+                        None => hint,
                     };
                 });
             }
@@ -1983,7 +1990,18 @@ fn run_engine(
                         finalize_long(l, &config, status);
                     }
                 }
+                let old_hint = recording_hint(&config.hotkey, config.clip_seconds);
                 config = new;
+                // Keep the recorder hint correct when the clip length or the
+                // main hotkey changes live (no capture restart in that case).
+                let new_hint = recording_hint(&config.hotkey, config.clip_seconds);
+                if new_hint != old_hint {
+                    set_status(status, |s| {
+                        if let Some(prefix) = s.message.strip_suffix(&old_hint) {
+                            s.message = format!("{prefix}{new_hint}");
+                        }
+                    });
+                }
                 volumes.set(
                     config.effective_system_volume(),
                     config.effective_microphone_volume(),
