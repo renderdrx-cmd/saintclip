@@ -1,6 +1,4 @@
 import base64, gzip, os, re, subprocess, traceback
-if os.path.exists('apply_log.txt'):
-    raise SystemExit(0)
 def commit_push():
     subprocess.run(['git', '-c', 'user.name=renderdrx-cmd', '-c', 'user.email=renderdrx@gmail.com', 'commit', '-m', 'apply ui polish result'], check=True)
     subprocess.run(['git', 'push', 'origin', 'HEAD:fix/ui-polish'], check=True)
