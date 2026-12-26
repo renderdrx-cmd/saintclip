@@ -1317,7 +1317,10 @@ mod encode_worker {
     }
 
     fn prepare_audio(req: &SaveRequest, speed: f64) -> Result<Vec<PreparedAudio>> {
-        let pcms = unsafe { crate::player::audio::load_all_audio(&req.source) };
+        // Only the range used by the export is decoded, not the whole track.
+        let pcms = unsafe {
+            crate::player::audio::load_audio_range(&req.source, req.in_secs, req.out_secs)
+        };
         let mut out: Vec<PreparedAudio> = Vec::new();
         for pcm in pcms {
             let channels = pcm.channels.max(1) as usize;
@@ -1334,14 +1337,10 @@ mod encode_worker {
                     stereo.extend_from_slice(s);
                 }
             }
-            let total_frames = stereo.len() / 4;
-            let start_f = ((req.in_secs.max(0.0) * rate as f64) as usize).min(total_frames);
-            let end_f = ((req.out_secs.max(0.0) * rate as f64) as usize).min(total_frames);
-            if end_f <= start_f || rate != 48_000 {
+            if stereo.len() < 4 || rate != 48_000 {
                 continue;
             }
-            let cut = &stereo[start_f * 4..end_f * 4];
-            let stretched = stretch_pcm(cut, speed);
+            let stretched = stretch_pcm(&stereo, speed);
             if stretched.is_empty() {
                 continue;
             }
