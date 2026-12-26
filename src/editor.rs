@@ -1324,7 +1324,7 @@ mod encode_worker {
             let rate = pcm.sample_rate.max(1) as usize;
             let mut stereo: Vec<u8> = Vec::new();
             if channels == 2 {
-                stereo = pcm.bytes;
+                stereo = pcm.bytes.to_vec();
             } else {
                 let frames = pcm.bytes.len() / 2;
                 stereo.reserve(frames * 4);
@@ -1460,6 +1460,7 @@ mod encode_worker {
             duration: frame_dur,
             sample,
             black: false,
+            buffer_id: 0,
         };
         raw_out.clear();
         enc.encode_frame(raw, raw_out)?;

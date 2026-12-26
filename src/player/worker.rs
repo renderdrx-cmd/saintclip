@@ -32,11 +32,14 @@ pub(crate) struct Worker {
     pub(crate) vh: u32,
     pub(crate) notify: HWND,
     pub(crate) shared: Arc<Mutex<Shared>>,
+    /// Audio output. Declared BEFORE the PCM buffers so it is dropped first:
+    /// its prepared headers point into the PCM bytes. WaveOut also holds an
+    /// Arc to the bytes, so the data survives until the device is closed.
+    pub(crate) wave: Option<WaveOut>,
     /// All decoded audio tracks in file order (0 = game sound, 1 = mic).
     pub(crate) pcms: Vec<PcmInfo>,
     /// Active audio track index.
     pub(crate) audio_track: usize,
-    pub(crate) wave: Option<WaveOut>,
     /// Total duration of all parts in seconds.
     pub(crate) duration: f64,
     pub(crate) playing: bool,

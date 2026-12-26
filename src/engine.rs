@@ -2507,33 +2507,86 @@ fn spool_write_error(e: &std::io::Error) -> String {
     }
 }
 
+/// Name a long recording spool file gets: `saintclip_long_spool_<pid>_<millis>_<n>.tmp`.
+/// Only files with exactly this pattern are ever touched by the cleanup.
+fn is_long_spool_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("saintclip_long_spool_") else {
+        return false;
+    };
+    let Some(stem) = rest.strip_suffix(".tmp") else {
+        return false;
+    };
+    let parts: Vec<&str> = stem.split('_').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Removes spool files left behind by a crashed or killed run (temp folder).
+/// Each file is logged with its size and age before it is deleted. Files of
+/// other programs are never touched; spool files of this very process are
+/// skipped (they could belong to a running recording).
 fn cleanup_stale_spools() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
         return;
     };
     let mut removed = 0usize;
+    let mut removed_bytes = 0u64;
     for e in entries.flatten() {
         let name = e.file_name();
         let name = name.to_string_lossy();
-        if let Some(rest) = name.strip_prefix("saintclip_long_spool_") {
-            if !name.ends_with(".tmp") {
-                continue;
-            }
-            // Never touch a spool of this very process (it could be live).
-            let pid: u32 = rest.split('_').next().unwrap_or("").parse().unwrap_or(0);
-            if pid == std::process::id() {
-                continue;
-            }
-            if std::fs::remove_file(e.path()).is_ok() {
+        if !is_long_spool_name(&name) {
+            continue;
+        }
+        let rest = &name["saintclip_long_spool_".len()..];
+        let pid: u32 = rest.split('_').next().unwrap_or("").parse().unwrap_or(0);
+        if pid == std::process::id() {
+            continue;
+        }
+        let path = e.path();
+        let meta = std::fs::metadata(&path);
+        let size_mb = meta
+            .as_ref()
+            .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+            .unwrap_or(0.0);
+        let age_secs = meta
+            .as_ref()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let age = if age_secs >= 3600 {
+            format!("{} h {} min", age_secs / 3600, (age_secs % 3600) / 60)
+        } else if age_secs >= 60 {
+            format!("{} min {} s", age_secs / 60, age_secs % 60)
+        } else {
+            format!("{age_secs} s")
+        };
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
                 removed += 1;
+                removed_bytes += meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                log::info(&format!(
+                    "Stale long recording spool removed: {} ({:.1} MB, age {age}, left behind by a hard stop of pid {pid})",
+                    path.display(),
+                    size_mb
+                ));
             }
+            Err(err) => log::warn(&format!(
+                "Stale long recording spool could not be removed: {} ({err})",
+                path.display()
+            )),
         }
     }
     if removed > 0 {
         log::info(&format!(
-            "Removed {removed} stale long recording spool file(s) from the temp folder"
+            "Removed {removed} stale long recording spool file(s) ({:.1} MB) from the temp folder",
+            removed_bytes as f64 / (1024.0 * 1024.0)
         ));
+    } else {
+        log::info("No stale long recording spool files in the temp folder");
     }
 }
 
@@ -3652,16 +3705,36 @@ mod tests {
     fn cleanup_stale_spools_removes_old_files_only() {
         let dir = std::env::temp_dir();
         let stale = dir.join(format!(
-            "saintclip_long_spool_4294967290_{}.tmp",
+            "saintclip_long_spool_4294967290_{}_0.tmp",
             std::process::id()
         ));
         let keep = dir.join(format!("other_test_{}.tmp", std::process::id()));
+        // Foreign-looking names must stay too: wrong prefix, wrong suffix,
+        // non-numeric parts, too many parts.
+        let keep2 = dir.join(format!("sc33_{}.tmp", std::process::id()));
+        let keep3 = dir.join("saintclip_long_spool_abc_1_0.tmp");
+        let keep4 = dir.join("saintclip_long_spool_4294967290_1_0.dat");
         std::fs::write(&stale, b"x").unwrap();
-        std::fs::write(&keep, b"x").unwrap();
+        for k in [&keep, &keep2, &keep3, &keep4] {
+            std::fs::write(k, b"x").unwrap();
+        }
         cleanup_stale_spools();
         assert!(!stale.exists(), "stale spool must be removed");
-        assert!(keep.exists(), "unrelated temp file must stay");
-        let _ = std::fs::remove_file(&keep);
+        for k in [&keep, &keep2, &keep3, &keep4] {
+            assert!(k.exists(), "unrelated temp file must stay: {}", k.display());
+            let _ = std::fs::remove_file(k);
+        }
+    }
+
+    #[test]
+    fn long_spool_name_pattern_is_strict() {
+        assert!(is_long_spool_name("saintclip_long_spool_1234_1798256788526_0.tmp"));
+        assert!(!is_long_spool_name("saintclip_long_spool_1234_0.tmp"));
+        assert!(!is_long_spool_name("saintclip_long_spool_1234_x_0.tmp"));
+        assert!(!is_long_spool_name("saintclip_long_spool_1234_0_0_0.tmp"));
+        assert!(!is_long_spool_name("sc32_perf.ps1"));
+        assert!(!is_long_spool_name("saintclip_long_spool_1234__0.tmp"));
+        assert!(!is_long_spool_name("other_long_spool_1234_0_0.tmp"));
     }
 
     #[test]

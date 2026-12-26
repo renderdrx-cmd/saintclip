@@ -3,12 +3,21 @@
 use super::audio::PcmInfo;
 use super::prelude::*;
 
+/// WAVERR_STILLPLAYING: the buffer is still queued in the audio device.
+const WAVERR_STILLPLAYING: u32 = 33;
+/// WHDR_PREPARED flag in WAVEHDR.dwFlags.
+const WHDR_PREPARED: u32 = 0x2;
+
 pub(super) struct WaveOut {
     handle: HWAVEOUT,
     headers: Vec<Box<WAVEHDR>>,
     chunk_bytes: usize,
     channels: u16,
     sample_rate: u32,
+    /// Owns the PCM bytes the prepared headers point into. Kept alive until
+    /// after waveOutReset/unprepare/close, so the audio driver thread never
+    /// reads freed memory during teardown.
+    _pcm: Arc<[u8]>,
 }
 
 impl WaveOut {
@@ -67,7 +76,40 @@ impl WaveOut {
             chunk_bytes: chunk,
             channels: pcm.channels,
             sample_rate: pcm.sample_rate,
+            _pcm: pcm.bytes.clone(),
         })
+    }
+
+    /// Stops the device, waits until every buffer is returned, unprepared and
+    /// only then closes the handle. The PCM bytes stay alive (`_pcm`) until
+    /// this whole sequence is done.
+    unsafe fn release(&mut self) {
+        for attempt in 0..40 {
+            let _ = waveOutReset(self.handle);
+            let mut busy = 0usize;
+            for h in self.headers.iter_mut() {
+                if h.dwFlags & WHDR_PREPARED == 0 {
+                    continue;
+                }
+                let r = waveOutUnprepareHeader(self.handle, &mut **h, size_of::<WAVEHDR>() as u32);
+                if r == WAVERR_STILLPLAYING {
+                    busy += 1;
+                }
+            }
+            if busy == 0 {
+                break;
+            }
+            if attempt == 39 {
+                log::warn(&format!(
+                    "Player: {busy} audio buffer(s) were still in the audio device when the player closed."
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let r = waveOutClose(self.handle);
+        if r != 0 {
+            log::warn(&format!("Player: waveOutClose failed (code {r})."));
+        }
     }
 
     /// Setzt die Wiedergabe an `pos_secs` zurueck und reiht alle restlichen
@@ -115,11 +157,7 @@ impl WaveOut {
 impl Drop for WaveOut {
     fn drop(&mut self) {
         unsafe {
-            let _ = waveOutReset(self.handle);
-            for h in self.headers.iter_mut() {
-                let _ = waveOutUnprepareHeader(self.handle, &mut **h, size_of::<WAVEHDR>() as u32);
-            }
-            let _ = waveOutClose(self.handle);
+            self.release();
         }
     }
 }

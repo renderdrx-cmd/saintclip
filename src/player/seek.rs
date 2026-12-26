@@ -110,7 +110,7 @@ impl Worker {
                     .pcms
                     .get(track)
                     .filter(|p| p.has_signal)
-                    .map(|p| p.bytes.as_slice());
+                    .map(|p| &p.bytes[..]);
                 if let (Some(w), Some(bytes)) = (self.wave.as_mut(), bytes) {
                     unsafe { w.play_from(bytes, 0.0) };
                 }
@@ -206,7 +206,7 @@ impl Worker {
             .pcms
             .get(track)
             .filter(|p| p.has_signal)
-            .map(|p| p.bytes.as_slice());
+            .map(|p| &p.bytes[..]);
         if let Some(w) = self.wave.as_mut() {
             unsafe {
                 if want_play && !self.muted {
@@ -281,7 +281,7 @@ impl Worker {
         self.wave = wave;
         if was_playing && !self.muted {
             let local = (pos_now - self.session_offset).max(0.0);
-            let bytes = self.pcms.get(track).filter(|p| p.has_signal).map(|p| p.bytes.as_slice());
+            let bytes = self.pcms.get(track).filter(|p| p.has_signal).map(|p| &p.bytes[..]);
             if let (Some(w), Some(bytes)) = (self.wave.as_mut(), bytes) {
                 unsafe { w.play_from(bytes, local) };
             }

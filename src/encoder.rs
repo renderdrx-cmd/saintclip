@@ -45,6 +45,10 @@ pub struct RawVideoFrame {
     pub sample: VideoSample,
     /// True when the captured frame is black/empty (no picture).
     pub black: bool,
+    /// Identity of the picture buffer. A repeated frame reuses the last buffer
+    /// object, so an equal value means identical picture content. A freshly
+    /// captured picture always gets a new buffer and a new value.
+    pub buffer_id: usize,
 }
 
 /// Audio track index in a clip: 0 = PC/game sound (or the mixed track),
@@ -1031,8 +1035,17 @@ pub struct VideoFlow {
     /// Frames taken from the channel by the encoder thread.
     received: AtomicU64,
     /// Frames rejected because they arrived closer than 0.9 frame duration
-    /// to the previous accepted frame (catch-up frames of the 60 fps timer).
+    /// to the previous accepted frame AND carry the same picture buffer
+    /// (a duplicate repeat of the frame already accepted).
     gap_dropped: AtomicU64,
+    /// Frames closer than 0.9 frame duration that carry a NEW picture (new
+    /// capture buffer). They are kept, so no real frame is lost.
+    subframe_kept: AtomicU64,
+    /// Spacing (to the last accepted frame) of every frame closer than
+    /// 0.9 frame duration: under 1 ms, 1-5 ms, 5 ms up to the 0.9 limit.
+    gap_lt_1ms: AtomicU64,
+    gap_1_5ms: AtomicU64,
+    gap_5_15ms: AtomicU64,
     /// Frames rejected because the encoder input queue was full.
     queue_dropped: AtomicU64,
     /// Encoder packets dropped because no SPS/PPS (sequence header) existed yet.
@@ -1052,6 +1065,10 @@ struct FlowCounts {
     sent: u64,
     received: u64,
     gap: u64,
+    subframe: u64,
+    gap_lt_1ms: u64,
+    gap_1_5ms: u64,
+    gap_5_15ms: u64,
     queue: u64,
     no_config: u64,
     emitted: u64,
@@ -1068,6 +1085,10 @@ impl VideoFlow {
             sent: self.sent.load(Ordering::Relaxed),
             received: self.received.load(Ordering::Relaxed),
             gap: self.gap_dropped.load(Ordering::Relaxed),
+            subframe: self.subframe_kept.load(Ordering::Relaxed),
+            gap_lt_1ms: self.gap_lt_1ms.load(Ordering::Relaxed),
+            gap_1_5ms: self.gap_1_5ms.load(Ordering::Relaxed),
+            gap_5_15ms: self.gap_5_15ms.load(Ordering::Relaxed),
             queue: self.queue_dropped.load(Ordering::Relaxed),
             no_config: self.no_config_dropped.load(Ordering::Relaxed),
             emitted: self.emitted.load(Ordering::Relaxed),
@@ -1085,6 +1106,10 @@ impl VideoFlow {
             sent: cur.sent.saturating_sub(base.sent),
             received: cur.received.saturating_sub(base.received),
             gap: cur.gap.saturating_sub(base.gap),
+            subframe: cur.subframe.saturating_sub(base.subframe),
+            gap_lt_1ms: cur.gap_lt_1ms.saturating_sub(base.gap_lt_1ms),
+            gap_1_5ms: cur.gap_1_5ms.saturating_sub(base.gap_1_5ms),
+            gap_5_15ms: cur.gap_5_15ms.saturating_sub(base.gap_5_15ms),
             queue: cur.queue.saturating_sub(base.queue),
             no_config: cur.no_config.saturating_sub(base.no_config),
             emitted: cur.emitted.saturating_sub(base.emitted),
@@ -1095,9 +1120,10 @@ impl VideoFlow {
         let in_channel = d.sent.saturating_sub(d.received);
         let known = d.gap + d.queue + d.no_config + d.restart + in_flight + in_channel;
         let other = missing.saturating_sub(known);
+        let closer = d.gap + d.subframe;
         log::info(&format!(
-            "Video frames ({label}): {} sent by capture, {} taken by encoder, {} packets emitted; {} frames without a packet (encoder rejected {} closer than 0.9 frame, {} because the input queue was full, {} without SPS/PPS, {} dropped on an encoder restart, {} still in the encoder at stop, {} in the channel, {} other).",
-            d.sent, d.received, d.emitted, missing, d.gap, d.queue, d.no_config, d.restart, in_flight, in_channel, other
+            "Video frames ({label}): {} sent by capture, {} taken by encoder, {} packets emitted; {} frames without a packet ({} duplicate repeats dropped closer than 0.9 frame with the same picture buffer, {} because the input queue was full, {} without SPS/PPS, {} dropped on an encoder restart, {} still in the encoder at stop, {} in the channel, {} other). Closer than 0.9 frame: {} frames (spacing under 1 ms: {}, 1-5 ms: {}, 5 ms to limit: {}); of these {} carried a new picture and were kept.",
+            d.sent, d.received, d.emitted, missing, d.gap, d.queue, d.no_config, d.restart, in_flight, in_channel, other, closer, d.gap_lt_1ms, d.gap_1_5ms, d.gap_5_15ms, d.subframe
         ));
         *base = cur;
     }
@@ -1234,62 +1260,67 @@ fn video_worker_main(
     }
 
     let frame_min_gap = (enc.frame_duration * 9 / 10).max(1);
-    let mut last_accepted_pts: Option<i64> = None;
+    // (pts, picture buffer id) of the last accepted frame.
+    let last_accepted: std::cell::Cell<(Option<i64>, Option<usize>)> = std::cell::Cell::new((None, None));
     let mut pending: VecDeque<RawVideoFrame> = VecDeque::new();
     let mut outputs: Vec<RawEncodedVideo> = Vec::new();
     let mut consecutive_errors = 0u32;
     let mut warned_missing_config = false;
 
+    // One place that decides about a received frame: a frame closer than 0.9
+    // frame duration to the last accepted frame is dropped ONLY when it is a
+    // duplicate (same picture buffer, identical content). A new picture is
+    // kept even when the capture timer delivers it a little early. The spacing
+    // of every closer-than-limit frame is counted in a small histogram.
+    let accept_frame = |frame: RawVideoFrame, pending: &mut VecDeque<RawVideoFrame>| {
+        flow.received.fetch_add(1, Ordering::Relaxed);
+        if pending.len() >= 4 {
+            flow.queue_dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let (last_pts, last_buf) = last_accepted.get();
+        let gap = last_pts.map(|lp| frame.pts.saturating_sub(lp));
+        if let Some(g) = gap.filter(|g| *g < frame_min_gap) {
+            if g < 10_000 {
+                flow.gap_lt_1ms.fetch_add(1, Ordering::Relaxed);
+            } else if g < 50_000 {
+                flow.gap_1_5ms.fetch_add(1, Ordering::Relaxed);
+            } else {
+                flow.gap_5_15ms.fetch_add(1, Ordering::Relaxed);
+            }
+            if last_buf == Some(frame.buffer_id) {
+                // Same picture buffer as the last accepted frame: identical
+                // content, a duplicate. Safe to drop.
+                flow.gap_dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            // New picture delivered early: keep it instead of losing it.
+            flow.subframe_kept.fetch_add(1, Ordering::Relaxed);
+        }
+        last_accepted.set((Some(frame.pts), Some(frame.buffer_id)));
+        if let Some(w) = &webcam {
+            w.apply(&frame.sample.0, params.width, params.height);
+        }
+        if let Some(i) = &input_overlay {
+            i.apply(&frame.sample.0, params.width, params.height);
+        }
+        pending.push_back(frame);
+    };
+
     'outer: loop {
-        // --- Accept frames (throttled to target FPS, max. 8 in the queue) ---
+        // --- Accept frames (max. 4 in the queue) ---
         // 4 ms idle timeout: input frames wake the thread at once, the timeout
         // only polls late MFT output events. 2 ms woke the thread 500 times per
         // second even when nothing was pending.
         match rx.recv_timeout(Duration::from_millis(4)) {
-            Ok(frame) => {
-                flow.received.fetch_add(1, Ordering::Relaxed);
-                let accept = last_accepted_pts
-                    .map(|lp| frame.pts.saturating_sub(lp) >= frame_min_gap)
-                    .unwrap_or(true);
-                if accept && pending.len() < 4 {
-                    last_accepted_pts = Some(frame.pts);
-                    if let Some(w) = &webcam {
-                        w.apply(&frame.sample.0, params.width, params.height);
-                    }
-                    if let Some(i) = &input_overlay {
-                        i.apply(&frame.sample.0, params.width, params.height);
-                    }
-                    pending.push_back(frame);
-                } else if accept {
-                    flow.queue_dropped.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    flow.gap_dropped.fetch_add(1, Ordering::Relaxed);
-                }
-            }
+            Ok(frame) => accept_frame(frame, &mut pending),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break 'outer,
         }
         // Take more frames without waiting while there is space.
         while pending.len() < 4 {
             match rx.try_recv() {
-                Ok(frame) => {
-                    flow.received.fetch_add(1, Ordering::Relaxed);
-                    let accept = last_accepted_pts
-                        .map(|lp| frame.pts.saturating_sub(lp) >= frame_min_gap)
-                        .unwrap_or(true);
-                    if accept {
-                        last_accepted_pts = Some(frame.pts);
-                        if let Some(w) = &webcam {
-                            w.apply(&frame.sample.0, params.width, params.height);
-                        }
-                        if let Some(i) = &input_overlay {
-                            i.apply(&frame.sample.0, params.width, params.height);
-                        }
-                        pending.push_back(frame);
-                    } else {
-                        flow.gap_dropped.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
+                Ok(frame) => accept_frame(frame, &mut pending),
                 Err(_) => break,
             }
         }
@@ -1325,7 +1356,7 @@ fn video_worker_main(
             outputs.clear();
             pending.clear();
             enc.shutdown();
-            last_accepted_pts = None;
+            last_accepted.set((None, None));
 
             let mut reopened: Option<VideoEncoder> = None;
             while next_idx < candidates.len() {

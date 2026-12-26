@@ -145,11 +145,18 @@ pub(crate) fn capture_main(
         handle_shot(&shot, events, &last_buffer, out_w, out_h);
         handle_thumb(&shot, &last_buffer, out_w, out_h);
 
+        // Identity of the picture buffer: repeated frames reuse the last buffer
+        // object, a fresh capture always gets a new buffer.
+        let buffer_id = last_buffer
+            .as_ref()
+            .map(|b| b.as_raw() as usize)
+            .unwrap_or(0);
         match tx.try_send(RawVideoFrame {
             pts,
             duration,
             sample: VideoSample(sample),
             black: is_black,
+            buffer_id,
         }) {
             Ok(()) => {
                 flow.count_sent();

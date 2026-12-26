@@ -5,7 +5,9 @@ use super::prelude::*;
 use super::AUDIO_STREAM;
 
 pub(crate) struct PcmInfo {
-    pub(crate) bytes: Vec<u8>,
+    /// Shared so the audio output can keep the bytes alive until its device is
+    /// fully closed (and switching tracks/mute does not copy megabytes).
+    pub(crate) bytes: Arc<[u8]>,
     pub(crate) channels: u16,
     pub(crate) sample_rate: u32,
     /// Chunk-Groesse in Bytes (10tel-Sekunde, Vielfaches von BlockAlign).
@@ -148,7 +150,7 @@ unsafe fn load_audio_stream(path: &Path, stream: u32) -> Option<PcmInfo> {
     }
     let has_signal = peak as f32 / 32768.0 > 0.0005;
     Some(PcmInfo {
-        bytes,
+        bytes: Arc::from(bytes),
         channels: channels as u16,
         sample_rate,
         chunk_bytes,
