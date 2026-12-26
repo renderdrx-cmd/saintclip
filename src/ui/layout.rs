@@ -662,6 +662,12 @@ fn compute_main(app: &super::App, s: f32, w: f32, h: f32) -> MainLayout {
             entries.push(("Edit tags…", CtxAct::EditTags));
             entries.push(("Delete", CtxAct::Delete));
         }
+        // Long hint rows (e.g. "Trim is not available for sessions.") need a
+        // wider panel so the text is not cut off.
+        let has_note = entries
+            .iter()
+            .any(|(label, _)| label.chars().count() > 24);
+        let panel_w = if has_note { px(244.0, s) } else { panel_w };
         let panel_h = entries.len() as f32 * item_h + px(SPACE_2, s);
         let mx = m.x;
         let my = m.y;

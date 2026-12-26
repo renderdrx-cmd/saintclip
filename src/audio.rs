@@ -36,6 +36,7 @@ use windows::Win32::System::Variant::VT_BLOB;
 const OUT_RATE: u32 = 48_000;
 const BLOCK_FRAMES: usize = 1024;
 const SILENCE_FRAMES: usize = 480; // 10 ms
+const WAVE_FORMAT_PCM_TAG: u16 = 1;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
 
@@ -334,6 +335,46 @@ impl CaptureClient {
         })
     }
 
+    /// Process loopback clients are virtual devices: GetMixFormat is not
+    /// implemented there (E_NOTIMPL). Windows accepts a plain PCM format;
+    /// 48 kHz / stereo / 16 bit matches the rest of the audio pipeline.
+    fn from_process_client(client: IAudioClient) -> Result<Self> {
+        let mut fmt: WAVEFORMATEX = unsafe { std::mem::zeroed() };
+        fmt.wFormatTag = WAVE_FORMAT_PCM_TAG;
+        fmt.nChannels = 2;
+        fmt.nSamplesPerSec = OUT_RATE;
+        fmt.wBitsPerSample = 16;
+        fmt.nBlockAlign = 4;
+        fmt.nAvgBytesPerSec = OUT_RATE * 4;
+        fmt.cbSize = 0;
+        unsafe {
+            client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    5_000_000,
+                    0,
+                    &fmt,
+                    None,
+                )
+                .context("audio client could not be initialized (process loopback)")?;
+        }
+        let capture: IAudioCaptureClient = unsafe { client.GetService()? };
+        Ok(Self {
+            client,
+            capture,
+            format: SampleFormat {
+                channels: 2,
+                rate: OUT_RATE,
+                bits: 16,
+                bytes_per_sample: 2,
+                block_align: 4,
+                is_float: false,
+            },
+            name: String::new(),
+        })
+    }
+
     fn start(&self) -> Result<()> {
         unsafe { self.client.Start()? };
         Ok(())
@@ -574,7 +615,15 @@ unsafe extern "system" fn handler_qi(
         return HRESULT(-2147467261); // E_POINTER
     }
     let wanted = *iid;
-    if wanted == IUnknown::IID || wanted == IActivateAudioInterfaceCompletionHandler::IID {
+    // The handler is free-threaded (mutex + channel, atomics only). Report it
+    // as agile (IAgileObject) so the activation can complete on another
+    // apartment's thread; without this ActivateAudioInterfaceAsync fails for
+    // process loopback with 0x8000000E when called from an MTA thread.
+    const IID_AGILE_OBJECT: GUID = GUID::from_u128(0x94EA2B94_E9CC_49E0_C0FF_EE64CA8F5B90);
+    if wanted == IUnknown::IID
+        || wanted == IActivateAudioInterfaceCompletionHandler::IID
+        || wanted == IID_AGILE_OBJECT
+    {
         handler_addref(this);
         *out = this;
         HRESULT(0)
@@ -683,14 +732,14 @@ fn open_process_loopback(pid: u32) -> Result<CaptureClient> {
             &handler,
         );
         drop(handler);
-        let op = activation?;
+        let op = activation.context("ActivateAudioInterfaceAsync (process loopback)")?;
         let result = rx.recv_timeout(Duration::from_secs(3));
         drop(op);
         drop(pv);
         match result {
             Ok(Some(unk)) => {
                 let client: IAudioClient = unk.cast()?;
-                CaptureClient::from_client(client, true)
+                CaptureClient::from_process_client(client)
             }
             Ok(None) => bail!("process loopback activation failed (PID {pid})"),
             Err(_) => bail!("process loopback activation timed out (PID {pid})"),
@@ -772,7 +821,12 @@ fn get_available(client: &CaptureClient) -> Result<(Vec<u8>, u32)> {
     let mut total: u32 = 0;
     // At most one full buffer (500 ms) per call.
     for _ in 0..128 {
-        let padding = unsafe { client.client.GetCurrentPadding() }.unwrap_or(0);
+        // Process loopback clients do not implement GetCurrentPadding
+        // (E_NOTIMPL); the capture-side packet size is the portable count.
+        let padding = match unsafe { client.client.GetCurrentPadding() } {
+            Ok(p) => p,
+            Err(_) => unsafe { client.capture.GetNextPacketSize() }.unwrap_or(0),
+        };
         if padding == 0 || (buffer_size > 0 && total >= buffer_size) {
             break;
         }
