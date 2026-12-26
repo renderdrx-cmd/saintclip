@@ -873,6 +873,9 @@ fn run_engine(
     let mut last_game: Option<String> = None;
     let mut next_game_check = Instant::now() + Duration::from_secs(5);
     let mut avc: Option<AvcConfig> = None;
+    // SPS/PPS of the frames already in the ring while the encoder restarts
+    // for an overlay/cursor change (the ring is kept across that restart).
+    let mut kept_avc: Option<AvcConfig> = None;
     let mut fallback: Option<ClipFallback> = None;
     let mut pending_saves: VecDeque<(Option<u32>, Instant)> = VecDeque::new();
     let mut last_video_byte_pruned: u64 = 0;
@@ -1050,6 +1053,7 @@ fn run_engine(
                             audio_ring.clear();
                             audio_mic_ring.clear();
                             avc = None;
+                            kept_avc = None;
                             release_bridge(
                                 &mut fallback,
                                 BridgeRelease::Reset("capture paused"),
@@ -1093,6 +1097,7 @@ fn run_engine(
                             audio_ring.clear();
                             audio_mic_ring.clear();
                             avc = None;
+                            kept_avc = None;
                             release_bridge(
                                 &mut fallback,
                                 BridgeRelease::Reset("long recording started"),
@@ -1193,6 +1198,7 @@ fn run_engine(
                             audio_ring.clear();
                             audio_mic_ring.clear();
                             avc = None;
+                            kept_avc = None;
                             release_bridge(
                                 &mut fallback,
                                 BridgeRelease::Reset("capture restarted"),
@@ -1381,6 +1387,7 @@ fn run_engine(
                     continue;
                 }
                 if reset {
+                    kept_avc = None;
                     // Keep the old rings as a bridge, so a clip saved right
                     // after an encoder restart still has the full length.
                     let dims = video.as_ref().map(|v| (v.width, v.height, v.fps));
@@ -1394,6 +1401,14 @@ fn run_engine(
                         &mut fallback,
                     );
                 } else if let Some(new_cfg) = &cfg {
+                    if let Some(old_kept) = kept_avc.take() {
+                        if old_kept != *new_cfg {
+                            // The restarted encoder reports different SPS/PPS:
+                            // kept frames must not mix with the new stream.
+                            log::warn("Encoder reports different SPS/PPS after the restart; the kept ring is dropped");
+                            video_ring.clear();
+                        }
+                    }
                     if avc.as_ref().is_some_and(|old| old != new_cfg) {
                         // SPS/PPS changed: old packets must not mix with new
                         // video, but the old ring stays usable as a bridge.
@@ -1833,6 +1848,7 @@ fn run_engine(
                     audio_ring.clear();
                     audio_mic_ring.clear();
                     avc = None;
+                    kept_avc = None;
                     release_bridge(
                         &mut fallback,
                         BridgeRelease::Reset("recording paused by hotkey"),
@@ -1858,6 +1874,7 @@ fn run_engine(
                     audio_ring.clear();
                     audio_mic_ring.clear();
                     avc = None;
+                    kept_avc = None;
                     release_bridge(
                         &mut fallback,
                         BridgeRelease::Reset("recording resumed by hotkey"),
@@ -1965,6 +1982,16 @@ fn run_engine(
                 let mode_changed = new.game_mode != config.game_mode
                     || new.game_detection != config.game_detection
                     || new.custom_games != config.custom_games;
+                // Same encoder format, only the capture overlay or cursor
+                // changed: the encoder restarts with the same parameters, so
+                // the ring can keep its packets.
+                let format_same = new.monitor == config.monitor
+                    && new.resolution == config.resolution
+                    && new.aspect_ratio == config.aspect_ratio
+                    && new.fps == config.fps
+                    && new.encoder == config.encoder
+                    && new.quality == config.quality
+                    && new.bitrate_kbps == config.bitrate_kbps;
                 if video_changed
                     || audio_changed
                     || mode_changed
@@ -2016,7 +2043,18 @@ fn run_engine(
                     // and sound while the new encoder fills its own rings. The
                     // rings are moved, not copied: no extra buffer and no extra
                     // audio copy.
-                    if let Some(old_avc) = avc.take() {
+                    // Overlay or cursor only: keep the ring (and the audio
+                    // rings) across the 0.3 s encoder restart, so a clip
+                    // saved right after the toggle still has full length.
+                    // The restart gap becomes a short held frame in the
+                    // timeline. Only a new encoder format needs the bridge.
+                    let keep_ring = format_same && avc.is_some() && video.is_some();
+                    if keep_ring {
+                        kept_avc = avc.take();
+                        log::info(
+                            "Ring kept across the encoder restart (overlay/cursor change, same encoder format)",
+                        );
+                    } else if let Some(old_avc) = avc.take() {
                         if let Some((w, h, fps)) =
                             video.as_ref().map(|v| (v.width, v.height, v.fps))
                         {
@@ -2198,6 +2236,7 @@ fn run_engine(
                             audio_ring.clear();
                             audio_mic_ring.clear();
                             avc = None;
+                            kept_avc = None;
                             release_bridge(
                                 &mut fallback,
                                 BridgeRelease::Reset("capture resumed"),
