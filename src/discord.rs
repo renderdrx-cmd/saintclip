@@ -445,6 +445,17 @@ impl WorkerState {
                 Self::set_status(status, DiscordStatus::Connected);
             }
             Some((_, v)) if v.get("data").is_some_and(|d| !d.is_null()) => {
+                // Discord echoes the accepted activity (name/details/state).
+                // Log one line per sent activity so the log shows what the
+                // client accepted even when the profile does not show it.
+                if let Some(d) = v.get("data") {
+                    log::info(&format!(
+                        "Discord activity accepted: {} / {} / {}",
+                        d.get("name").and_then(Value::as_str).unwrap_or("-"),
+                        d.get("details").and_then(Value::as_str).unwrap_or("-"),
+                        d.get("state").and_then(Value::as_str).unwrap_or("-")
+                    ));
+                }
                 self.last_error = None;
                 Self::set_status(status, DiscordStatus::Connected);
             }
