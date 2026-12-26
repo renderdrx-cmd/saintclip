@@ -30,6 +30,10 @@ pub struct ClipInput<'a> {
     pub audio_channels: u16,
     /// One raw silent AAC frame for padding missing audio frames.
     pub silent_aac: Option<&'a [u8]>,
+    /// Emit the main audio track even when it has no samples yet (the audio
+    /// pipeline is online but has restarted just before the save). The track
+    /// is then built from silent AAC frames to the full video length.
+    pub force_audio_track: bool,
 }
 
 /// Duration of one AAC frame at 48 kHz / 1024 samples (100 ns units).
@@ -115,7 +119,7 @@ pub fn assemble_clip(input: &ClipInput<'_>) -> Result<Vec<u8>> {
         input.audio_bitrate_bps,
         video_duration,
         input.silent_aac,
-        separate,
+        separate || input.force_audio_track,
     ) {
         audios.push(track);
     }
@@ -231,6 +235,7 @@ mod tests {
             audio_bitrate_bps: 160_000,
             audio_channels: 2,
             silent_aac: None,
+            force_audio_track: false,
         })
         .unwrap();
         assert_eq!(&bytes[4..8], b"ftyp");
@@ -277,12 +282,85 @@ mod tests {
             audio_bitrate_bps: 160_000,
             audio_channels: 2,
             silent_aac: Some(&silent),
+            force_audio_track: false,
         })
         .unwrap();
         // Video track + two audio tracks, even when the microphone track had
         // no encoded samples at all (built as silence).
         assert_eq!(bytes.windows(4).filter(|w| *w == b"mp4a").count(), 2);
         assert_eq!(bytes.windows(4).filter(|w| *w == b"trak").count(), 3);
+    }
+
+    #[test]
+    fn short_audio_track_is_padded_to_full_video_length() {
+        // 30 frames at 30 fps = 1.0 s video; only 10 AAC frames (0.21 s) exist.
+        let video: Vec<EncodedSample> = (0..30)
+            .map(|i| s(i * 333_333, vec![0, 0, 0, 2, if i == 0 { 0x65 } else { 0x41 }, i as u8], i == 0))
+            .collect();
+        let audio: Vec<EncodedSample> = (0..10)
+            .map(|i| s(i * 213_333, vec![0x21, i as u8, 0x10], true))
+            .collect();
+        let silent = vec![0x21, 0x10, 0x04];
+        let bytes = assemble_clip(&ClipInput {
+            width: 320,
+            height: 180,
+            fps: 30,
+            sps: &[0x67, 0x42, 0x00, 0x1E],
+            pps: &[0x68, 0xCE, 0x3C, 0x80],
+            video_samples: &video,
+            audio_samples: Some(&audio),
+            audio_samples_mic: None,
+            audio_bitrate_bps: 160_000,
+            audio_channels: 2,
+            silent_aac: Some(&silent),
+            force_audio_track: false,
+        })
+        .unwrap();
+        let counts = stsz_counts(&bytes);
+        // Track 1 = video (30 frames), track 2 = audio: 10 real + silent pad
+        // frames up to ceil(1.0 * 48000 / 1024) = 47 samples.
+        assert_eq!(counts.len(), 2, "video + audio track");
+        assert_eq!(counts[0], 30);
+        assert_eq!(counts[1], 47);
+        // A completely empty track is built as silence when forced.
+        let forced = assemble_clip(&ClipInput {
+            width: 320,
+            height: 180,
+            fps: 30,
+            sps: &[0x67, 0x42, 0x00, 0x1E],
+            pps: &[0x68, 0xCE, 0x3C, 0x80],
+            video_samples: &video,
+            audio_samples: None,
+            audio_samples_mic: None,
+            audio_bitrate_bps: 160_000,
+            audio_channels: 2,
+            silent_aac: Some(&silent),
+            force_audio_track: true,
+        })
+        .unwrap();
+        assert_eq!(bytes.windows(4).filter(|w| *w == b"mp4a").count(), 1);
+        let counts2 = stsz_counts(&forced);
+        assert_eq!(counts2.len(), 2, "forced silent track must exist");
+        assert_eq!(counts2[1], 47);
+    }
+
+    fn stsz_counts(bytes: &[u8]) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i + 16 <= bytes.len() {
+            if &bytes[i..i + 4] == b"stsz" {
+                out.push(u32::from_be_bytes([
+                    bytes[i + 12],
+                    bytes[i + 13],
+                    bytes[i + 14],
+                    bytes[i + 15],
+                ]));
+                i += 4;
+            } else {
+                i += 1;
+            }
+        }
+        out
     }
 
     #[test]

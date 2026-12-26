@@ -1284,27 +1284,46 @@ fn microphone_thread(
     unsafe { CoUninitialize() };
 }
 
-/// Starts the process loopback thread for one app.
+/// True while the process behind one captured app is still the same program.
+fn app_process_alive(pid: u32, name_key: &str) -> bool {
+    process_exe_name(pid)
+        .map(|n| normalize_app_name(&n) == name_key)
+        .unwrap_or(false)
+}
+
+/// Starts the process loopback thread for one app. The returned flag stops
+/// this one app (process exited) without stopping the whole audio pipeline.
 fn spawn_app_loopback(
     name: String,
     pid: u32,
     tx: SyncSender<MixerInput>,
     stop: Arc<AtomicBool>,
-) -> Result<JoinHandle<()>> {
+) -> Result<(JoinHandle<()>, Arc<AtomicBool>)> {
     let mut client = open_process_loopback(pid)?;
     client.name = name.clone();
     let app_name = name.clone();
     let send_client = SendClient(client);
-    thread::Builder::new()
+    let app_stop = Arc::new(AtomicBool::new(false));
+    let app_stop_thread = app_stop.clone();
+    let handle = thread::Builder::new()
         .name(format!("saintclip-audio-app-{name}"))
         .spawn(move || {
             log::guard_worker(
                 "saintclip-audio-app",
                 |_| {},
-                || app_loopback_thread(app_name, send_client.into_inner(), tx, stop),
+                || {
+                    app_loopback_thread(
+                        app_name,
+                        send_client.into_inner(),
+                        tx,
+                        stop,
+                        app_stop_thread,
+                    )
+                },
             );
         })
-        .context("app audio thread could not be started")
+        .context("app audio thread could not be started")?;
+    Ok((handle, app_stop))
 }
 
 /// Process loopback thread for one app: reads only this app's sound.
@@ -1313,6 +1332,7 @@ fn app_loopback_thread(
     client: CaptureClient,
     tx: SyncSender<MixerInput>,
     stop: Arc<AtomicBool>,
+    app_stop: Arc<AtomicBool>,
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -1333,7 +1353,7 @@ fn app_loopback_thread(
     ));
     let silence = vec![0f32; SILENCE_FRAMES * 2];
     let mut next_silence = Instant::now() + Duration::from_millis(10);
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Relaxed) && !app_stop.load(Ordering::Relaxed) {
         let mut got_data = false;
         match get_available(&client) {
             Ok((raw, frames)) if frames > 0 => {
@@ -1736,25 +1756,51 @@ pub fn start_audio(
     // Specific apps: every active audio app gets its own process loopback
     // thread (new apps are added by the watcher below). In "All apps" mode the
     // cheap device loopback is used unless one app has a custom volume.
-    let app_mode = config.audio_mode == "apps"
+    let specific_apps = config.audio_mode == "apps";
+    let app_mode = specific_apps
         || config
             .app_volumes
             .iter()
             .any(|a| (a.volume - 1.0).abs() > 0.001 && !normalize_app_name(&a.name).is_empty());
+    let selected_table: Vec<(String, f32)> = config
+        .app_volumes
+        .iter()
+        .map(|a| (normalize_app_name(&a.name), a.volume))
+        .collect();
+    // In "Specific apps" mode only apps that are switched on (volume above 0)
+    // are captured; a switched-off app gets no loopback thread at all. In
+    // "All apps" mode every app is captured, with its custom volume applied.
+    let app_selected = |name: &str| !specific_apps || app_gain(&selected_table, name) > 0.001;
     let mut started_apps: Vec<String> = Vec::new();
+    let mut skipped_apps: Vec<String> = Vec::new();
     let mut app_failed = false;
     let seen_apps: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    // (app key, pid, stop flag) for every captured app, so the watcher can end
+    // the loopback when the app exits and a later start gets captured again.
+    let app_stops: Arc<Mutex<Vec<(String, u32, Arc<AtomicBool>)>>> = Arc::new(Mutex::new(Vec::new()));
     if app_mode {
         let apps = enumerate_active_apps();
         for (name, pid) in &apps {
             let key = normalize_app_name(name);
-            if key.is_empty() || !seen_apps.lock().map(|mut g| g.insert(key)).unwrap_or(false) {
+            if key.is_empty() {
+                continue;
+            }
+            if !app_selected(name) {
+                // Not selected: no loopback thread. It is not marked as seen,
+                // so the watcher captures it when it gets switched on later.
+                skipped_apps.push(name.clone());
+                continue;
+            }
+            if !seen_apps.lock().map(|mut g| g.insert(key.clone())).unwrap_or(false) {
                 continue;
             }
             match spawn_app_loopback(name.clone(), *pid, mix_tx.clone(), stop.clone()) {
-                Ok(h) => {
+                Ok((h, flag)) => {
                     started_apps.push(name.clone());
                     handles.push(h);
+                    if let Ok(mut stops) = app_stops.lock() {
+                        stops.push((key, *pid, flag));
+                    }
                 }
                 Err(e) => {
                     log::warn(&format!("app audio '{name}' (PID {pid}) not available: {e:#}"));
@@ -1762,35 +1808,139 @@ pub fn start_audio(
                 }
             }
         }
+        if specific_apps {
+            log::info(&format!(
+                "Audio per app: mode Specific apps; selected and active: {}; not selected (skipped): {}",
+                if started_apps.is_empty() {
+                    "none".to_string()
+                } else {
+                    started_apps.join(", ")
+                },
+                if skipped_apps.is_empty() {
+                    "none".to_string()
+                } else {
+                    skipped_apps.join(", ")
+                }
+            ));
+        }
         // New apps that start playing audio while recording appear
         // automatically: one cheap enum every 1.5 s, no extra audio work.
+        // An app that exits is dropped here so it does not keep a thread.
         let watch_tx = mix_tx.clone();
         let watch_stop = stop.clone();
         let watch_seen = seen_apps.clone();
+        let watch_stops = app_stops.clone();
+        let watch_state = system_state.clone();
+        let watch_volumes = volumes.clone();
         if let Ok(h) = thread::Builder::new()
             .name("saintclip-audio-app-watch".into())
             .spawn(move || {
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 }
-                let mut children: Vec<JoinHandle<()>> = Vec::new();
+                let mut children: Vec<(JoinHandle<()>, String)> = Vec::new();
                 while !watch_stop.load(Ordering::Relaxed) {
+                    // 1) Captured apps whose process exited or that were
+                    // switched off: stop the loopback, free the thread.
+                    let live_gains = watch_volumes.app_volumes_snapshot();
+                    let mut ended: Vec<(String, &'static str)> = Vec::new();
+                    if let Ok(mut stops) = watch_stops.lock() {
+                        stops.retain(|(key, pid, flag)| {
+                            let why = if !app_process_alive(*pid, key) {
+                                Some("process exited")
+                            } else if specific_apps && app_gain(&live_gains, key) <= 0.001 {
+                                Some("switched off")
+                            } else {
+                                None
+                            };
+                            match why {
+                                Some(why) => {
+                                    flag.store(true, Ordering::Relaxed);
+                                    ended.push((key.clone(), why));
+                                    false
+                                }
+                                None => true,
+                            }
+                        });
+                    }
+                    for (key, why) in &ended {
+                        if let Ok(mut seen) = watch_seen.lock() {
+                            seen.remove(key);
+                        }
+                        let mut rest = Vec::new();
+                        for (h, name) in children.drain(..) {
+                            if normalize_app_name(&name) == *key {
+                                let _ = h.join();
+                            } else {
+                                rest.push((h, name));
+                            }
+                        }
+                        children = rest;
+                        let running: Vec<String> = watch_stops
+                            .lock()
+                            .map(|v| v.iter().map(|(k, _, _)| k.clone()).collect())
+                            .unwrap_or_default();
+                        let selected: Vec<String> = running
+                            .iter()
+                            .filter(|n| app_gain(&live_gains, n) > 0.001)
+                            .cloned()
+                            .collect();
+                        log::info(&format!(
+                            "App audio ended: {key} ({why}); loopbacks still running: {}; selected and active: {}",
+                            if running.is_empty() {
+                                "none".to_string()
+                            } else {
+                                running.join(", ")
+                            },
+                            if selected.is_empty() {
+                                "none".to_string()
+                            } else {
+                                selected.join(", ")
+                            }
+                        ));
+                        watch_state.set(
+                            true,
+                            Some(&if selected.is_empty() {
+                                "Per app (no selected app active)".to_string()
+                            } else {
+                                format!("Per app ({})", selected.join(", "))
+                            }),
+                        );
+                    }
+                    // 2) New apps that play audio while recording.
                     for (name, pid) in enumerate_active_apps() {
                         let key = normalize_app_name(&name);
                         if key.is_empty() {
                             continue;
                         }
+                        // Specific apps mode: an app is captured only while
+                        // it is switched on (volume above 0). The live volume
+                        // table is read, so switching an app on takes effect
+                        // within one watcher tick.
+                        if specific_apps && app_gain(&live_gains, &name) <= 0.001 {
+                            continue;
+                        }
                         let is_new = watch_seen
                             .lock()
-                            .map(|mut g| g.insert(key))
+                            .map(|mut g| g.insert(key.clone()))
                             .unwrap_or(false);
                         if !is_new {
                             continue;
                         }
                         match spawn_app_loopback(name.clone(), pid, watch_tx.clone(), watch_stop.clone()) {
-                            Ok(h) => {
+                            Ok((h, flag)) => {
                                 log::info(&format!("App audio added while recording: {name}"));
-                                children.push(h);
+                                children.push((h, name));
+                                let active: Vec<String> = match watch_stops.lock() {
+                                    Ok(mut stops) => {
+                                        stops.push((key, pid, flag));
+                                        stops.iter().map(|(k, _, _)| k.clone()).collect()
+                                    }
+                                    Err(_) => Vec::new(),
+                                };
+                                if specific_apps && !active.is_empty() {
+                                    watch_state.set(true, Some(&format!("Per app ({})", active.join(", "))));
+                                }
                             }
                             Err(e) => {
                                 log::warn(&format!("app audio '{name}' (PID {pid}) not available: {e:#}"));
@@ -1804,7 +1954,7 @@ pub fn start_audio(
                         thread::sleep(Duration::from_millis(100));
                     }
                 }
-                for h in children {
+                for (h, _) in children {
                     let _ = h.join();
                 }
                 unsafe { CoUninitialize() }
@@ -1833,6 +1983,14 @@ pub fn start_audio(
             log::warn("Audio per app: at least one active app could not be captured.");
         }
         system_state.set(true, Some(&label));
+    } else if specific_apps {
+        // No device fallback in "Specific apps" mode: only selected apps may
+        // be recorded. A selected app that starts later is picked up by the
+        // watcher.
+        log::info(
+            "Audio per app: Specific apps; no selected app is playing audio right now (no device fallback).",
+        );
+        system_state.set(true, Some("Per app (no selected app active)"));
     } else {
         if app_mode {
             log::warn(

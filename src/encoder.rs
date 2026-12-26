@@ -1827,19 +1827,46 @@ fn audio_worker_main(
 
 /// Encodes one silent AAC frame for the configured bitrate and channel count.
 /// Used to fill missing audio frames so every audio track has the video length.
+/// The result is cached per bitrate/channels: one encoder start per setting,
+/// not one per clip save.
 pub fn silence_aac_frame(bitrate_bps: u32, channels: u16) -> Option<Vec<u8>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
     let channels = if channels == 1 { 1u16 } else { 2u16 };
+    static CACHE: OnceLock<Mutex<HashMap<(u32, u16), Option<Vec<u8>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(hit) = map.get(&(bitrate_bps, channels)) {
+            return hit.clone();
+        }
+    }
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let result = (|| {
         let mut enc = AacEncoder::open(bitrate_bps, channels).ok()?;
         let pcm = vec![0u8; AAC_FRAME_SAMPLES * channels as usize * 2];
-        let frames = enc.encode(0, &pcm).ok()?;
+        // An AAC encoder buffers the first input frames (priming), so feed a
+        // few silent frames and take the first finished raw AAC frame.
+        let mut found: Option<Vec<u8>> = None;
+        for i in 0..8i64 {
+            match enc.encode(i * AAC_FRAME_DURATION_100NS, &pcm) {
+                Ok(frames) => {
+                    if let Some((_, data)) = frames.into_iter().next() {
+                        found = Some(data);
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
         enc.shutdown();
-        frames.into_iter().next().map(|(_, data)| data)
+        found
     })();
     unsafe { CoUninitialize() }
+    if let Ok(mut map) = cache.lock() {
+        map.insert((bitrate_bps, channels), result.clone());
+    }
     result
 }
 

@@ -1940,6 +1940,7 @@ fn run_engine(
                 };
                 let audio_changed = new.microphone != config.microphone
                     || new.microphone_audio_enabled != config.microphone_audio_enabled
+                    || new.audio_mode != config.audio_mode
                     || wants_app_mode(&new) != wants_app_mode(&config)
                     || new.audio_bitrate_kbps != config.audio_bitrate_kbps
                     || new.audio_mono != config.audio_mono
@@ -1956,6 +1957,7 @@ fn run_engine(
                     && !channels_changed
                     && new.microphone == config.microphone
                     && new.microphone_audio_enabled == config.microphone_audio_enabled
+                    && new.audio_mode == config.audio_mode
                     && wants_app_mode(&new) == wants_app_mode(&config)
                     && new.audio_bitrate_kbps == config.audio_bitrate_kbps
                     && new.ptt_enabled == config.ptt_enabled
@@ -2444,11 +2446,8 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
         } else {
             None
         };
-        let silent_aac = if separate {
-            crate::encoder::silence_aac_frame(config.audio_bitrate_bps(), config.audio_channels())
-        } else {
-            None
-        };
+        let silent_aac =
+            crate::encoder::silence_aac_frame(config.audio_bitrate_bps(), config.audio_channels());
         let bytes = assemble_clip(&ClipInput {
             width,
             height,
@@ -2461,6 +2460,7 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
             audio_bitrate_bps: config.audio_bitrate_bps(),
             audio_channels: config.audio_channels(),
             silent_aac: silent_aac.as_deref(),
+            force_audio_track: false,
         })?;
         let (save_dir, dir_note) = config.resolve_target_dir_for(game_at_save.as_deref());
         if let Some(note) = &dir_note {
@@ -2583,6 +2583,10 @@ fn update_buffer_status(
 
 /// Duration of one AAC frame at 48 kHz / 1024 samples (100 ns units).
 const AUDIO_FRAME_100NS: i64 = 213_333;
+/// How long a clip save waits for late audio packets (the audio pipeline can
+/// lag right after an audio setting change).
+const AUDIO_WAIT_MAX_MS: u64 = 1000;
+const AUDIO_WAIT_STEP_MS: u64 = 100;
 
 /// Message when a clip has only black frames (exclusive fullscreen).
 pub const NO_PICTURE_MSG: &str = "No picture: the game runs in exclusive fullscreen. Switch it to borderless or windowed and clip again.";
@@ -2683,6 +2687,7 @@ fn handle_save(
         f64,
         ClipAudioMeasure,
         bool,
+        String,
         bool,
         Option<String>,
         bool,
@@ -2698,16 +2703,54 @@ fn handle_save(
             return Ok(None);
         }
         let separate = config.separate_audio_tracks;
-        let (audio_samples, partial_audio) = audio_ring.audio_for_clip_window(
-            range.start_pts,
-            range.end_pts,
-            AUDIO_FRAME_100NS,
-        );
-        let mic_samples = match audio_mic_ring {
-            Some(ring) if separate => ring
-                .audio_for_clip_window(range.start_pts, range.end_pts, AUDIO_FRAME_100NS)
-                .0,
-            _ => Vec::new(),
+        // Audio coverage check: after an audio setting change the audio
+        // pipeline restarts and its ring fills up again. Wait up to one second
+        // for late packets, then pad the missing tail with silent AAC frames so
+        // the audio track always reaches the video length. Both steps are
+        // logged with real numbers.
+        let window_100ns = range.end_pts.saturating_sub(range.start_pts).max(0);
+        let target_frames = (((window_100ns.max(1) as f64 / 10_000_000.0) * 48_000.0 / 1024.0)
+            .round()
+            .max(1.0)) as usize;
+        let tolerance = crate::buffer::AAC_JITTER_TOLERANCE_FRAMES as usize;
+        let mut audio_wait_ms: u64 = 0;
+        let mut audio_wait_start_frames = 0usize;
+        let (audio_samples, partial_audio, mic_samples) = {
+            let mut have_before = audio_ring.slot_count();
+            let mut stale = 0u32;
+            loop {
+                let (a, p) = audio_ring.audio_for_clip_window(
+                    range.start_pts,
+                    range.end_pts,
+                    AUDIO_FRAME_100NS,
+                );
+                let m = match audio_mic_ring {
+                    Some(ring) if separate => ring
+                        .audio_for_clip_window(range.start_pts, range.end_pts, AUDIO_FRAME_100NS)
+                        .0,
+                    _ => Vec::new(),
+                };
+                let have = a.len().max(m.len());
+                if have + tolerance >= target_frames || audio_wait_ms >= AUDIO_WAIT_MAX_MS {
+                    break (a, p, m);
+                }
+                let filled = audio_ring.slot_count();
+                if filled == have_before {
+                    stale += 1;
+                    if stale >= 4 {
+                        // No new audio packets arrive: waiting will not help.
+                        break (a, p, m);
+                    }
+                } else {
+                    stale = 0;
+                }
+                have_before = filled;
+                if audio_wait_start_frames == 0 && have > 0 {
+                    audio_wait_start_frames = have;
+                }
+                thread::sleep(Duration::from_millis(AUDIO_WAIT_STEP_MS));
+                audio_wait_ms += AUDIO_WAIT_STEP_MS;
+            }
         };
         let game_measure = ClipAudioMeasure::from_samples(&audio_samples);
         let mic_measure = ClipAudioMeasure::from_samples(&mic_samples);
@@ -2723,10 +2766,31 @@ fn handle_save(
             game_measure
         };
         let mic_silent = separate && mic_measure.microphone_peak <= MIC_SIGNAL_PEAK;
-        let silent_aac = if separate {
-            crate::encoder::silence_aac_frame(config.audio_bitrate_bps(), config.audio_channels())
+        // Always prepare one raw silent AAC frame: it pads the tail of a short
+        // audio track (and builds a fully silent extra track when separate
+        // tracks are on).
+        let silent_aac =
+            crate::encoder::silence_aac_frame(config.audio_bitrate_bps(), config.audio_channels());
+        // When the PC audio source is online, the clip always gets an audio
+        // track, also when the restarted pipeline has not delivered a packet
+        // yet: the track is then built from silent AAC frames to video length.
+        let force_audio_track = audio.map(|a| a.system.is_online()).unwrap_or(false);
+        let audio_pad_frames = if silent_aac.is_some() {
+            let main_have = audio_samples.len();
+            let main_missing = target_frames.saturating_sub(main_have);
+            let mic_missing = if separate {
+                target_frames.saturating_sub(mic_samples.len())
+            } else {
+                0
+            };
+            let main_pad = if force_audio_track || audio_ring.slot_count() > 0 {
+                main_missing
+            } else {
+                0
+            };
+            main_pad.max(mic_missing)
         } else {
-            None
+            0
         };
         let audio_opt = if audio_samples.is_empty() {
             None
@@ -2750,11 +2814,22 @@ fn handle_save(
             audio_bitrate_bps: config.audio_bitrate_bps(),
             audio_channels: config.audio_channels(),
             silent_aac: silent_aac.as_deref(),
+            force_audio_track,
         })?;
         let size = bytes.len();
         let video_count = video_samples.len();
         let audio_count = audio_samples.len();
         let audio_seconds = audio_count as f64 * 1024.0 / 48_000.0;
+        let audio_wait_note = format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            audio_wait_ms,
+            audio_wait_start_frames,
+            audio_count,
+            audio_pad_frames,
+            target_frames,
+            if force_audio_track { 1 } else { 0 },
+            if silent_aac.is_some() { 1 } else { 0 }
+        );
         let (save_dir, dir_note) = config.resolve_target_dir_for(game_at_save.as_deref());
         if let Some(note) = &dir_note {
             log::warn(&format!("Clip folder fallback: {note}"));
@@ -2772,6 +2847,7 @@ fn handle_save(
             audio_seconds,
             audio_measure,
             partial_audio,
+            audio_wait_note,
             mic_silent,
             dir_note,
             keyframe_late,
@@ -2801,7 +2877,8 @@ fn handle_save(
             audio_seconds,
             audio_measure,
             partial_audio,
-            _,
+            audio_wait_note,
+            _mic_silent,
             dir_note,
             keyframe_late,
         ))) => {
@@ -2882,8 +2959,21 @@ fn handle_save(
                 }
                 None => ("unavailable".to_string(), "unavailable".to_string()),
             };
+            // Honest audio coverage line: waited time, real audio and padding.
+            let wait_parts: Vec<&str> = audio_wait_note.split('|').collect();
+            let waited_ms: u64 = wait_parts.first().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let first_frames: usize = wait_parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+            let pad_frames: usize = wait_parts.get(3).and_then(|v| v.parse().ok()).unwrap_or(0);
+            let target_frames: usize = wait_parts.get(4).and_then(|v| v.parse().ok()).unwrap_or(0);
+            let forced_track = wait_parts.get(5).copied() == Some("1");
+            let silent_ready = wait_parts.get(6).copied() == Some("1");
+            let pad_secs = pad_frames as f64 * 1024.0 / 48_000.0;
             let has_audio = audio_count > 0 && audio_measure.has_signal();
-            let track_text = if audio_count == 0 {
+            let track_text = if audio_count == 0 && forced_track && silent_ready {
+                format!(
+                    "YES, silent (0 real AAC frames, {pad_frames} silent frames padded to the video length)"
+                )
+            } else if audio_count == 0 {
                 "NO".to_string()
             } else {
                 format!("YES, {audio_count} AAC frames ({audio_seconds:.2} s)")
@@ -2893,8 +2983,36 @@ fn handle_save(
             } else {
                 String::new()
             };
+            let mut fix_bits: Vec<String> = Vec::new();
+            if waited_ms > 0 {
+                fix_bits.push(format!(
+                    "waited {waited_ms} ms for late audio packets ({first_frames} -> {audio_count} frames)"
+                ));
+            }
+            if pad_frames > 0 {
+                fix_bits.push(format!(
+                    "padded {pad_frames} silent AAC frames ({pad_secs:.2} s) to match the video length"
+                ));
+            }
+            let audio_fix_text = if fix_bits.is_empty() {
+                String::new()
+            } else {
+                format!("audio coverage: {}; ", fix_bits.join("; "))
+            };
+            if waited_ms > 0 {
+                log::info(&format!(
+                    "Audio coverage: waited {waited_ms} ms for late audio packets ({} -> {} frames of {} needed).",
+                    first_frames, audio_count, target_frames
+                ));
+            }
+            if pad_frames > 0 {
+                log::warn(&format!(
+                    "Audio track was short: {} real frames ({audio_seconds:.2} s of {seconds:.2} s video); padded {pad_frames} silent AAC frames ({pad_secs:.2} s) so the track matches the video length.",
+                    audio_count
+                ));
+            }
             let details = format!(
-                "{partial_text}audio track: {track_text}; PC audio: {sys_state} (signal in {}/{} blocks, peak {:.3}); microphone: {mic_state} (signal in {}/{} blocks, peak {:.3}); result: {}",
+                "{partial_text}{audio_fix_text}audio track: {track_text}; PC audio: {sys_state} (signal in {}/{} blocks, peak {:.3}); microphone: {mic_state} (signal in {}/{} blocks, peak {:.3}); result: {}",
                 audio_measure.system_hits,
                 audio_measure.blocks,
                 audio_measure.system_peak,
