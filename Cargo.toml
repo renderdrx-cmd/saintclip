@@ -1,6 +1,6 @@
 [package]
 name = "saintclip"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Lightweight clipping software for Windows (last N seconds as MP4)"
 publish = false

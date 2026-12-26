@@ -3,7 +3,7 @@
 Lightweight clipping software for Windows: a Medal-style layout for weak PCs.
 A single EXE. No Electron and no webview.
 
-**Status:** v0.1.2.
+**Status:** v0.1.3.
 
 **Network and privacy:** saintclip does not upload anything and needs no account.
 It has no cloud storage and no telemetry. The only network requests are the
@@ -137,8 +137,8 @@ Segoe UI.
   mouse wheel. An album is only a collection: clips can be in several albums and
   no file is copied.
 - Bottom: storage display (`Storage: <used> · <free drive space>`), app
-  version (`v0.1.2`) and the gear (**Settings**).
-- Shift+click on the logo or a click on `v0.1.2` opens Settings -> **Updates**.
+  version (`v0.1.3`) and the gear (**Settings**).
+- Shift+click on the logo or a click on `v0.1.3` opens Settings -> **Updates**.
 
 ### Recorder panel (top)
 
@@ -571,7 +571,7 @@ Build the installer (builds `saintclip.exe` in release mode first, version from
 powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 ```
 
-Result: `dist\saintclip-0.1.2-setup.exe`. With `-SkipBuild` the existing
+Result: `dist\saintclip-0.1.3-setup.exe`. With `-SkipBuild` the existing
 `target\release\saintclip.exe` is packaged.
 
 - **Location:** per-user installation without admin rights into
@@ -816,7 +816,7 @@ Not executed (Windows runtime): Direct2D drawing, theme switch, mouse/keyboard h
 - [ ] Idle RAM/CPU/GPU usage with default settings, during a 120 s / 1024 MB buffer and during a long recording.
 - [ ] Exe icon in Explorer (native Windows build with `rc.exe` only).
 
-## Known limits (v0.1.2)
+## Known limits (v0.1.3)
 
 - No window/screen picker, only whole monitors; a monitor resolution change at runtime is not detected automatically (the video pipeline restarts on a settings change, auto-tune or game scene change).
 - saintclip uploads nothing and needs no account. The only network requests are the update check against the GitHub Releases API and the installer download from GitHub Releases (`renderdrx-cmd/saintclip`); no other server is contacted. Discord Rich Presence uses the local Discord pipe only.
