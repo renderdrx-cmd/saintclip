@@ -379,21 +379,40 @@ mod win {
                     return Ok(());
                 }
                 if rstatus != SpeechRecognitionResultStatus::Success {
+                    crate::log::info(&format!(
+                        "Voice clipping: recognition result without success status ({rstatus:?})."
+                    ));
                     return Ok(());
                 }
                 let conf = result
                     .Confidence()
                     .unwrap_or(SpeechRecognitionConfidence::Medium);
-                if matches!(
-                    conf,
-                    SpeechRecognitionConfidence::Low | SpeechRecognitionConfidence::Rejected
-                ) {
-                    return Ok(());
-                }
+                let conf_name = match conf {
+                    SpeechRecognitionConfidence::High => "High",
+                    SpeechRecognitionConfidence::Medium => "Medium",
+                    SpeechRecognitionConfidence::Low => "Low",
+                    SpeechRecognitionConfidence::Rejected => "Rejected",
+                    _ => "Unknown",
+                };
                 if let Ok(text) = result.Text() {
                     let text = text.to_string_lossy();
-                    if is_voice_command(&text, &lang_cb) {
+                    let matched = is_voice_command(&text, &lang_cb);
+                    // Every recognized phrase is logged with its confidence,
+                    // so a missed trigger can be told apart (level vs.
+                    // confidence vs. phrase).
+                    crate::log::info(&format!(
+                        "Voice clipping: heard '{text}' (confidence {conf_name}, command match {matched})."
+                    ));
+                    let usable = !matches!(
+                        conf,
+                        SpeechRecognitionConfidence::Low | SpeechRecognitionConfidence::Rejected
+                    );
+                    if matched && usable {
                         let _ = trig.send(());
+                    } else if matched {
+                        crate::log::info(
+                            "Voice clipping: command text matched but confidence was too low; no clip saved.",
+                        );
                     }
                 }
                 Ok(())
