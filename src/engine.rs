@@ -846,6 +846,9 @@ fn run_engine(
     config.sanitize();
     // Spool files of a crashed or killed earlier run must not stay in %TEMP%.
     cleanup_stale_spools();
+    // Leftover `.part` files of a hard stop during a save must not stay in the
+    // clip folders either.
+    cleanup_stale_parts(&config);
 
     let volumes = VolumeControl::new(
         config.effective_system_volume(),
@@ -2523,6 +2526,185 @@ fn is_long_spool_name(name: &str) -> bool {
             .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// True when `pid` is this process or another running saintclip process. A
+/// PID in a spool or `.part` name can belong to an instance that is still
+/// writing: such files are never treated as stale.
+fn pid_is_live_saintclip(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return true;
+    }
+    crate::audio::process_exe_name(pid)
+        .map(|n| n.eq_ignore_ascii_case("saintclip"))
+        .unwrap_or(false)
+}
+
+/// Recognises `.part` files of saintclip's own clip exports.
+/// `Some(Some(pid))` = current name with the writer PID (`….mp4.p1234.part`),
+/// `Some(None)` = older name without PID (`….mp4.part`), `None` = foreign file.
+fn part_file_owner(name: &str) -> Option<Option<u32>> {
+    let lower = name.to_ascii_lowercase();
+    let body = lower.strip_suffix(".part")?;
+    let (body, pid) = match body.rsplit_once(".p") {
+        Some((rest, digits))
+            if rest.ends_with(".mp4")
+                && !digits.is_empty()
+                && digits.len() <= 10
+                && digits.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            (rest, Some(digits.parse::<u32>().ok()?))
+        }
+        _ => (body, None),
+    };
+    let stem = body.strip_suffix(".mp4")?;
+    if !is_saintclip_mp4_stem(stem) {
+        return None;
+    }
+    Some(pid)
+}
+
+/// File stems saintclip itself writes:
+/// `saintclip_<JJJJMMTT>_<HHMMSS>[_<n>][_trim][_<n>]` and
+/// `saintclip_long_<JJJJMMTT>_<HHMMSS>[_<n>]`.
+fn is_saintclip_mp4_stem(stem: &str) -> bool {
+    let stamp_part = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    let count = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 4
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && !s.starts_with('0')
+    };
+    let Some(rest) = stem.strip_prefix("saintclip_") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('_').collect();
+    let (parts, long) = if parts.first() == Some(&"long") {
+        (&parts[1..], true)
+    } else {
+        (&parts[..], false)
+    };
+    if parts.len() < 2 || !stamp_part(parts[0], 8) || !stamp_part(parts[1], 6) {
+        return false;
+    }
+    let tail = &parts[2..];
+    if long {
+        tail.is_empty() || (tail.len() == 1 && count(tail[0]))
+    } else {
+        tail.is_empty()
+            || (tail.len() == 1 && (tail[0] == "trim" || count(tail[0])))
+            || (tail.len() == 2 && tail[0] == "trim" && count(tail[1]))
+    }
+}
+
+/// Removes `.part` files that a hard stop left in the clip folders. Only
+/// saintclip's own clip names are touched. A `.part` whose name carries the PID
+/// of a running saintclip process is kept (an export may be in progress), and
+/// old-style names without a PID are kept until their last write is two
+/// minutes old. Each removed file is logged with path, size and age.
+fn cleanup_stale_parts(config: &Config) {
+    let now = SystemTime::now();
+    let mut roots: Vec<PathBuf> = vec![
+        config.resolved_save_dir(),
+        Config::default_save_dir(),
+    ];
+    roots.extend(config.resolved_watch_dirs());
+    roots.sort();
+    roots.dedup();
+    let mut removed_total = 0usize;
+    let mut bytes_total = 0u64;
+    for root in roots {
+        let (n, b) = cleanup_stale_parts_in(&root, now, 0, &pid_is_live_saintclip);
+        removed_total += n;
+        bytes_total += b;
+    }
+    if removed_total > 0 {
+        log::info(&format!(
+            "Removed {removed_total} stale part file(s) ({:.1} MB) from the clip folders",
+            bytes_total as f64 / (1024.0 * 1024.0)
+        ));
+    } else {
+        log::info("No stale part files in the clip folders");
+    }
+}
+
+/// Walks one folder tree (base folder plus game subfolders) and removes stale
+/// `.part` files. `live` tells whether a PID still belongs to a running
+/// saintclip process (injectable for tests). A mux never takes two minutes, so
+/// old-style names without a PID are only removed after that age.
+fn cleanup_stale_parts_in(
+    dir: &std::path::Path,
+    now: SystemTime,
+    depth: u8,
+    live: &dyn Fn(u32) -> bool,
+) -> (usize, u64) {
+    let mut removed = 0usize;
+    let mut removed_bytes = 0u64;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        let name = e.file_name();
+        let name = name.to_string_lossy().into_owned();
+        let meta = std::fs::metadata(&path);
+        if meta.as_ref().is_ok_and(|m| m.is_dir()) {
+            if depth < 3 && !name.starts_with('.') {
+                let (n, b) = cleanup_stale_parts_in(&path, now, depth + 1, live);
+                removed += n;
+                removed_bytes += b;
+            }
+            continue;
+        }
+        let Some(pid) = part_file_owner(&name) else {
+            continue;
+        };
+        let Ok(meta) = meta else { continue };
+        let age_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let reason = match pid {
+            Some(pid) => {
+                if live(pid) {
+                    continue; // a running instance is still writing this file
+                }
+                format!("left behind by a hard stop of pid {pid}")
+            }
+            None => {
+                if age_secs < 120 {
+                    continue; // may still be written by an older saintclip run
+                }
+                "old name without PID".to_string()
+            }
+        };
+        let size_mb = meta.len() as f64 / (1024.0 * 1024.0);
+        let age = if age_secs >= 3600 {
+            format!("{} h {} min", age_secs / 3600, (age_secs % 3600) / 60)
+        } else if age_secs >= 60 {
+            format!("{} min {} s", age_secs / 60, age_secs % 60)
+        } else {
+            format!("{age_secs} s")
+        };
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                removed += 1;
+                removed_bytes += meta.len();
+                log::info(&format!(
+                    "Stale part file removed: {} ({:.1} MB, age {age}, {reason})",
+                    path.display(),
+                    size_mb
+                ));
+            }
+            Err(err) => log::warn(&format!(
+                "Stale part file could not be removed: {} ({err})",
+                path.display()
+            )),
+        }
+    }
+    (removed, removed_bytes)
+}
+
 /// Removes spool files left behind by a crashed or killed run (temp folder).
 /// Each file is logged with its size and age before it is deleted. Files of
 /// other programs are never touched; spool files of this very process are
@@ -2541,7 +2723,9 @@ fn cleanup_stale_spools() {
         }
         let rest = &name["saintclip_long_spool_".len()..];
         let pid: u32 = rest.split('_').next().unwrap_or("").parse().unwrap_or(0);
-        if pid == std::process::id() {
+        // Own files and files of another running saintclip instance may belong
+        // to a live recording: never touch them.
+        if pid_is_live_saintclip(pid) {
             continue;
         }
         let path = e.path();
@@ -2794,6 +2978,9 @@ fn spooled_audio_payloads<'a>(
             len: m.size,
         })
         .collect();
+    // Never longer than the video: more encoded audio frames than the video
+    // length needs are cut, fewer are padded with silence frames.
+    out.truncate(target);
     if let Some(silent) = silent_aac {
         while out.len() < target {
             out.push(SamplePayload::Bytes(silent));
@@ -2949,6 +3136,8 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
             let path =
                 write_long_streaming(&save_dir, SystemTime::now(), &mut file, &video, &audios)?;
             drop(file);
+            // A successful export also clears leftovers of earlier hard stops.
+            cleanup_stale_parts(config);
             shot.request_thumb(thumbs::thumb_path_for(&path));
             storage::enforce_limit(config);
             if !marks.is_empty() {
@@ -3691,6 +3880,82 @@ mod tests {
         assert!(spool.error.is_some());
         spool.cleanup();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn part_file_pattern_is_strict() {
+        assert_eq!(part_file_owner("saintclip_long_20261226_071700.mp4.p1234.part"), Some(Some(1234)));
+        assert_eq!(part_file_owner("saintclip_20261226_072044.mp4.p1234.part"), Some(Some(1234)));
+        assert_eq!(part_file_owner("saintclip_20261226_072044_2.mp4.p77.part"), Some(Some(77)));
+        assert_eq!(part_file_owner("saintclip_20261226_072149_trim.mp4.p1234.part"), Some(Some(1234)));
+        assert_eq!(part_file_owner("saintclip_20261226_072149_trim_2.mp4.p5.part"), Some(Some(5)));
+        assert_eq!(part_file_owner("saintclip_long_20261226_071700.mp4.p1.part"), Some(Some(1)));
+        assert_eq!(part_file_owner("saintclip_long_20261226_071700.mp4.part"), Some(None));
+        assert_eq!(part_file_owner("saintclip_20261226_071700_2.mp4.part"), Some(None));
+        assert_eq!(part_file_owner("saintclip_20261226_072149_trim.mp4.part"), Some(None));
+        for foreign in [
+            "other_20261226_071700.mp4.part",
+            "saintclip_20261226_071700.mkv.p1234.part",
+            "saintclip_20261226_071700.mp4.p1234.part.bak",
+            "saintclip_20261226_071700.mp4.part.tmp",
+            "saintclip_abc_071700.mp4.p1.part",
+            "saintclip_long_20261226.mp4.p1.part",
+            "saintclip_20261226_071700.mp4.px.part",
+            "saintclip_20261226_071700.mp4.p.part",
+            "foo.part",
+            "saintclip_20261226_071700.mp4",
+        ] {
+            assert_eq!(part_file_owner(foreign), None, "must not match: {foreign}");
+        }
+    }
+
+    #[test]
+    fn cleanup_stale_parts_removes_dead_pids_and_keeps_live_and_foreign() {
+        let root = std::env::temp_dir().join(format!("saintclip_test_parts_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let game = root.join("Other Games");
+        let valorant = root.join("Valorant");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(&valorant).unwrap();
+        let dead = game.join("saintclip_long_20261226_071700.mp4.p4294967290.part");
+        let dead_clip = valorant.join("saintclip_20261226_072044.mp4.p4294967290.part");
+        let live = game.join("saintclip_20261226_072044.mp4.p4321.part");
+        let nopid = game.join("saintclip_long_20261226_071700.mp4.part");
+        let foreign1 = game.join("other_20261226_071700.mp4.part");
+        let foreign2 = game.join("saintclip_long_20261226_071700.mp4.part.bak");
+        let foreign3 = game.join("saintclip_20261226_071700.mp4");
+        for p in [&dead, &dead_clip, &live, &nopid, &foreign1, &foreign2, &foreign3] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        let live_check = |pid: u32| pid == 4321;
+        // Fresh files: a dead PID's leftover is removed, a running instance's
+        // file, a young PID-less name and foreign files stay.
+        let (n, _) = cleanup_stale_parts_in(&root, SystemTime::now(), 0, &live_check);
+        assert_eq!(n, 2);
+        assert!(!dead.exists(), "dead pid leftover must be removed");
+        assert!(!dead_clip.exists(), "dead pid leftover in a game folder must be removed");
+        assert!(live.exists(), "file of a running instance must stay");
+        assert!(nopid.exists(), "young pid-less name must stay");
+        assert!(foreign1.exists() && foreign2.exists() && foreign3.exists(), "foreign files must stay");
+        // Ten minutes later the PID-less name is stale and goes too.
+        let now = SystemTime::now() + std::time::Duration::from_secs(600);
+        let (n2, _) = cleanup_stale_parts_in(&root, now, 0, &live_check);
+        assert_eq!(n2, 1);
+        assert!(!nopid.exists(), "old pid-less leftover must be removed");
+        assert!(live.exists() && foreign1.exists() && foreign2.exists() && foreign3.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn spooled_audio_payloads_are_cut_to_the_video_length() {
+        let silent = [0x21u8, 0x10, 0x04];
+        let meta: Vec<AudioMeta> = (0..60)
+            .map(|i| AudioMeta { offset: i * 3, size: 3, system_peak: 0.0, mic_peak: 0.0 })
+            .collect();
+        // 60 real frames (1.28 s) for a 1.0 s video: cut to 47 frames.
+        let p = spooled_audio_payloads(&meta, false, 10_000_000, Some(&silent)).unwrap();
+        assert_eq!(p.len(), 47);
+        assert!(p.iter().all(|x| matches!(x, SamplePayload::Spool { .. })));
     }
 
     #[test]

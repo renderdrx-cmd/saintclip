@@ -55,7 +55,9 @@ fn build_audio_track(
     let target = (((duration_100ns.max(1) as f64 / 10_000_000.0) * 48_000.0 / 1024.0).round()
         .max(1.0)) as usize;
     let mut out: Vec<EncodedSample> = samples.to_vec();
-    if out.len() > target && samples.is_empty() {
+    // Never longer than the video: more real samples than the video needs are
+    // cut to the video length (same rule as the long recording).
+    if out.len() > target {
         out.truncate(target);
     }
     if let Some(silent) = silent_aac {
@@ -164,9 +166,22 @@ pub fn write_clip(save_dir: &Path, bytes: &[u8], now: SystemTime) -> Result<Path
     write_with_path(save_dir, bytes, now, unique_clip_path)
 }
 
+/// Temporary `.part` path for one clip file. The name keeps the final name and
+/// adds the PID of the writing process (`saintclip_2026….mp4` becomes
+/// `saintclip_2026….mp4.p1234.part`), so a later start can tell a crashed
+/// writer's leftover from a file a running instance is still writing.
+pub fn part_path_for(final_path: &Path) -> PathBuf {
+    let name = final_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    final_path.with_file_name(format!("{name}.p{}.part", std::process::id()))
+}
+
 /// Writes a long recording from spooled samples: the MP4 is streamed from the
 /// spool file straight to disk, so the encoded bytes are never held in RAM.
-/// Writes `.mp4.part` first and renames on success; a failure leaves no file.
+/// Writes a `.part` file first (see `part_path_for`) and renames on success;
+/// a failure leaves no file.
 pub fn write_long_streaming(
     save_dir: &Path,
     now: SystemTime,
@@ -177,7 +192,7 @@ pub fn write_long_streaming(
     fs::create_dir_all(save_dir)
         .with_context(|| format!("cannot create folder {}", save_dir.display()))?;
     let final_path = unique_long_path(save_dir, now);
-    let part_path = final_path.with_extension("mp4.part");
+    let part_path = part_path_for(&final_path);
     let write_result = (|| -> Result<()> {
         let file = fs::File::create(&part_path)
             .with_context(|| format!("cannot create file {}", part_path.display()))?;
@@ -206,7 +221,7 @@ fn write_with_path(
     fs::create_dir_all(save_dir)
         .with_context(|| format!("cannot create folder {}", save_dir.display()))?;
     let final_path = pick(save_dir, now);
-    let part_path = final_path.with_extension("mp4.part");
+    let part_path = part_path_for(&final_path);
     {
         let mut f = fs::File::create(&part_path)
             .with_context(|| format!("cannot create file {}", part_path.display()))?;
@@ -285,8 +300,39 @@ mod tests {
         let written = write_clip(&dir, b"abc", now).unwrap();
         assert!(written.exists());
         assert_eq!(fs::read(&written).unwrap(), b"abc");
-        assert!(!written.with_extension("mp4.part").exists());
+        assert!(!part_path_for(&written).exists());
+        assert!(part_path_for(&written).to_string_lossy().ends_with(&format!(".mp4.p{}.part", std::process::id())));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlong_audio_track_is_cut_to_video_length() {
+        // 30 frames at 30 fps = 1.0 s video; 60 AAC frames (1.28 s) exist.
+        let video: Vec<EncodedSample> = (0..30)
+            .map(|i| s(i * 333_333, vec![0, 0, 0, 2, if i == 0 { 0x65 } else { 0x41 }, i as u8], i == 0))
+            .collect();
+        let audio: Vec<EncodedSample> = (0..60)
+            .map(|i| s(i * 213_333, vec![0x21, i as u8, 0x10], true))
+            .collect();
+        let silent = vec![0x21, 0x10, 0x04];
+        let bytes = assemble_clip(&ClipInput {
+            width: 320,
+            height: 180,
+            fps: 30,
+            sps: &[0x67, 0x42, 0x00, 0x1E],
+            pps: &[0x68, 0xCE, 0x3C, 0x80],
+            video_samples: &video,
+            audio_samples: Some(&audio),
+            audio_samples_mic: None,
+            audio_bitrate_bps: 160_000,
+            audio_channels: 2,
+            silent_aac: Some(&silent),
+            force_audio_track: false,
+        })
+        .unwrap();
+        let counts = stsz_counts(&bytes);
+        assert_eq!(counts[0], 30);
+        assert_eq!(counts[1], 47, "audio must not be longer than the video");
     }
 
     #[test]

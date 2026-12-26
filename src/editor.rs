@@ -1121,7 +1121,7 @@ fn write_atomic(save_dir: &Path, bytes: &[u8], now: SystemTime) -> Result<PathBu
     fs::create_dir_all(save_dir)
         .with_context(|| format!("cannot create folder {}", save_dir.display()))?;
     let final_path = unique_trim_path(save_dir, now);
-    let part_path = final_path.with_extension("mp4.part");
+    let part_path = crate::clip::part_path_for(&final_path);
     {
         let mut f = fs::File::create(&part_path)
             .with_context(|| format!("cannot create file {}", part_path.display()))?;

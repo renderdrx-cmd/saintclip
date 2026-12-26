@@ -511,7 +511,7 @@ pub fn list_microphones() -> Vec<String> {
 }
 
 /// Maps the process name (without path and without ".exe") to a PID.
-fn process_exe_name(pid: u32) -> Option<String> {
+pub(crate) fn process_exe_name(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }
@@ -1005,6 +1005,14 @@ fn loopback_thread(
     // running exactly, a 480-frame silence block is created every 10 ms
     // while no real system sound arrives (also while the device is lost).
     let mut next_silence = Instant::now() + Duration::from_millis(10);
+    // Time of the last real packet: silence is only created after a short
+    // grace period, so a poll that merely came before the next packet never
+    // adds frames (R34: audio came out 0.65 % longer than the video).
+    let mut last_data = Instant::now();
+    // Frames of silence already queued ahead of late real data; the same
+    // count is dropped from the front of the next real data.
+    let mut pending_silence: usize = 0;
+    let mut silence_since: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) {
         let mut got_data = false;
         let mut lost: Option<String> = None;
@@ -1013,7 +1021,26 @@ fn loopback_thread(
                 Ok((raw, frames)) => {
                     if frames > 0 {
                         let stereo = decode_to_stereo(&raw, &c.format);
-                        let resampled = resample_to_48k(&stereo, c.format.rate);
+                        let mut resampled = resample_to_48k(&stereo, c.format.rate);
+                        // Real sound after a short silence fill: the silence
+                        // already queued for this gap replaces the samples that
+                        // arrived late. Drop the same count from the front of
+                        // the new data so the time axis stays exact. After a
+                        // real pause the new sound is kept as it is.
+                        if pending_silence > 0 {
+                            let short_gap = silence_since
+                                .is_some_and(|t| t.elapsed() <= Duration::from_millis(200));
+                            if short_gap {
+                                let skip = pending_silence.min(resampled.len() / 2);
+                                resampled.drain(..skip * 2);
+                                pending_silence -= skip;
+                            } else {
+                                pending_silence = 0;
+                            }
+                            if pending_silence == 0 {
+                                silence_since = None;
+                            }
+                        }
                         if !resampled.is_empty() {
                             let _ = tx.try_send(MixerInput::System {
                                 end_pts: qpc_now_100ns(),
@@ -1021,6 +1048,7 @@ fn loopback_thread(
                             });
                         }
                         got_data = true;
+                        last_data = Instant::now();
                         watch.on_data(Instant::now());
                     }
                     if fresh {
@@ -1107,12 +1135,23 @@ fn loopback_thread(
         if got_data {
             // Real sound: re-align the silence clock (small lead of 10 ms).
             next_silence = now + Duration::from_millis(10);
-        } else {
+        } else if now.duration_since(last_data) >= Duration::from_millis(30) {
+            // No real packet for 30 ms: the sound is really silent (or the
+            // device is gone). Fill the gap on the time axis and remember the
+            // silence frames for a later late arrival.
             while now >= next_silence {
-                let _ = tx.try_send(MixerInput::System {
-                    end_pts: qpc_now_100ns(),
-                    frames: silence.clone(),
-                });
+                let sent = tx
+                    .try_send(MixerInput::System {
+                        end_pts: qpc_now_100ns(),
+                        frames: silence.clone(),
+                    })
+                    .is_ok();
+                if sent {
+                    pending_silence += SILENCE_FRAMES;
+                    if silence_since.is_none() {
+                        silence_since = Some(now);
+                    }
+                }
                 next_silence += Duration::from_millis(10);
                 // After a long pause, do not push several blocks at once.
                 if next_silence + Duration::from_millis(30) < now {
@@ -1353,12 +1392,32 @@ fn app_loopback_thread(
     ));
     let silence = vec![0f32; SILENCE_FRAMES * 2];
     let mut next_silence = Instant::now() + Duration::from_millis(10);
+    // Same rule as the device loopback: silence only after a short grace
+    // period, and silence queued ahead of late data is balanced by dropping
+    // the same count from the front of that data.
+    let mut last_data = Instant::now();
+    let mut pending_silence: usize = 0;
+    let mut silence_since: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) && !app_stop.load(Ordering::Relaxed) {
         let mut got_data = false;
         match get_available(&client) {
             Ok((raw, frames)) if frames > 0 => {
                 let stereo = decode_to_stereo(&raw, &client.format);
-                let resampled = resample_to_48k(&stereo, client.format.rate);
+                let mut resampled = resample_to_48k(&stereo, client.format.rate);
+                if pending_silence > 0 {
+                    let short_gap = silence_since
+                        .is_some_and(|t| t.elapsed() <= Duration::from_millis(200));
+                    if short_gap {
+                        let skip = pending_silence.min(resampled.len() / 2);
+                        resampled.drain(..skip * 2);
+                        pending_silence -= skip;
+                    } else {
+                        pending_silence = 0;
+                    }
+                    if pending_silence == 0 {
+                        silence_since = None;
+                    }
+                }
                 if !resampled.is_empty() {
                     let _ = tx.try_send(MixerInput::App {
                         name: name.clone(),
@@ -1367,6 +1426,7 @@ fn app_loopback_thread(
                     });
                 }
                 got_data = true;
+                last_data = Instant::now();
             }
             Ok(_) => {}
             Err(e) => {
@@ -1377,13 +1437,21 @@ fn app_loopback_thread(
         let now = Instant::now();
         if got_data {
             next_silence = now + Duration::from_millis(10);
-        } else {
+        } else if now.duration_since(last_data) >= Duration::from_millis(30) {
             while now >= next_silence {
-                let _ = tx.try_send(MixerInput::App {
-                    name: name.clone(),
-                    end_pts: qpc_now_100ns(),
-                    frames: silence.clone(),
-                });
+                let sent = tx
+                    .try_send(MixerInput::App {
+                        name: name.clone(),
+                        end_pts: qpc_now_100ns(),
+                        frames: silence.clone(),
+                    })
+                    .is_ok();
+                if sent {
+                    pending_silence += SILENCE_FRAMES;
+                    if silence_since.is_none() {
+                        silence_since = Some(now);
+                    }
+                }
                 next_silence += Duration::from_millis(10);
                 if next_silence + Duration::from_millis(30) < now {
                     next_silence = now + Duration::from_millis(10);
