@@ -889,9 +889,9 @@ fn run_engine(
     let mut fallback: Option<ClipFallback> = None;
     let mut pending_saves: VecDeque<(Option<u32>, Instant)> = VecDeque::new();
     let mut last_video_byte_pruned: u64 = 0;
-    // One growing episode of the video ring limit: start, steps, top MB,
-    // encoder Mbit/s, retention s. One WARN at the start, one INFO when it
-    // settles instead of a WARN for every step.
+    // One growing episode of the video ring limit: last growth time, steps,
+    // top MB, encoder Mbit/s, retention s. One WARN at the first step, one
+    // INFO when it settles (no growth for 700 ms) instead of a WARN per step.
     let mut ring_grow_episode: Option<(Instant, u64, f64, f64, f64)> = None;
     let mut shutting_down = false;
     // State of the per-game override scene: "off" | "session" | "clips".
@@ -1510,9 +1510,9 @@ fn run_engine(
                                 let first = ring_grow_episode.is_none();
                                 let steps = ring_grow_episode.map_or(1, |e| e.1 + 1);
                                 ring_grow_episode = Some((
-                                    ring_grow_episode.map_or(Instant::now(), |e| e.0),
+                                                                        Instant::now(),
                                     steps,
-                                    (new_limit / (1024 * 1024)) as f64,
+                                    new_limit as f64 / (1024.0 * 1024.0),
                                     mbps,
                                     retention_s,
                                 ));
@@ -1524,20 +1524,21 @@ fn run_engine(
                                         retention_s
                                     ));
                                 }
-                            } else if let Some((started, steps, top_mb, wsp_mbps, wsp_ret)) =
-                                ring_grow_episode
-                            {
-                                // No growth in this step: when the episode has been
-                                // quiet for a moment, close it with one summary line.
-                                if started.elapsed() >= Duration::from_millis(700) {
-                                    ring_grow_episode = None;
-                                    log::info(&format!(
-                                        "Ring buffer memory limit settled at {:.0} MB after {} growth step(s): encoder writes {:.1} Mbit/s, needed for {:.0} s at this resolution/FPS. The full clip length stays covered.",
-                                        top_mb, steps, wsp_mbps, wsp_ret
-                                    ));
-                                }
                             }
                         }
+                    }
+                }
+                // Close a finished growth episode with one summary line: no
+                // growth step for 700 ms. Checked on every event, not only when
+                // the ring prunes again, so the line also appears when the new
+                // limit simply holds.
+                if let Some((last_grow, steps, top_mb, wsp_mbps, wsp_ret)) = ring_grow_episode {
+                    if last_grow.elapsed() >= Duration::from_millis(700) {
+                        ring_grow_episode = None;
+                        log::info(&format!(
+                            "Ring buffer memory limit settled at {:.0} MB after {} growth step(s): encoder writes {:.1} Mbit/s, needed for {:.0} s at this resolution/FPS. The full clip length stays covered.",
+                            top_mb, steps, wsp_mbps, wsp_ret
+                        ));
                     }
                 }
                 // The bridge rings are released at the top of the event loop
