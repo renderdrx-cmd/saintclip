@@ -53,21 +53,11 @@ impl Worker {
                 self.muted = muted;
                 let pos_now = self.current_pos();
                 let was_playing = self.playing && !self.finished;
-                let bytes = self
-                    .pcms
-                    .get(self.active_track())
-                    .filter(|p| p.has_signal)
-                    .map(|p| p.bytes.clone());
-                if let Some(w) = self.wave.as_mut() {
-                    unsafe {
-                        if muted {
-                            w.stop();
-                        } else if was_playing {
-                            if let Some(pcm) = &bytes {
-                                w.play_from(pcm, (pos_now - self.session_offset).max(0.0));
-                            }
-                        }
-                    }
+                if muted {
+                    self.audio_stop();
+                } else if was_playing && self.has_signal && self.wave.is_some() {
+                    let local = (pos_now - self.session_offset).max(0.0);
+                    unsafe { self.audio_start(local) };
                 }
                 self.sync_shared();
             }
@@ -112,6 +102,10 @@ impl Worker {
             if !self.playing || self.finished {
                 continue;
             }
+
+            // Die kleinen Ton-Puffer auffuellen, bevor das naechste Bild
+            // dekodiert wird.
+            self.audio_pump();
 
             // Naechstes Videobild dekodieren.
             let next = match unsafe { read_video_frame(&self.reader, self.vw, self.vh) } {
@@ -163,7 +157,9 @@ impl Worker {
                             }
                         }
                     },
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        self.audio_pump();
+                    }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
                 }
             }

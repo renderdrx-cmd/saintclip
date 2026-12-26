@@ -1,4 +1,8 @@
-//! Audiospur vorab nach PCM dekodieren.
+//! Audiospur vorab nach PCM dekodieren (Editor-Export).
+//!
+//! Der Player benutzt diesen Weg nicht mehr: er dekodiert den Ton beim
+//! Abspielen in kleinen Stuecken (`pcm.rs`), damit auch lange Clips wenig
+//! Speicher brauchen.
 
 use super::mf_reader::wide;
 use super::prelude::*;
@@ -11,13 +15,15 @@ pub(crate) struct PcmInfo {
     pub(crate) channels: u16,
     pub(crate) sample_rate: u32,
     /// Chunk-Groesse in Bytes (10tel-Sekunde, Vielfaches von BlockAlign).
+    #[allow(dead_code)]
     pub(crate) chunk_bytes: usize,
     /// False when the decoded track is effectively silent.
+    #[allow(dead_code)]
     pub(crate) has_signal: bool,
 }
 
 /// Enumerates the real stream indices of all audio streams in the file.
-unsafe fn audio_stream_indices(reader: &IMFSourceReader) -> Vec<u32> {
+pub(super) unsafe fn audio_stream_indices(reader: &IMFSourceReader) -> Vec<u32> {
     let mut out = Vec::new();
     for i in 0..32u32 {
         let Ok(mt) = reader.GetNativeMediaType(i, 0) else {

@@ -1,33 +1,41 @@
-//! Tonausgabe ueber winmm waveOut.
+//! Tonausgabe ueber winmm waveOut mit kleinen, festen Puffern.
+//!
+//! The player streams the PCM data: at most `AUDIO_BUFFERS` small buffers are
+//! queued in the audio device. Each finished buffer is refilled with newly
+//! decoded PCM, so memory stays the same for a 20-second clip and for a
+//! 30-minute recording.
 
-use super::audio::PcmInfo;
 use super::prelude::*;
 
 /// WAVERR_STILLPLAYING: the buffer is still queued in the audio device.
 const WAVERR_STILLPLAYING: u32 = 33;
 /// WHDR_PREPARED flag in WAVEHDR.dwFlags.
 const WHDR_PREPARED: u32 = 0x2;
+/// WHDR_INQUEUE flag in WAVEHDR.dwFlags.
+const WHDR_INQUEUE: u32 = 0x10;
+
+/// Audio buffers queued at most (0.25 s each = 1.5 s of audio in total).
+pub(super) const AUDIO_BUFFERS: usize = 6;
+/// Bytes per audio buffer: 0.25 s of 48 kHz 16-bit stereo = 48,000 bytes.
+pub(super) const AUDIO_CHUNK_BYTES: usize = 48_000;
 
 pub(super) struct WaveOut {
     handle: HWAVEOUT,
+    bufs: Vec<Vec<u8>>,
     headers: Vec<Box<WAVEHDR>>,
+    /// Next buffer index to try when writing.
+    next: usize,
     chunk_bytes: usize,
-    channels: u16,
-    sample_rate: u32,
-    /// Owns the PCM bytes the prepared headers point into. Kept alive until
-    /// after waveOutReset/unprepare/close, so the audio driver thread never
-    /// reads freed memory during teardown.
-    _pcm: Arc<[u8]>,
 }
 
 impl WaveOut {
-    pub(super) unsafe fn new(pcm: &PcmInfo) -> Result<Self> {
-        let block_align = pcm.channels * 2;
+    pub(super) unsafe fn new(channels: u16, sample_rate: u32) -> Result<Self> {
+        let block_align = channels * 2;
         let fmt = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_PCM as u16,
-            nChannels: pcm.channels,
-            nSamplesPerSec: pcm.sample_rate,
-            nAvgBytesPerSec: pcm.sample_rate * block_align as u32,
+            nChannels: channels,
+            nSamplesPerSec: sample_rate,
+            nAvgBytesPerSec: sample_rate * block_align as u32,
             nBlockAlign: block_align,
             wBitsPerSample: 16,
             cbSize: 0,
@@ -44,18 +52,14 @@ impl WaveOut {
         if res != 0 {
             return Err(anyhow!("waveOutOpen failed: {res}"));
         }
-        let chunk = pcm.chunk_bytes.max(block_align as usize);
-        let total = pcm.bytes.len();
-        let n = (total + chunk - 1) / chunk;
-        let mut headers: Vec<Box<WAVEHDR>> = Vec::with_capacity(n);
-        let base = pcm.bytes.as_ptr();
-        for i in 0..n {
-            let off = i * chunk;
-            let len = chunk.min(total - off);
-            let ptr = base.add(off) as *mut u8;
+        let chunk = ((AUDIO_CHUNK_BYTES / block_align as usize).max(1)) * block_align as usize;
+        let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(AUDIO_BUFFERS);
+        let mut headers: Vec<Box<WAVEHDR>> = Vec::with_capacity(AUDIO_BUFFERS);
+        for _ in 0..AUDIO_BUFFERS {
+            let mut b = vec![0u8; chunk];
             let mut hdr = Box::new(WAVEHDR {
-                lpData: windows::core::PSTR(ptr),
-                dwBufferLength: len as u32,
+                lpData: PSTR(b.as_mut_ptr()),
+                dwBufferLength: chunk as u32,
                 dwBytesRecorded: 0,
                 dwUser: 0,
                 dwFlags: 0,
@@ -69,20 +73,81 @@ impl WaveOut {
                 return Err(anyhow!("waveOutPrepareHeader failed: {r}"));
             }
             headers.push(hdr);
+            bufs.push(b);
         }
         Ok(Self {
             handle,
+            bufs,
             headers,
+            next: 0,
             chunk_bytes: chunk,
-            channels: pcm.channels,
-            sample_rate: pcm.sample_rate,
-            _pcm: pcm.bytes.clone(),
         })
     }
 
-    /// Stops the device, waits until every buffer is returned, unprepared and
-    /// only then closes the handle. The PCM bytes stay alive (`_pcm`) until
-    /// this whole sequence is done.
+    /// Total bytes of the audio buffers held in memory.
+    pub(super) fn buffer_bytes(&self) -> usize {
+        self.bufs.iter().map(|b| b.len()).sum()
+    }
+
+    /// Number of buffers that are not queued in the device right now.
+    pub(super) fn free_slots(&self) -> usize {
+        self.headers
+            .iter()
+            .filter(|h| h.dwFlags & WHDR_INQUEUE == 0)
+            .count()
+    }
+
+    /// Copies PCM into the next free buffer and queues it. False when no
+    /// buffer is free, the data is empty or the device rejects it.
+    pub(super) unsafe fn write_chunk(&mut self, data: &[u8]) -> bool {
+        if data.is_empty() || data.len() > self.chunk_bytes {
+            return false;
+        }
+        let start = self.next % AUDIO_BUFFERS;
+        for k in 0..AUDIO_BUFFERS {
+            let i = (start + k) % AUDIO_BUFFERS;
+            if self.headers[i].dwFlags & WHDR_INQUEUE != 0 {
+                continue;
+            }
+            let hdr = &mut *self.headers[i];
+            if hdr.dwBufferLength as usize != data.len() {
+                if hdr.dwFlags & WHDR_PREPARED != 0 {
+                    let r = waveOutUnprepareHeader(self.handle, hdr, size_of::<WAVEHDR>() as u32);
+                    if r == WAVERR_STILLPLAYING {
+                        continue;
+                    }
+                }
+                hdr.dwBufferLength = data.len() as u32;
+                if waveOutPrepareHeader(self.handle, hdr, size_of::<WAVEHDR>() as u32) != 0 {
+                    return false;
+                }
+            }
+            self.bufs[i][..data.len()].copy_from_slice(data);
+            if waveOutWrite(self.handle, hdr, size_of::<WAVEHDR>() as u32) != 0 {
+                return false;
+            }
+            self.next = (i + 1) % AUDIO_BUFFERS;
+            return true;
+        }
+        false
+    }
+
+    /// Stops playback and returns all buffers (they stay prepared for reuse).
+    pub(super) unsafe fn reset(&mut self) {
+        let _ = waveOutReset(self.handle);
+        self.next = 0;
+    }
+
+    pub(super) unsafe fn pause(&self) {
+        let _ = waveOutPause(self.handle);
+    }
+
+    pub(super) unsafe fn stop(&self) {
+        let _ = waveOutReset(self.handle);
+    }
+
+    /// Stops the device, waits until every buffer is returned and unprepared
+    /// and only then closes the handle.
     unsafe fn release(&mut self) {
         for attempt in 0..40 {
             let _ = waveOutReset(self.handle);
@@ -111,47 +176,6 @@ impl WaveOut {
             log::warn(&format!("Player: waveOutClose failed (code {r})."));
         }
     }
-
-    /// Setzt die Wiedergabe an `pos_secs` zurueck und reiht alle restlichen
-    /// Chunks ein. `pcm` bleibt dabei im Besitz des Workers (nur Zeiger).
-    pub(super) unsafe fn play_from(&mut self, pcm: &[u8], pos_secs: f64) {
-        let _ = waveOutReset(self.handle);
-        let block = self.channels as usize * 2;
-        let chunk = self.chunk_bytes.max(1);
-        let mut byte_pos = (pos_secs.max(0.0) * self.sample_rate as f64 * block as f64) as usize;
-        byte_pos = byte_pos - (byte_pos % block);
-        if byte_pos >= pcm.len() {
-            return;
-        }
-        let idx = (byte_pos / chunk).min(self.headers.len());
-        // Ersten Chunk exakt bei byte_pos beginnen lassen (kein 0,1-s-Raster),
-        // damit der Ton nach dem Springen synchron zum Bild bleibt.
-        if let Some(h) = self.headers.get_mut(idx) {
-            let off = byte_pos - idx * chunk;
-            if off > 0 {
-                let end = (idx * chunk + chunk).min(pcm.len());
-                let _ = waveOutUnprepareHeader(self.handle, &mut **h, size_of::<WAVEHDR>() as u32);
-                h.lpData = PSTR(pcm.as_ptr().add(byte_pos) as *mut u8);
-                h.dwBufferLength = (end - byte_pos) as u32;
-                let _ = waveOutPrepareHeader(self.handle, &mut **h, size_of::<WAVEHDR>() as u32);
-            }
-        }
-        for h in self.headers.iter_mut().skip(idx) {
-            let len = h.dwBufferLength;
-            if len == 0 {
-                continue;
-            }
-            let _ = waveOutWrite(self.handle, &mut **h, size_of::<WAVEHDR>() as u32);
-        }
-    }
-
-    pub(super) unsafe fn pause(&self) {
-        let _ = waveOutPause(self.handle);
-    }
-
-    pub(super) unsafe fn stop(&self) {
-        let _ = waveOutReset(self.handle);
-    }
 }
 
 impl Drop for WaveOut {
@@ -159,5 +183,22 @@ impl Drop for WaveOut {
         unsafe {
             self.release();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chunk is a whole number of 4-byte stereo blocks and the queue stays
+    /// small: 6 buffers x 0.25 s = 1.5 s of audio, independent of clip length.
+    #[test]
+    fn audio_queue_is_small_and_block_aligned() {
+        let block = 4usize;
+        let chunk = ((AUDIO_CHUNK_BYTES / block).max(1)) * block;
+        assert_eq!(chunk, 48_000);
+        assert_eq!(chunk % block, 0);
+        assert!(AUDIO_CHUNK_BYTES <= 64 * 1024);
+        assert_eq!(AUDIO_BUFFERS * chunk, 288_000);
     }
 }

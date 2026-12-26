@@ -14,6 +14,7 @@ pub(crate) mod audio;
 mod cmd_run;
 mod frame;
 mod mf_reader;
+mod pcm;
 mod seek;
 mod session;
 mod types;
@@ -40,6 +41,7 @@ pub struct Player {
 impl Player {
     /// Opens one clip or all parts of a session as one continuous video.
     pub fn open_parts(paths: &[PathBuf], notify_hwnd: HWND, muted: bool) -> Result<Player> {
+        let t_open = Instant::now();
         let (tx, rx) = channel::<Cmd>();
         let (init_tx, init_rx) =
             channel::<Result<(f64, bool, bool, u32, u32, Option<PlayerFrame>, u8)>>();
@@ -82,7 +84,12 @@ impl Player {
                 );
             })
             .context("Player thread could not be started")?;
-        match init_rx.recv() {
+        let waited = init_rx.recv();
+        log::info(&format!(
+            "Player: open total {:.0} ms (call to first frame ready)",
+            t_open.elapsed().as_secs_f64() * 1000.0
+        ));
+        match waited {
             Ok(Ok((duration, has_audio, hw_decode, w, h, first, audio_tracks))) => {
                 if let Ok(mut s) = shared.lock() {
                     s.duration = duration;

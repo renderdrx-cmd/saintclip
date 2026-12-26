@@ -1,6 +1,5 @@
 //! Springen, Starten, Pause und Ende der Wiedergabe.
 
-use super::audio::PcmInfo;
 use super::frame::read_video_frame;
 use super::mf_reader::{create_video_reader, video_dimensions};
 use super::prelude::*;
@@ -45,40 +44,40 @@ impl Worker {
             vw,
             vh,
             duration,
-            pcms,
+            tracks,
             hw,
             first: _,
+            ..
         } = session;
-        // Drop the old wave output before replacing the PCM buffer: its
-        // prepared headers point into the old buffer.
+        // Drop the old wave output and its streaming audio reader first.
         self.wave = None;
+        self.pcm = None;
         self.reader = reader;
         self._keep = keep;
         self.vw = vw;
         self.vh = vh;
         self.hw_decode = hw;
         self.part_index = idx;
+        self.path = path;
+        self.tracks = tracks;
         self.session_offset = self.part_offsets.get(idx).copied().unwrap_or(0.0);
         self.current_part_duration = duration.max(0.0);
-        let track = if pcms.is_empty() {
-            0
-        } else {
-            self.audio_track.min(pcms.len() - 1)
-        };
-        let has_audio = pcms.get(track).is_some_and(|p| p.has_signal);
-        let wave = if has_audio {
-            let p: &PcmInfo = &pcms[track];
-            match WaveOut::new(p) {
-                Ok(w) => Some(w),
-                Err(e) => {
-                    log::warn(&format!("Player: audio not available ({e:#})."));
-                    None
-                }
+        let track = self.active_track();
+        self.load_track(track);
+        let wave = if self.has_signal {
+            match self.pcm.as_ref() {
+                Some(p) => match WaveOut::new(p.channels, p.sample_rate) {
+                    Ok(w) => Some(w),
+                    Err(e) => {
+                        log::warn(&format!("Player: audio not available ({e:#})."));
+                        None
+                    }
+                },
+                None => None,
             }
         } else {
             None
         };
-        self.pcms = pcms;
         self.audio_track = track;
         self.wave = wave;
         self.origin_pts = 0;
@@ -96,7 +95,6 @@ impl Worker {
             return Ok(false);
         }
         let was_playing = self.playing;
-        let muted = self.muted;
         unsafe {
             self.switch_to_part(next, was_playing)?;
         }
@@ -104,16 +102,8 @@ impl Worker {
         if was_playing {
             self.playing = true;
             self.clock_start = Some(Instant::now());
-            if !muted {
-                let track = self.active_track();
-                let bytes = self
-                    .pcms
-                    .get(track)
-                    .filter(|p| p.has_signal)
-                    .map(|p| &p.bytes[..]);
-                if let (Some(w), Some(bytes)) = (self.wave.as_mut(), bytes) {
-                    unsafe { w.play_from(bytes, 0.0) };
-                }
+            if !self.muted {
+                unsafe { self.audio_start(0.0) };
             }
         }
         self.sync_shared();
@@ -147,7 +137,7 @@ impl Worker {
         }
         let idx = self.part_index_at(global);
         if idx != self.part_index {
-            unsafe { self.switch_to_part(idx, want_play)? };
+            unsafe { self.switch_to_part(idx, want_play)? }
         }
         let offset = self.part_offsets.get(idx).copied().unwrap_or(0.0);
         let local = (global - offset).clamp(0.0, self.current_part_duration.max(0.0));
@@ -201,26 +191,16 @@ impl Worker {
             }
         }
 
-        let track = self.active_track();
-        let bytes = self
-            .pcms
-            .get(track)
-            .filter(|p| p.has_signal)
-            .map(|p| &p.bytes[..]);
-        if let Some(w) = self.wave.as_mut() {
-            unsafe {
-                if want_play && !self.muted {
-                    if let Some(pcm) = bytes {
-                        w.play_from(pcm, local);
-                    }
-                } else {
-                    w.stop();
-                }
-            }
-        }
         if want_play {
+            if self.muted || !self.has_signal || self.wave.is_none() {
+                self.audio_stop();
+            } else {
+                unsafe { self.audio_start(local) };
+            }
             self.playing = true;
             self.clock_start = Some(Instant::now());
+        } else {
+            self.audio_stop();
         }
         self.sync_shared();
         Ok(())
@@ -245,20 +225,18 @@ impl Worker {
         self.finished = true;
         self.clock_start = None;
         self.pos_at_clock = self.duration;
-        if let Some(w) = self.wave.as_ref() {
-            unsafe { w.stop() };
-        }
+        self.audio_stop();
         self.sync_shared();
     }
 
     /// Switches the active audio track without restarting the video. When
     /// playing, the new track starts at the current playback position.
     pub(crate) fn switch_audio_track(&mut self, track: usize) {
-        if self.pcms.is_empty() {
+        if self.tracks.is_empty() {
             return;
         }
-        let track = track.min(self.pcms.len() - 1);
-        if track == self.active_track() && self.wave.is_some() == self.pcms[track].has_signal {
+        let track = track.min(self.tracks.len() - 1);
+        if track == self.active_track() {
             self.audio_track = track;
             self.sync_shared();
             return;
@@ -266,25 +244,31 @@ impl Worker {
         let pos_now = self.current_pos();
         let was_playing = self.playing && !self.finished;
         self.wave = None;
+        self.pcm = None;
         self.audio_track = track;
-        let wave = if self.pcms[track].has_signal {
-            match unsafe { WaveOut::new(&self.pcms[track]) } {
-                Ok(w) => Some(w),
-                Err(e) => {
-                    log::warn(&format!("Player: audio not available ({e:#})."));
-                    None
-                }
+        unsafe { self.load_track(track) };
+        let wave = if self.has_signal {
+            match self.pcm.as_ref() {
+                Some(p) => match unsafe { WaveOut::new(p.channels, p.sample_rate) } {
+                    Ok(w) => Some(w),
+                    Err(e) => {
+                        log::warn(&format!("Player: audio not available ({e:#})."));
+                        None
+                    }
+                },
+                None => None,
             }
         } else {
             None
         };
         self.wave = wave;
+        log::info(&format!(
+            "Player: audio track {track} selected (signal {})",
+            self.has_signal
+        ));
         if was_playing && !self.muted {
             let local = (pos_now - self.session_offset).max(0.0);
-            let bytes = self.pcms.get(track).filter(|p| p.has_signal).map(|p| &p.bytes[..]);
-            if let (Some(w), Some(bytes)) = (self.wave.as_mut(), bytes) {
-                unsafe { w.play_from(bytes, local) };
-            }
+            unsafe { self.audio_start(local) };
         }
         self.sync_shared();
     }

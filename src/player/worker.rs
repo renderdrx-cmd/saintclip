@@ -1,11 +1,11 @@
 //! Worker-Zustand und Basis-Helfer des Player-Threads.
 
-use super::audio::PcmInfo;
 use super::mf_reader::ReaderKeep;
+use super::pcm::PcmReader;
 use super::prelude::*;
 use super::types::Shared;
+use super::wave::{WaveOut, AUDIO_CHUNK_BYTES};
 use super::WM_PLAYER_FRAME;
-use super::wave::WaveOut;
 use super::PlayerFrame;
 
 pub(crate) enum Flow {
@@ -32,12 +32,27 @@ pub(crate) struct Worker {
     pub(crate) vh: u32,
     pub(crate) notify: HWND,
     pub(crate) shared: Arc<Mutex<Shared>>,
-    /// Audio output. Declared BEFORE the PCM buffers so it is dropped first:
-    /// its prepared headers point into the PCM bytes. WaveOut also holds an
-    /// Arc to the bytes, so the data survives until the device is closed.
+    /// Audio output. Declared BEFORE the streaming reader so it is dropped
+    /// first: its prepared headers point into the small audio buffers.
     pub(crate) wave: Option<WaveOut>,
-    /// All decoded audio tracks in file order (0 = game sound, 1 = mic).
-    pub(crate) pcms: Vec<PcmInfo>,
+    /// File of the current part (for opening the audio stream).
+    pub(crate) path: PathBuf,
+    /// Audio stream indices of the current part in file order
+    /// (0 = game sound, 1 = microphone).
+    pub(crate) tracks: Vec<u32>,
+    /// Streaming PCM reader for the active audio track. Decodes on demand in
+    /// small chunks; nothing is preloaded for the whole file.
+    pub(crate) pcm: Option<PcmReader>,
+    /// True when the active track has audible signal (checked on a short
+    /// prefix right after the track reader was opened).
+    pub(crate) has_signal: bool,
+    /// End of the active audio track reached: nothing more to queue.
+    pub(crate) audio_eos: bool,
+    /// Reused scratch buffer for one PCM chunk (bounded).
+    pub(crate) scratch: Vec<u8>,
+    /// Counters for the close log: how much PCM was streamed to the device.
+    pub(crate) audio_chunks: u64,
+    pub(crate) audio_bytes: u64,
     /// Active audio track index.
     pub(crate) audio_track: usize,
     /// Total duration of all parts in seconds.
@@ -66,24 +81,112 @@ impl Worker {
 
     /// Active track index, clamped to the available tracks.
     pub(crate) fn active_track(&self) -> usize {
-        if self.pcms.is_empty() {
+        if self.tracks.is_empty() {
             0
         } else {
-            self.audio_track.min(self.pcms.len() - 1)
+            self.audio_track.min(self.tracks.len() - 1)
         }
     }
 
     /// True when the active track has audible signal and a wave output.
     pub(crate) fn has_audio(&self) -> bool {
-        self.pcms
-            .get(self.active_track())
-            .is_some_and(|p| p.has_signal)
-            && self.wave.is_some()
+        self.has_signal && self.wave.is_some()
+    }
+
+    /// Opens the streaming PCM reader for `track` and checks a short prefix
+    /// (one audio chunk, 0.25 s) for signal. Bounded work, no full decode.
+    pub(crate) unsafe fn load_track(&mut self, track: usize) {
+        self.pcm = None;
+        self.has_signal = false;
+        self.audio_eos = false;
+        let Some(&stream) = self.tracks.get(track) else {
+            return;
+        };
+        let Some(mut pcm) = PcmReader::open(&self.path, stream) else {
+            return;
+        };
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let peak = pcm.peak_prefix(scratch.len(), &mut scratch);
+        self.scratch = scratch;
+        self.has_signal = peak > 0.0005;
+        self.pcm = Some(pcm);
+    }
+
+    /// Starts (or restarts) audio playback at `local_secs` inside the current
+    /// part: resets the device, seeks the audio stream and fills the small
+    /// buffer queue.
+    pub(crate) unsafe fn audio_start(&mut self, local_secs: f64) {
+        self.audio_eos = false;
+        if self.wave.is_none() || self.pcm.is_none() {
+            return;
+        }
+        if let Some(w) = self.wave.as_mut() {
+            w.reset();
+        }
+        let mut ok = self.pcm.as_mut().map(|p| p.seek(local_secs)).unwrap_or(false);
+        if !ok {
+            // Reader cannot seek: open it again and try once more.
+            let track = self.active_track();
+            if let Some(&stream) = self.tracks.get(track) {
+                self.pcm = PcmReader::open(&self.path, stream);
+                ok = self
+                    .pcm
+                    .as_mut()
+                    .map(|p| p.seek(local_secs))
+                    .unwrap_or(false);
+            }
+            if !ok {
+                log::warn("Player: audio stream could not seek; playing audio from the start.");
+                self.pcm = None;
+                return;
+            }
+        }
+        self.audio_pump();
+    }
+
+    /// Stops the device and returns its buffers (kept prepared for reuse).
+    pub(crate) fn audio_stop(&mut self) {
+        if let Some(w) = self.wave.as_ref() {
+            unsafe { w.stop() };
+        }
+    }
+
+    /// Refills all free audio buffers with freshly decoded PCM. Called from
+    /// the playback loop (every video frame and every wait slice), so the
+    /// queue never runs empty while the CPU is busy with the video.
+    pub(crate) fn audio_pump(&mut self) {
+        if self.audio_eos {
+            return;
+        }
+        if self.wave.is_none() || self.pcm.is_none() {
+            return;
+        }
+        let mut scratch = std::mem::take(&mut self.scratch);
+        loop {
+            let (Some(wave), Some(pcm)) = (self.wave.as_mut(), self.pcm.as_mut()) else {
+                break;
+            };
+            if wave.free_slots() == 0 {
+                break;
+            }
+            let n = unsafe { pcm.read_into(&mut scratch[..AUDIO_CHUNK_BYTES]) };
+            if n == 0 {
+                self.audio_eos = true;
+                break;
+            }
+            let queued = unsafe { wave.write_chunk(&scratch[..n]) };
+            if !queued {
+                break;
+            }
+            self.audio_chunks += 1;
+            self.audio_bytes += n as u64;
+        }
+        self.scratch = scratch;
     }
 
     pub(crate) fn sync_shared(&self) {
         let has_audio = self.has_audio();
-        let tracks = self.pcms.len().min(u8::MAX as usize) as u8;
+        let tracks = self.tracks.len().min(u8::MAX as usize) as u8;
         let track = self.active_track().min(u8::MAX as usize) as u8;
         if let Ok(mut s) = self.shared.lock() {
             s.duration = self.duration;
