@@ -211,6 +211,11 @@ Segoe UI.
 - Large video area, timeline, Play/Pause (also Space), Sound on/off, -5 s /
   +5 s (also Left/Right), time, star, **Edit**, Open folder, fullscreen, Delete,
   Back (also Esc). Tag chips and a **no audio** chip appear above the video.
+- Hover over the sound button to open a compact vertical volume bar; drag,
+  click or use the mouse wheel for 0-100 % (live), and mute remembers the last
+  level. Drag to 0 mutes; the icon shows mute, low or full.
+- Audio is streamed from the file during playback, so long clips open quickly
+  and the audio is not loaded into RAM at once.
 - Files with two audio tracks get an **Audio: Game / Audio: Microphone** switch
   (default Game); switching keeps the playback position. Files with one audio
   track show no switch.
@@ -826,6 +831,6 @@ Not executed (Windows runtime): Direct2D drawing, theme switch, mouse/keyboard h
   shows a "No preview" placeholder.
 - Game detection is a heuristic (known process names or a fullscreen window of another process); borderless windowed games are recognized by process name.
 - Per-app volume uses Windows process loopback (Windows 10 2004 or newer) and starts one capture thread per active audio app only when app values are set.
-- A long recording keeps its encoded packets in RAM until it stops; the file is written when it stops.
+- A long recording writes its encoded packets into a spool file on disk while it runs and builds the MP4 from that file when it stops; RAM use stays flat. If the spool file cannot be written (for example disk full), the recording stops with a message.
 - Voice clipping needs a Windows speech language pack (English preferred, then German) and fixed command phrases only; no free dictation. It pauses while the player/editor is open and during a long recording.
 - Editor trim is not available for multi-part sessions or photo cards. Re-encode uses the hardware encoder with software fallback.
