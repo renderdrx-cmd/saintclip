@@ -6956,7 +6956,9 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         Some(lang) => log::info(&format!(
             "Voice clipping: speech language available: {lang}"
         )),
-        None => log::info("Voice clipping: no speech language installed."),
+        None => log::info(
+            "Voice clipping: speech recognition not available on this PC. The voice clipping switch stays visible but cannot listen.",
+        ),
     }
     let discord_presence = if discord::app_id_configured() {
         Some(discord::DiscordPresence::start())

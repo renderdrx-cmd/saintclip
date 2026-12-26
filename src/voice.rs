@@ -17,7 +17,12 @@ pub const TEXT_PAUSED: &str = "Voice clipping: paused";
 pub const TEXT_STARTING: &str = "Voice clipping: starting…";
 pub const TEXT_MIC_BUSY: &str = "Voice clipping: microphone in use";
 pub const TEXT_NO_LANGUAGE: &str =
-    "Speech language not installed (Windows Settings → Language → Speech)";
+    "Speech recognition is not available on this PC (install a speech language in Windows Settings)";
+
+/// Highest microphone peak (0.0..1.0) the recognizer still accepts as normal
+/// speech. Below about -30 dBFS peak the Windows recognizer delivers no
+/// results at all, so the UI says so instead of only showing "listening".
+pub const LOW_MIC_PEAK: f32 = 0.0316;
 
 const PHRASES_EN: &[&str] = &["clip that", "clip this", "save clip", "clip it"];
 const PHRASES_DE: &[&str] = &["clip das", "clip speichern"];
@@ -116,6 +121,8 @@ pub enum VoiceStatus {
     Starting,
     Paused,
     Listening,
+    /// Listening, but the microphone peak stayed below about -30 dBFS.
+    LowMic(i32),
     MicrophoneBusy,
     Error(String),
 }
@@ -133,6 +140,9 @@ pub fn status_text(available: bool, enabled: bool, status: &VoiceStatus) -> Stri
         VoiceStatus::Starting => TEXT_STARTING.to_string(),
         VoiceStatus::Paused => TEXT_PAUSED.to_string(),
         VoiceStatus::Listening => TEXT_LISTENING.to_string(),
+        VoiceStatus::LowMic(db) => format!(
+            "Voice clipping: listening, but the microphone is too quiet (peak {db} dBFS); speech recognition needs louder speech"
+        ),
         VoiceStatus::MicrophoneBusy => TEXT_MIC_BUSY.to_string(),
         VoiceStatus::Error(msg) => format!("Voice clipping: {msg}"),
     }
@@ -261,6 +271,11 @@ mod win {
     use windows::Foundation::Collections::IIterable;
     use windows::Foundation::TypedEventHandler;
     use windows::Globalization::Language;
+    use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+    use windows::Win32::Media::Audio::{
+        eCapture, eConsole, IMMDeviceEnumerator, MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::CLSCTX_ALL;
     use windows::Media::SpeechRecognition::{
         SpeechContinuousRecognitionResultGeneratedEventArgs, SpeechContinuousRecognitionSession,
         SpeechRecognitionConfidence, SpeechRecognitionListConstraint,
@@ -287,37 +302,81 @@ mod win {
         Ok(recognizer)
     }
 
+    fn language_tags(
+        list: windows::core::Result<
+            windows::Foundation::Collections::IVectorView<Language>,
+        >,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(list) = list {
+            for l in list {
+                if let Ok(t) = l.LanguageTag() {
+                    out.push(t.to_string_lossy().to_string());
+                }
+            }
+        }
+        out
+    }
+
+    /// Prints which speech recognizer languages Windows reports, so a missing
+    /// speech pack is visible in the log instead of a silent "listening".
     pub(super) fn detect_language() -> Option<String> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let result = (|| -> Option<String> {
-                let mut tags: Vec<String> = Vec::new();
-                if let Ok(list) = SpeechRecognizer::SupportedTopicLanguages() {
-                    for l in list {
-                        if let Ok(t) = l.LanguageTag() {
-                            tags.push(t.to_string_lossy().to_string());
-                        }
+                let topic = language_tags(SpeechRecognizer::SupportedTopicLanguages());
+                let grammar = language_tags(SpeechRecognizer::SupportedGrammarLanguages());
+                let system = SpeechRecognizer::SystemSpeechLanguage()
+                    .ok()
+                    .and_then(|l| l.LanguageTag().ok())
+                    .map(|t| t.to_string_lossy().to_string());
+                crate::log::info(&format!(
+                    "Voice clipping: recognizer languages: topic [{}], grammar [{}], system speech language [{}].",
+                    topic.join(", "),
+                    grammar.join(", "),
+                    system.clone().unwrap_or_default()
+                ));
+                let mut tags = topic;
+                if let Some(s) = system {
+                    if !tags.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
+                        tags.push(s);
                     }
                 }
-                if let Ok(sys) = SpeechRecognizer::SystemSpeechLanguage() {
-                    if let Ok(t) = sys.LanguageTag() {
-                        let s = t.to_string_lossy().to_string();
-                        if !tags.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
-                            tags.push(s);
-                        }
-                    }
-                }
-                let tag = pick_language(&tags)?;
+                let Some(tag) = pick_language(&tags) else {
+                    crate::log::warn(
+                        "Voice clipping: speech recognition is not available on this PC (no English/German speech recognizer installed).",
+                    );
+                    return None;
+                };
                 // Only report a language when the grammar really compiles
                 // (the speech pack for this language is installed).
                 if build_recognizer(&tag).is_ok() {
                     Some(tag)
                 } else {
+                    crate::log::warn(&format!(
+                        "Voice clipping: speech recognition is not available on this PC (speech recognizer for {tag} could not be created)."
+                    ));
                     None
                 }
             })();
             CoUninitialize();
             result
+        }
+    }
+
+    /// Peak meter of the default capture endpoint (the microphone the
+    /// recognizer listens to). No audio stream is opened here: the meter
+    /// works while the recognizer captures the device.
+    fn open_capture_meter() -> Option<IAudioMeterInformation> {
+        unsafe {
+            let enumerator: IMMDeviceEnumerator = windows::Win32::System::Com::CoCreateInstance(
+                &MMDeviceEnumerator,
+                None,
+                CLSCTX_ALL,
+            )
+            .ok()?;
+            let device = enumerator.GetDefaultAudioEndpoint(eCapture, eConsole).ok()?;
+            device.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).ok()
         }
     }
 
@@ -465,11 +524,28 @@ mod win {
                 }
             };
 
+            let meter = open_capture_meter();
             let mut active = false;
             let mut running = false;
+            // Microphone peak since the session started: the Windows
+            // recognizer stays silent when the signal is too quiet, so the
+            // status line says so instead of only "listening".
+            let mut mic_loudest: f32 = 0.0;
+            let mut mic_ticks: u32 = 0;
+            let db = |v: f32| (20.0 * v.max(1e-6).log10()).round() as i32;
             loop {
                 let msg = if active && !running {
                     match rx.recv_timeout(Duration::from_secs(5)) {
+                        Ok(m) => Some(m),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            Some(VoiceCmd::Shutdown)
+                        }
+                    }
+                } else if running {
+                    // Wake up twice a second to watch the microphone level
+                    // while the recognizer is listening.
+                    match rx.recv_timeout(Duration::from_millis(500)) {
                         Ok(m) => Some(m),
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -513,10 +589,48 @@ mod win {
                         }
                     }
                 }
+                if active && running {
+                    mic_ticks = mic_ticks.wrapping_add(1);
+                    if let Some(m) = meter.as_ref() {
+                        if let Ok(p) = unsafe { m.GetPeakValue() } {
+                            if p > mic_loudest {
+                                mic_loudest = p;
+                            }
+                            if mic_ticks >= 16 && mic_loudest < LOW_MIC_PEAK {
+                                if mic_ticks == 16 {
+                                    crate::log::warn(&format!(
+                                        "Voice clipping: the microphone is too quiet (highest peak {} dBFS in the first 8 s); Windows speech recognition needs louder speech.",
+                                        db(mic_loudest)
+                                    ));
+                                }
+                                if mic_ticks % 4 == 0 {
+                                    set_status_if_changed(
+                                        &status,
+                                        VoiceStatus::LowMic(db(mic_loudest)),
+                                    );
+                                }
+                            } else if mic_ticks >= 16
+                                && mic_loudest >= LOW_MIC_PEAK * 3.0
+                                && matches!(
+                                    status.lock().map(|s| s.clone()),
+                                    Ok(VoiceStatus::LowMic(_))
+                                )
+                            {
+                                crate::log::info(&format!(
+                                    "Voice clipping: microphone level is back to normal (peak {} dBFS).",
+                                    db(mic_loudest)
+                                ));
+                                set_status(&status, VoiceStatus::Listening);
+                            }
+                        }
+                    }
+                }
                 if active && !running {
                     match session.StartAsync().and_then(|op| op.get()) {
                         Ok(()) => {
                             running = true;
+                            mic_loudest = 0.0;
+                            mic_ticks = 0;
                             set_status(&status, VoiceStatus::Listening);
                             crate::log::info(&format!(
                                 "Voice clipping: listening (language {}, phrases: {}).",
@@ -633,8 +747,9 @@ mod tests {
     fn status_lines() {
         assert_eq!(
             status_text(false, true, &VoiceStatus::Listening),
-            "Speech language not installed (Windows Settings → Language → Speech)"
+            "Speech recognition is not available on this PC (install a speech language in Windows Settings)"
         );
+        assert!(status_text(true, true, &VoiceStatus::LowMic(-42)).contains("-42 dBFS"));
         assert_eq!(
             status_text(true, false, &VoiceStatus::Listening),
             "Voice clipping: off"
