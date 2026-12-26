@@ -1,8 +1,8 @@
 //! Direct2D/DirectWrite drawing of all views (monochrome, theme colors).
 
 use super::layout::{
-    compute, filter_label, segs_geometry, slider_knob_x, Card, Layout, Rect, SettingsLayout, Widget,
-    WKind, SPACE_1, SPACE_2,
+    compute, filter_label, segs_geometry, slider_knob_x, volume_knob_y, volume_track_bounds, Card,
+    Layout, PlayerLayout, Rect, SettingsLayout, Widget, WKind, SPACE_1, SPACE_2,
 };
 use super::{App, Filter, Tab, View};
 use crate::editor;
@@ -2690,7 +2690,7 @@ impl Renderer {
                     s,
                 )
             }
-            Icon::VolumeOn | Icon::VolumeOff => {
+            Icon::VolumeOn | Icon::VolumeLow | Icon::VolumeOff => {
                 let sx = cx - h * 0.22;
                 let speaker = [
                     (sx - h * 0.62, cy - h * 0.20),
@@ -2707,6 +2707,9 @@ impl Renderer {
                     self.polyline(&w1, hex, alpha, sw)?;
                     let w2 = arc_points(cx + h * 0.05, cy, h * 0.75, -42.0, 42.0, 10);
                     self.polyline(&w2, hex, alpha, sw)?;
+                } else if matches!(icon, Icon::VolumeLow) {
+                    let w1 = arc_points(cx + h * 0.05, cy, h * 0.42, -48.0, 48.0, 8);
+                    self.polyline(&w1, hex, alpha, sw)?;
                 } else {
                     let x0 = cx + h * 0.18;
                     self.line(x0, cy - h * 0.32, x0 + h * 0.56, cy + h * 0.32, hex, alpha, sw)?;
@@ -2941,7 +2944,8 @@ impl Renderer {
                 duration_secs: ed.duration,
                 position_secs: 0.0,
                 playing: false,
-                muted: app.player_muted,
+                muted: false,
+                volume: 1.0,
                 has_audio: false,
                 audio_tracks: 0,
                 audio_track: 0,
@@ -3422,7 +3426,8 @@ impl Renderer {
                 duration_secs: 0.0,
                 position_secs: 0.0,
                 playing: false,
-                muted: app.player_muted,
+                muted: false,
+                volume: 1.0,
                 has_audio: false,
                 audio_tracks: 0,
                 audio_track: 0,
@@ -3755,14 +3760,18 @@ impl Renderer {
             )?;
         }
 
-        let mute_hover = p.mute.contains(mouse.0, mouse.1);
+        let volume_open = app.volume_bar_open() && snap.has_audio && !is_photo;
+        let mute_hover = p.mute.contains(mouse.0, mouse.1)
+            || (volume_open && p.volume.contains(mouse.0, mouse.1));
         if mute_hover {
             self.fill_round(p.mute, RADIUS_SM * s, t.text, 0.07)?;
         }
-        let mute_icon = if snap.has_audio && !snap.muted {
-            Icon::VolumeOn
-        } else {
+        let mute_icon = if !snap.has_audio || snap.muted {
             Icon::VolumeOff
+        } else if snap.volume < 0.5 {
+            Icon::VolumeLow
+        } else {
+            Icon::VolumeOn
         };
         let mute_color = if !snap.has_audio {
             t.dimmed
@@ -3772,6 +3781,45 @@ impl Renderer {
             t.secondary
         };
         self.draw_icon(mute_icon, p.mute, mute_color, 1.0, s)?;
+        if volume_open {
+            self.draw_volume_bar(p, snap.volume, t, s)?;
+        }
+        Ok(())
+    }
+
+    /// Compact vertical volume bar above the mute icon: one quiet surface,
+    /// a thin track and a knob. No text, no tooltip, theme colours only.
+    fn draw_volume_bar(
+        &self,
+        p: &PlayerLayout,
+        level: f32,
+        t: &Theme,
+        s: f32,
+    ) -> Result<()> {
+        let r = p.volume;
+        self.surface(r, RADIUS_MD, t, s)?;
+        let (top, bottom) = volume_track_bounds(r, s);
+        let cx = r.x + r.w * 0.5;
+        let th = 3.0 * s;
+        let track_color = mix(t.bg, t.text, 0.14);
+        self.fill_round(
+            Rect::new(cx - th * 0.5, top, th, (bottom - top).max(1.0)),
+            th * 0.5,
+            track_color,
+            1.0,
+        )?;
+        let ky = volume_knob_y(r, s, level);
+        let fill_top = ky.min(bottom);
+        let fill_h = (bottom - fill_top).max(0.0);
+        if fill_h > 0.0 {
+            self.fill_round(
+                Rect::new(cx - th * 0.5, fill_top, th, fill_h),
+                th * 0.5,
+                t.text,
+                1.0,
+            )?;
+        }
+        self.fill_circle(cx, ky, 5.0 * s, t.text, 1.0)?;
         Ok(())
     }
 
@@ -3848,6 +3896,7 @@ enum Icon {
     Back5,
     Plus5,
     VolumeOn,
+    VolumeLow,
     VolumeOff,
     Prev,
     Next,

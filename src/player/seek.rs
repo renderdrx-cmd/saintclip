@@ -102,7 +102,7 @@ impl Worker {
         if was_playing {
             self.playing = true;
             self.clock_start = Some(Instant::now());
-            if !self.muted {
+            if self.volume.gain() > 0.0 {
                 unsafe { self.audio_start(0.0) };
             }
         }
@@ -192,7 +192,7 @@ impl Worker {
         }
 
         if want_play {
-            if self.muted || !self.has_signal || self.wave.is_none() {
+            if self.volume.gain() <= 0.0 || !self.has_signal || self.wave.is_none() {
                 self.audio_stop();
             } else {
                 unsafe { self.audio_start(local) };
@@ -214,7 +214,7 @@ impl Worker {
         self.pos_at_clock = pos;
         self.clock_start = None;
         self.playing = false;
-        if let Some(w) = self.wave.as_ref() {
+        if let Some(w) = self.wave.as_mut() {
             unsafe { w.pause() };
         }
         self.sync_shared();
@@ -266,7 +266,7 @@ impl Worker {
             "Player: audio track {track} selected (signal {})",
             self.has_signal
         ));
-        if was_playing && !self.muted {
+        if was_playing && self.volume.gain() > 0.0 {
             let local = (pos_now - self.session_offset).max(0.0);
             unsafe { self.audio_start(local) };
         }

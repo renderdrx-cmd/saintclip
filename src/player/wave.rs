@@ -3,14 +3,17 @@
 //! The player streams the PCM data: at most `AUDIO_BUFFERS` small buffers are
 //! queued in the audio device. Each finished buffer is refilled with newly
 //! decoded PCM, so memory stays the same for a 20-second clip and for a
-//! 30-minute recording.
+//! 30-minute recording. The playback level is applied while copying: every
+//! sample is scaled by the current gain (0 = digital silence, 1 = unchanged).
 
 use super::prelude::*;
+use super::volume::scale_pcm_i16;
+
+/// Header flags from mmeapi.h.
+const WHDR_PREPARED: u32 = 0x0000_0002;
 
 /// WAVERR_STILLPLAYING: the buffer is still queued in the audio device.
 const WAVERR_STILLPLAYING: u32 = 33;
-/// WHDR_PREPARED flag in WAVEHDR.dwFlags.
-const WHDR_PREPARED: u32 = 0x2;
 /// WHDR_INQUEUE flag in WAVEHDR.dwFlags.
 const WHDR_INQUEUE: u32 = 0x10;
 
@@ -97,9 +100,10 @@ impl WaveOut {
             .count()
     }
 
-    /// Copies PCM into the next free buffer and queues it. False when no
-    /// buffer is free, the data is empty or the device rejects it.
-    pub(super) unsafe fn write_chunk(&mut self, data: &[u8]) -> bool {
+    /// Copies PCM with `gain` (0..=1) applied into the next free buffer and
+    /// queues it. False when no buffer is free, the data is empty or the
+    /// device rejects it.
+    pub(super) unsafe fn write_chunk(&mut self, data: &[u8], gain: f32) -> bool {
         if data.is_empty() || data.len() > self.chunk_bytes {
             return false;
         }
@@ -122,7 +126,7 @@ impl WaveOut {
                     return false;
                 }
             }
-            self.bufs[i][..data.len()].copy_from_slice(data);
+            scale_pcm_i16(data, &mut self.bufs[i][..data.len()], gain);
             if waveOutWrite(self.handle, hdr, size_of::<WAVEHDR>() as u32) != 0 {
                 return false;
             }
@@ -138,12 +142,13 @@ impl WaveOut {
         self.next = 0;
     }
 
-    pub(super) unsafe fn pause(&self) {
+    pub(super) unsafe fn pause(&mut self) {
         let _ = waveOutPause(self.handle);
     }
 
-    pub(super) unsafe fn stop(&self) {
+    pub(super) unsafe fn stop(&mut self) {
         let _ = waveOutReset(self.handle);
+        self.next = 0;
     }
 
     /// Stops the device, waits until every buffer is returned and unprepared

@@ -43,6 +43,7 @@ use std::sync::{Arc, Mutex};
 use std::fs;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -59,8 +60,9 @@ use windows::Win32::System::ProcessStatus::{
 use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, HOT_KEY_MODIFIERS,
-    MOD_NOREPEAT, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_SHIFT,
+    GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
+    HOT_KEY_MODIFIERS, MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_LWIN,
+    VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     Common::COMDLG_FILTERSPEC, DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog,
@@ -79,6 +81,14 @@ const HKID_GAME_TOGGLE: i32 = 13;
 const TIMER_ID: usize = 1;
 /// Short fade for overlays (draw.rs sets and clears this timer).
 const ANIM_TIMER_ID: usize = 3;
+/// Hover/open/close timer of the player volume bar.
+const VOLUME_TIMER_ID: usize = 4;
+/// Hover delay before the volume bar opens.
+const VOLUME_OPEN_DELAY: Duration = Duration::from_millis(160);
+/// Grace period after leaving the icon/bar before it closes.
+const VOLUME_HIDE_DELAY: Duration = Duration::from_millis(220);
+/// WM_MOUSELEAVE is not exported by the windows crate; value from WinUser.h.
+const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Message to the running instance: bring the window to the front.
 pub const WM_SHOW_FROM_SECOND: u32 = WM_APP + 2;
 /// Internal message: process one import file, then post again.
@@ -450,7 +460,11 @@ pub struct App {
     photo_seq: u64,
     player_path: Option<PathBuf>,
     player_frame: Option<PlayerFrame>,
-    player_muted: bool,
+    /// Volume bar above the player mute icon (hover/drag state).
+    volume_open: bool,
+    volume_hover_since: Option<Instant>,
+    volume_close_at: Option<Instant>,
+    volume_drag: bool,
     editor: Option<EditorState>,
     editor_rx: Option<std::sync::mpsc::Receiver<Result<editor::SaveDone, String>>>,
     /// Join handle of the running editor export thread, so exit can wait for it.
@@ -4310,6 +4324,13 @@ impl App {
             self.player_seek_to(x);
         } else if !photo_mode && p.audio_track.w > 0.0 && p.audio_track.contains(x, y) {
             self.player_toggle_audio_track();
+        } else if !photo_mode && self.volume_bar_open() && p.volume.contains(x, y) {
+            self.volume_drag = true;
+            self.volume_close_at = None;
+            unsafe {
+                SetCapture(self.hwnd);
+            }
+            self.drag_volume_to(y);
         } else if !photo_mode && p.mute.contains(x, y) {
             self.player_toggle_mute();
         } else if p.fullscreen.contains(x, y) {
@@ -4369,6 +4390,13 @@ impl App {
         if let Some(key) = self.audio_drag.clone() {
             self.drag_audio_to(&key, x);
         }
+        if self.view == View::Player {
+            self.track_mouse_leave();
+            if self.volume_drag {
+                self.drag_volume_to(y);
+            }
+            self.update_volume_hover(x, y);
+        }
         self.invalidate();
     }
 
@@ -4378,9 +4406,25 @@ impl App {
         if let Some(ed) = self.editor.as_mut() {
             ed.dragging = None;
         }
+        if self.volume_drag {
+            self.volume_drag = false;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            let (mx, my) = self.mouse;
+            self.update_volume_hover(mx, my);
+        }
         if self.drag.is_some() || self.audio_drag.is_some() {
             self.finish_drag();
         }
+    }
+
+    fn on_mouse_leave(&mut self) {
+        self.mouse = (-10000.0, -10000.0);
+        if self.view == View::Player && !self.volume_drag {
+            self.update_volume_hover(-10000.0, -10000.0);
+        }
+        self.invalidate();
     }
 
     fn on_mouse_wheel(&mut self, delta: i16) {
@@ -4434,7 +4478,24 @@ impl App {
                     - (delta as f32 / 120.0) * step)
                     .clamp(0.0, l.settings.max_scroll);
             }
-            View::Player => {}
+            View::Player => {
+                if self.volume_bar_open() {
+                    let l = compute(self);
+                    if l.player.volume.contains(self.mouse.0, self.mouse.1) {
+                        let steps = delta as f32 / 120.0;
+                        if let Some(p) = &self.player {
+                            let snap = p.snapshot();
+                            if snap.has_audio {
+                                p.set_volume(
+                                    snap.volume + steps * crate::player::WHEEL_STEP,
+                                );
+                            }
+                        }
+                        self.invalidate();
+                        return;
+                    }
+                }
+            }
         }
         self.invalidate();
     }
@@ -4457,7 +4518,8 @@ impl App {
         self.photo = None;
         self.player_frame = None;
         self.player_path = None;
-        match Player::open_parts(paths, self.hwnd, self.player_muted) {
+        self.reset_volume_ui();
+        match Player::open_parts(paths, self.hwnd, false) {
             Ok(player) => {
                 log::info(&format!("Player opened: {} ({} part(s))", primary.display(), paths.len()));
                 self.player_frame = player.take_frame();
@@ -4533,6 +4595,7 @@ impl App {
     }
 
     fn close_player(&mut self) {
+        self.reset_volume_ui();
         self.detach_editor();
         if self.player.take().is_some() {
             log::info("Player closed; decoder and audio released.");
@@ -4569,11 +4632,166 @@ impl App {
     }
 
     fn player_toggle_mute(&mut self) {
-        self.player_muted = !self.player_muted;
         if let Some(p) = &self.player {
-            p.set_muted(self.player_muted);
+            p.toggle_mute();
         }
         self.invalidate();
+    }
+
+    // ------------------------------------------------------------------
+    // Player volume bar
+    // ------------------------------------------------------------------
+
+    /// True while the vertical volume bar is shown above the mute icon.
+    pub(crate) fn volume_bar_open(&self) -> bool {
+        self.volume_open
+            && self.view == View::Player
+            && self.editor.is_none()
+            && self.photo.is_none()
+    }
+
+    fn volume_timer_start(&self) {
+        unsafe {
+            let _ = SetTimer(self.hwnd, VOLUME_TIMER_ID, 15, None);
+        }
+    }
+
+    fn volume_timer_stop(&self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, VOLUME_TIMER_ID);
+        }
+    }
+
+    fn reset_volume_ui(&mut self) {
+        self.volume_open = false;
+        self.volume_hover_since = None;
+        self.volume_close_at = None;
+        self.volume_drag = false;
+        self.volume_timer_stop();
+    }
+
+    /// Hover area: mute icon, bar and the small bridge between them, so the
+    /// pointer can travel from the icon to the bar without closing it.
+    fn volume_hit(&self, l: &Layout, x: f32, y: f32) -> bool {
+        let p = &l.player;
+        if p.mute.contains(x, y) || p.volume.contains(x, y) {
+            return true;
+        }
+        let left = p.volume.x.min(p.mute.x);
+        let right = p.volume.right().max(p.mute.right());
+        let top = p.volume.bottom();
+        let bottom = p.mute.y;
+        if bottom <= top {
+            return false;
+        }
+        Rect::new(left, top, right - left, bottom - top).contains(x, y)
+    }
+
+    fn update_volume_hover(&mut self, x: f32, y: f32) {
+        let player_view =
+            self.view == View::Player && self.editor.is_none() && self.photo.is_none();
+        let has_audio = player_view
+            && self
+                .player
+                .as_ref()
+                .is_some_and(|p| p.snapshot().has_audio);
+        if !has_audio {
+            if self.volume_open
+                || self.volume_hover_since.is_some()
+                || self.volume_close_at.is_some()
+                || self.volume_drag
+            {
+                self.reset_volume_ui();
+                self.invalidate();
+            }
+            return;
+        }
+        let l = compute(self);
+        if self.volume_drag {
+            self.volume_close_at = None;
+            if !self.volume_open {
+                self.volume_open = true;
+                self.invalidate();
+            }
+            self.volume_timer_stop();
+            return;
+        }
+        if self.volume_hit(&l, x, y) {
+            self.volume_close_at = None;
+            if self.volume_open {
+                self.volume_timer_stop();
+            } else if self.volume_hover_since.is_none() {
+                self.volume_hover_since = Some(Instant::now());
+                self.volume_timer_start();
+            }
+        } else {
+            self.volume_hover_since = None;
+            if self.volume_open {
+                if self.volume_close_at.is_none() {
+                    self.volume_close_at = Some(Instant::now() + VOLUME_HIDE_DELAY);
+                    self.volume_timer_start();
+                }
+            } else {
+                self.volume_timer_stop();
+            }
+        }
+    }
+
+    fn volume_hover_tick(&mut self) {
+        let now = Instant::now();
+        let mut changed = false;
+        let mut keep = false;
+        if !self.volume_open {
+            if let Some(t0) = self.volume_hover_since {
+                if now.duration_since(t0) >= VOLUME_OPEN_DELAY {
+                    self.volume_open = true;
+                    self.volume_hover_since = None;
+                    self.volume_close_at = None;
+                    changed = true;
+                } else {
+                    keep = true;
+                }
+            }
+        }
+        if self.volume_open {
+            if let Some(deadline) = self.volume_close_at {
+                if now >= deadline {
+                    self.volume_open = false;
+                    self.volume_close_at = None;
+                    changed = true;
+                } else {
+                    keep = true;
+                }
+            }
+        }
+        if !keep {
+            self.volume_timer_stop();
+        }
+        if changed {
+            self.invalidate();
+        }
+    }
+
+    fn drag_volume_to(&mut self, y: f32) {
+        let l = compute(self);
+        let p = &l.player;
+        let level = layout::volume_level_from_y(p.volume, self.scale, y);
+        if let Some(player) = &self.player {
+            player.set_volume(level);
+        }
+        self.invalidate();
+    }
+
+    fn track_mouse_leave(&self) {
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: self.hwnd,
+            dwHoverTime: 0,
+        };
+        unsafe {
+            let _ = TrackMouseEvent(&mut tme);
+        }
     }
 
     fn player_toggle_audio_track(&mut self) {
@@ -4603,6 +4821,7 @@ impl App {
     // ------------------------------------------------------------------
 
     fn open_editor(&mut self, path: &Path) {
+        self.reset_volume_ui();
         if self.clips.iter().any(|c| {
             c.parts.len() >= 2 && (c.path == path || c.parts.iter().any(|p| p.path == path))
         }) {
@@ -6724,6 +6943,8 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 if !active {
                     let _ = KillTimer(hwnd, ANIM_TIMER_ID);
                 }
+            } else if wparam.0 == VOLUME_TIMER_ID {
+                app.volume_hover_tick();
             }
             LRESULT(0)
         }
@@ -6756,6 +6977,10 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         }
         WM_LBUTTONUP => {
             app.on_mouse_up();
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            app.on_mouse_leave();
             LRESULT(0)
         }
         WM_RBUTTONUP => {
@@ -7036,7 +7261,10 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         photo_seq: 0,
         player_path: None,
         player_frame: None,
-        player_muted: false,
+        volume_open: false,
+        volume_hover_since: None,
+        volume_close_at: None,
+        volume_drag: false,
         editor: None,
         editor_rx: None,
         editor_join: None,

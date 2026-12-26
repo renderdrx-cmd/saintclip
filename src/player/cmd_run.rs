@@ -46,19 +46,18 @@ impl Worker {
                 }
                 return Flow::Continue;
             }
-            Cmd::SetMuted(muted) => {
-                if self.muted == muted {
+            Cmd::SetVolume(level) => {
+                let before = self.volume.gain();
+                if !self.volume.set_level(level) {
                     return Flow::Continue;
                 }
-                self.muted = muted;
-                let pos_now = self.current_pos();
-                let was_playing = self.playing && !self.finished;
-                if muted {
-                    self.audio_stop();
-                } else if was_playing && self.has_signal && self.wave.is_some() {
-                    let local = (pos_now - self.session_offset).max(0.0);
-                    unsafe { self.audio_start(local) };
-                }
+                self.on_gain_changed(before);
+                self.sync_shared();
+            }
+            Cmd::ToggleMute => {
+                let before = self.volume.gain();
+                self.volume.toggle_mute();
+                self.on_gain_changed(before);
                 self.sync_shared();
             }
             Cmd::SetAudioTrack(track) => {
@@ -66,6 +65,34 @@ impl Worker {
             }
         }
         Flow::Continue
+    }
+
+    /// Applies a gain change to the running output. The buffers already queued
+    /// in the device still carry the old gain, so every audible change
+    /// restarts the streamed output at the current position with the new gain
+    /// (reset, seek, refill). Mute or level 0 stops the device right away.
+    pub(crate) fn on_gain_changed(&mut self, before_gain: f32) {
+        let gain = self.volume.gain();
+        if (gain - before_gain).abs() < 1e-6 {
+            return;
+        }
+        let was_audible = before_gain > 0.0;
+        let now_audible = gain > 0.0;
+        if was_audible && !now_audible {
+            log::info("Player: audio muted (gain 0).");
+        } else if !was_audible && now_audible {
+            log::info(&format!(
+                "Player: audio audible again ({:.0} %).",
+                gain * 100.0
+            ));
+        }
+        if !now_audible {
+            self.audio_stop();
+        } else if self.playing && !self.finished && self.has_signal && self.wave.is_some() {
+            let pos_now = self.current_pos();
+            let local = (pos_now - self.session_offset).max(0.0);
+            unsafe { self.audio_start(local) };
+        }
     }
 
     pub(crate) fn run(&mut self, rx: Receiver<Cmd>) {

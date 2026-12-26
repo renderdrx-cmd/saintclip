@@ -4,6 +4,7 @@ use super::mf_reader::ReaderKeep;
 use super::pcm::PcmReader;
 use super::prelude::*;
 use super::types::Shared;
+use super::volume::VolumeState;
 use super::wave::{WaveOut, AUDIO_CHUNK_BYTES};
 use super::WM_PLAYER_FRAME;
 use super::PlayerFrame;
@@ -58,7 +59,8 @@ pub(crate) struct Worker {
     /// Total duration of all parts in seconds.
     pub(crate) duration: f64,
     pub(crate) playing: bool,
-    pub(crate) muted: bool,
+    /// Playback level and mute state (applies live to the running output).
+    pub(crate) volume: VolumeState,
     pub(crate) finished: bool,
     pub(crate) pos_at_clock: f64,
     pub(crate) clock_start: Option<Instant>,
@@ -146,14 +148,15 @@ impl Worker {
 
     /// Stops the device and returns its buffers (kept prepared for reuse).
     pub(crate) fn audio_stop(&mut self) {
-        if let Some(w) = self.wave.as_ref() {
+        if let Some(w) = self.wave.as_mut() {
             unsafe { w.stop() };
         }
     }
 
-    /// Refills all free audio buffers with freshly decoded PCM. Called from
-    /// the playback loop (every video frame and every wait slice), so the
-    /// queue never runs empty while the CPU is busy with the video.
+    /// Refills all free audio buffers with freshly decoded PCM, scaled by the
+    /// current volume gain. Called from the playback loop (every video frame
+    /// and every wait slice), so the queue never runs empty while the CPU is
+    /// busy with the video.
     pub(crate) fn audio_pump(&mut self) {
         if self.audio_eos {
             return;
@@ -161,6 +164,7 @@ impl Worker {
         if self.wave.is_none() || self.pcm.is_none() {
             return;
         }
+        let gain = self.volume.gain();
         let mut scratch = std::mem::take(&mut self.scratch);
         loop {
             let (Some(wave), Some(pcm)) = (self.wave.as_mut(), self.pcm.as_mut()) else {
@@ -174,7 +178,7 @@ impl Worker {
                 self.audio_eos = true;
                 break;
             }
-            let queued = unsafe { wave.write_chunk(&scratch[..n]) };
+            let queued = unsafe { wave.write_chunk(&scratch[..n], gain) };
             if !queued {
                 break;
             }
@@ -193,7 +197,7 @@ impl Worker {
             s.pos_at_clock = self.pos_at_clock;
             s.clock_start = self.clock_start;
             s.playing = self.playing;
-            s.muted = self.muted;
+            s.volume = self.volume;
             s.finished = self.finished;
             s.hw_decode = self.hw_decode;
             s.has_audio = has_audio;

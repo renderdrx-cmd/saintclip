@@ -5,6 +5,7 @@ use super::mf_reader::{create_video_reader, video_dimensions, ReaderKeep};
 use super::pcm::list_audio_streams;
 use super::prelude::*;
 use super::types::{Cmd, Shared};
+use super::volume::VolumeState;
 use super::wave::{WaveOut, AUDIO_CHUNK_BYTES};
 use super::worker::Worker;
 use super::PlayerFrame;
@@ -202,7 +203,7 @@ pub fn worker_main(
         audio_track: 0,
         duration: total_duration,
         playing: false,
-        muted,
+        volume: VolumeState::from_muted(muted),
         finished: false,
         pos_at_clock: 0.0,
         clock_start: None,

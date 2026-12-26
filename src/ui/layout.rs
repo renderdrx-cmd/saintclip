@@ -166,6 +166,8 @@ pub struct PlayerLayout {
     pub timeline: Rect,
     pub time: Rect,
     pub mute: Rect,
+    /// Vertical volume bar that opens above the mute icon on hover.
+    pub volume: Rect,
     /// Audio track switch (game / microphone) when the file has two tracks.
     pub audio_track: Rect,
     /// Previous/next image buttons in the photo view.
@@ -884,6 +886,16 @@ fn compute_player(app: &super::App, s: f32, w: f32, h: f32) -> PlayerLayout {
     let minus5 = Rect::new(play.right() + px(SPACE_2, s), ctrl_y, px(52.0, s), ctrl_h);
     let plus5 = Rect::new(minus5.right() + px(SPACE_2, s), ctrl_y, px(52.0, s), ctrl_h);
     let mute = Rect::new(w - pad - px(56.0, s), ctrl_y, px(56.0, s), ctrl_h);
+    // Compact volume bar centered above the mute icon; it sits over the
+    // video area and never overlaps the control row.
+    let vol_w = px(28.0, s);
+    let vol_h = px(116.0, s);
+    let volume = Rect::new(
+        mute.x + (mute.w - vol_w) * 0.5,
+        (mute.y - px(SPACE_2, s) - vol_h).max(px(SPACE_2, s)),
+        vol_w,
+        vol_h,
+    );
     let time = Rect::new(mute.x - px(SPACE_2, s) - px(112.0, s), ctrl_y, px(112.0, s), ctrl_h);
     let show_track = app.photo.is_none()
         && app
@@ -937,6 +949,7 @@ fn compute_player(app: &super::App, s: f32, w: f32, h: f32) -> PlayerLayout {
         timeline,
         time,
         mute,
+        volume,
         audio_track,
         prev,
         next,
@@ -2119,4 +2132,23 @@ pub fn slider_fraction(rect: Rect, scale: f32, mx: f32) -> f32 {
 pub fn slider_knob_x(rect: Rect, scale: f32, frac: f32) -> f32 {
     let inset = 8.0 * scale;
     rect.x + inset + frac.clamp(0.0, 1.0) * (rect.w - 2.0 * inset).max(1.0)
+}
+
+/// Vertical track bounds (top = 100 %, bottom = 0 %) inside the player
+/// volume bar.
+pub fn volume_track_bounds(rect: Rect, scale: f32) -> (f32, f32) {
+    let inset = 12.0 * scale;
+    (rect.y + inset, rect.bottom() - inset)
+}
+
+/// Volume level 0..1 from the mouse y position inside the volume bar.
+pub fn volume_level_from_y(rect: Rect, scale: f32, my: f32) -> f32 {
+    let (top, bottom) = volume_track_bounds(rect, scale);
+    crate::player::level_from_y(my, top, bottom)
+}
+
+/// Knob y position for a volume level 0..1 inside the volume bar.
+pub fn volume_knob_y(rect: Rect, scale: f32, level: f32) -> f32 {
+    let (top, bottom) = volume_track_bounds(rect, scale);
+    crate::player::y_from_level(level, top, bottom)
 }

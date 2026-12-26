@@ -18,12 +18,15 @@ mod pcm;
 mod seek;
 mod session;
 mod types;
+mod volume;
 mod wave;
 mod worker;
 
 use prelude::*;
 use types::{Cmd, Shared};
 pub use types::{audio_track_label, next_audio_track, PlayerFrame, PlayerSnapshot};
+pub(crate) use volume::{level_from_y, y_from_level, WHEEL_STEP};
+use volume::VolumeState;
 pub use session::worker_main;
 
 /// Nachricht an das Hauptfenster: neues Videobild liegt in `Player::take_frame`.
@@ -50,7 +53,7 @@ impl Player {
             pos_at_clock: 0.0,
             clock_start: None,
             playing: false,
-            muted,
+            volume: VolumeState::from_muted(muted),
             has_audio: false,
             audio_tracks: 0,
             audio_track: 0,
@@ -147,8 +150,14 @@ impl Player {
         let _ = self.tx.send(Cmd::Seek(frac.clamp(0.0, 1.0)));
     }
 
-    pub fn set_muted(&self, muted: bool) {
-        let _ = self.tx.send(Cmd::SetMuted(muted));
+    /// Sets the playback level (0..=1); a value above 0 unmutes.
+    pub fn set_volume(&self, level: f32) {
+        let _ = self.tx.send(Cmd::SetVolume(level));
+    }
+
+    /// Mute click: toggles mute and remembers/restores the old level.
+    pub fn toggle_mute(&self) {
+        let _ = self.tx.send(Cmd::ToggleMute);
     }
 
     /// Switches the active audio track (0 = game sound, 1 = microphone).
@@ -165,6 +174,7 @@ impl Player {
                     position_secs: 0.0,
                     playing: false,
                     muted: false,
+                    volume: 1.0,
                     has_audio: false,
                     audio_tracks: 0,
                     audio_track: 0,
@@ -178,7 +188,8 @@ impl Player {
             duration_secs: s.duration,
             position_secs: s.position(),
             playing: s.playing,
-            muted: s.muted,
+            muted: s.volume.is_muted(),
+            volume: s.volume.shown_level(),
             has_audio: s.has_audio,
             audio_tracks: s.audio_tracks,
             audio_track: s.audio_track,
