@@ -1370,6 +1370,12 @@ impl App {
                 parts: Vec::new(),
             });
         }
+        // Library fallback: every video/photo found on disk is listed in
+        // library.json, also when it has no tags, album or import flag (file
+        // name, date and size come from the file itself).
+        for clip in &raw {
+            lib_changed |= self.library.ensure_listed(&clip.path, clip.size_bytes);
+        }
         for clip in &mut raw {
             clip.session_id = self.library.session_id(&clip.path);
         }

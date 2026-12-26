@@ -553,20 +553,33 @@ impl Library {
         self.clip(path).map(|c| c.imported).unwrap_or(false)
     }
 
-    /// Replaces the tag list of a clip. Empty meta for non-imported clips with
-    /// no album is removed again.
+    /// Lists one existing clip in the library with file name, date and size
+    /// (the file list itself is scanned from disk). Clips without any metadata
+    /// stay listed with an empty tag and album list, so nothing on disk is
+    /// missing from library.json. Returns true when the entry was added or its
+    /// stored size was filled in.
+    pub fn ensure_listed(&mut self, path: &Path, size_bytes: u64) -> bool {
+        if let Some(existing) = self.clip_mut(path) {
+            if existing.size_bytes == 0 && size_bytes > 0 {
+                existing.size_bytes = size_bytes;
+                return true;
+            }
+            return false;
+        }
+        self.clips.push(ClipMeta {
+            path: path.to_string_lossy().into_owned(),
+            size_bytes,
+            ..ClipMeta::default()
+        });
+        true
+    }
+
+    /// Replaces the tag list of a clip. The entry stays listed even when the
+    /// last tag is removed (the clip itself is still on disk).
     pub fn set_tags(&mut self, path: &Path, tags: &[String]) {
         let clean = clean_tag_list(tags);
         if let Some(existing) = self.clip_mut(path) {
             existing.tags = clean;
-            if !existing.imported
-                && !existing.no_audio
-                && existing.albums.is_empty()
-                && existing.tags.is_empty()
-            {
-                let key = path_key(path);
-                self.clips.retain(|c| path_key_str(&c.path) != key);
-            }
             return;
         }
         if clean.is_empty() {
@@ -589,17 +602,10 @@ impl Library {
         true
     }
 
+    /// Removes one album assignment. The clip entry stays listed.
     pub fn remove_clip_from_album(&mut self, path: &Path, album: &str) {
         if let Some(existing) = self.clip_mut(path) {
             existing.albums.retain(|a| !same_name(a, album));
-            if !existing.imported
-                && !existing.no_audio
-                && existing.albums.is_empty()
-                && existing.tags.is_empty()
-            {
-                let key = path_key(path);
-                self.clips.retain(|c| path_key_str(&c.path) != key);
-            }
         }
     }
 
@@ -1130,6 +1136,34 @@ mod tests {
         assert_eq!(dest3.file_name().unwrap(), "clip.mkv");
         assert_eq!(fs::read(&dest1).unwrap(), b"video one");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clips_without_metadata_stay_listed() {
+        let mut lib = Library::default();
+        // A video without tags, album or import flag (for example an old
+        // recording such as 134509.mp4) is still listed with its size.
+        let p = Path::new(r"C:\Videos\134509.mp4");
+        assert!(lib.ensure_listed(p, 1234));
+        assert!(!lib.ensure_listed(p, 1234));
+        assert_eq!(lib.clip(p).unwrap().size_bytes, 1234);
+        assert!(lib.tags_for(p).is_empty());
+        assert!(lib.albums_for(p).is_empty());
+        // Setting and clearing tags or albums must not remove the listed clip.
+        assert!(lib.add_tag(p, "test"));
+        lib.set_tags(p, &[]);
+        assert!(lib.clip(p).is_some());
+        assert!(lib.clip_mut(p).is_some());
+        lib.add_clip_to_album(p, "A");
+        lib.remove_clip_from_album(p, "A");
+        assert!(lib.clip(p).is_some());
+        // A zero size is filled in later; remove_clip still removes entries.
+        let q = Path::new(r"C:\Videos\new.mp4");
+        assert!(lib.ensure_listed(q, 0));
+        assert!(lib.ensure_listed(q, 99));
+        assert_eq!(lib.clip(q).unwrap().size_bytes, 99);
+        assert!(lib.remove_clip(q));
+        assert!(lib.clip(q).is_none());
     }
 
     #[test]
