@@ -17,7 +17,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use windows::core::{Interface, VARIANT};
@@ -816,6 +818,11 @@ impl VideoEncoder {
         Ok(())
     }
 
+    /// Number of frames submitted to the MFT whose output packet is not out yet.
+    fn queued_inputs(&self) -> usize {
+        self.pending_pts.len()
+    }
+
     /// Synchronous MFT (software): one frame in, all available outputs out.
     fn feed_sync(&mut self, frame: RawVideoFrame, outputs: &mut Vec<RawEncodedVideo>) -> Result<()> {
         self.submit(frame)?;
@@ -1014,6 +1021,88 @@ pub fn open_next_encoder(
     Ok(None)
 }
 
+/// Frame flow counters of one video pipeline: frames sent by the capture
+/// thread against packets emitted by the encoder thread, with every drop
+/// cause counted separately.
+#[derive(Default)]
+pub struct VideoFlow {
+    /// Frames handed from the capture thread to the encoder channel.
+    sent: AtomicU64,
+    /// Frames taken from the channel by the encoder thread.
+    received: AtomicU64,
+    /// Frames rejected because they arrived closer than 0.9 frame duration
+    /// to the previous accepted frame (catch-up frames of the 60 fps timer).
+    gap_dropped: AtomicU64,
+    /// Frames rejected because the encoder input queue was full.
+    queue_dropped: AtomicU64,
+    /// Encoder packets dropped because no SPS/PPS (sequence header) existed yet.
+    no_config_dropped: AtomicU64,
+    /// Encoder packets sent to the engine.
+    emitted: AtomicU64,
+    /// Accepted or queued frames lost when the encoder restarted after an error.
+    restart_dropped: AtomicU64,
+    /// Frames still queued or inside the encoder when the pipeline stopped.
+    in_flight_at_stop: AtomicU64,
+    /// Counters at the last log line, for per-recording deltas.
+    logged: Mutex<FlowCounts>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct FlowCounts {
+    sent: u64,
+    received: u64,
+    gap: u64,
+    queue: u64,
+    no_config: u64,
+    emitted: u64,
+    restart: u64,
+}
+
+impl VideoFlow {
+    pub fn count_sent(&self) {
+        self.sent.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn counts(&self) -> FlowCounts {
+        FlowCounts {
+            sent: self.sent.load(Ordering::Relaxed),
+            received: self.received.load(Ordering::Relaxed),
+            gap: self.gap_dropped.load(Ordering::Relaxed),
+            queue: self.queue_dropped.load(Ordering::Relaxed),
+            no_config: self.no_config_dropped.load(Ordering::Relaxed),
+            emitted: self.emitted.load(Ordering::Relaxed),
+            restart: self.restart_dropped.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Logs frames sent against packets emitted since the last call (or since
+    /// the pipeline started), with every drop cause. The caller says which
+    /// recording this covers (for example "long recording" or "clip save").
+    pub fn log_since_last(&self, label: &str) {
+        let cur = self.counts();
+        let mut base = self.logged.lock().unwrap_or_else(|e| e.into_inner());
+        let d = FlowCounts {
+            sent: cur.sent.saturating_sub(base.sent),
+            received: cur.received.saturating_sub(base.received),
+            gap: cur.gap.saturating_sub(base.gap),
+            queue: cur.queue.saturating_sub(base.queue),
+            no_config: cur.no_config.saturating_sub(base.no_config),
+            emitted: cur.emitted.saturating_sub(base.emitted),
+            restart: cur.restart.saturating_sub(base.restart),
+        };
+        let in_flight = self.in_flight_at_stop.load(Ordering::Relaxed);
+        let missing = d.sent.saturating_sub(d.emitted);
+        let in_channel = d.sent.saturating_sub(d.received);
+        let known = d.gap + d.queue + d.no_config + d.restart + in_flight + in_channel;
+        let other = missing.saturating_sub(known);
+        log::info(&format!(
+            "Video frames ({label}): {} sent by capture, {} taken by encoder, {} packets emitted; {} frames without a packet (encoder rejected {} closer than 0.9 frame, {} because the input queue was full, {} without SPS/PPS, {} dropped on an encoder restart, {} still in the encoder at stop, {} in the channel, {} other).",
+            d.sent, d.received, d.emitted, missing, d.gap, d.queue, d.no_config, d.restart, in_flight, in_channel, other
+        ));
+        *base = cur;
+    }
+}
+
 /// Starts the video encoder thread. `rx` delivers raw frames from the capture thread.
 pub fn spawn_video_worker(
     params: VideoParams,
@@ -1023,6 +1112,7 @@ pub fn spawn_video_worker(
     webcam: Option<crate::webcam::WebcamComposite>,
     input_overlay: Option<crate::input::InputCompositor>,
     mem: std::sync::Arc<crate::mem::MemCounters>,
+    flow: std::sync::Arc<VideoFlow>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("saintclip-video-enc".into())
@@ -1036,7 +1126,9 @@ pub fn spawn_video_worker(
                         message: format!("Video encoder thread panicked: {msg}"),
                     });
                 },
-                || video_worker_main(params, rx, events, generation, webcam, input_overlay, mem),
+                || {
+                    video_worker_main(params, rx, events, generation, webcam, input_overlay, mem, flow)
+                },
             );
         })
         .expect("video encoder thread could not be started")
@@ -1050,6 +1142,7 @@ fn video_worker_main(
     webcam: Option<crate::webcam::WebcamComposite>,
     input_overlay: Option<crate::input::InputCompositor>,
     mem: std::sync::Arc<crate::mem::MemCounters>,
+    flow: std::sync::Arc<VideoFlow>,
 ) {
     let frame_bytes = params.width as usize * params.height as usize * 3 / 2;
     // Channel capacity (2 frames) plus the pending queue is the encoder's
@@ -1154,6 +1247,7 @@ fn video_worker_main(
         // second even when nothing was pending.
         match rx.recv_timeout(Duration::from_millis(4)) {
             Ok(frame) => {
+                flow.received.fetch_add(1, Ordering::Relaxed);
                 let accept = last_accepted_pts
                     .map(|lp| frame.pts.saturating_sub(lp) >= frame_min_gap)
                     .unwrap_or(true);
@@ -1166,6 +1260,10 @@ fn video_worker_main(
                         i.apply(&frame.sample.0, params.width, params.height);
                     }
                     pending.push_back(frame);
+                } else if accept {
+                    flow.queue_dropped.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    flow.gap_dropped.fetch_add(1, Ordering::Relaxed);
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -1175,6 +1273,7 @@ fn video_worker_main(
         while pending.len() < 4 {
             match rx.try_recv() {
                 Ok(frame) => {
+                    flow.received.fetch_add(1, Ordering::Relaxed);
                     let accept = last_accepted_pts
                         .map(|lp| frame.pts.saturating_sub(lp) >= frame_min_gap)
                         .unwrap_or(true);
@@ -1187,6 +1286,8 @@ fn video_worker_main(
                             i.apply(&frame.sample.0, params.width, params.height);
                         }
                         pending.push_back(frame);
+                    } else {
+                        flow.gap_dropped.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 Err(_) => break,
@@ -1217,6 +1318,10 @@ fn video_worker_main(
             ));
 
             // Restart with the next candidate (usually the software fallback).
+            flow.restart_dropped.fetch_add(
+                (pending.len() + outputs.len() + enc.queued_inputs()) as u64,
+                Ordering::Relaxed,
+            );
             outputs.clear();
             pending.clear();
             enc.shutdown();
@@ -1310,6 +1415,7 @@ fn video_worker_main(
                 if events.send(EngineEvent::VideoPacket { generation, sample }).is_err() {
                     break 'outer;
                 }
+                flow.emitted.fetch_add(1, Ordering::Relaxed);
             }
         } else {
             if !outputs.is_empty() && !warned_missing_config {
@@ -1319,10 +1425,16 @@ fn video_worker_main(
                     enc.label()
                 ));
             }
+            flow.no_config_dropped
+                .fetch_add(outputs.len() as u64, Ordering::Relaxed);
             outputs.clear();
         }
     }
 
+    flow.in_flight_at_stop.store(
+        (pending.len() + enc.queued_inputs() + outputs.len()) as u64,
+        Ordering::Relaxed,
+    );
     // Release samples and the encoder session before CoUninitialize.
     // Releasing the MFT after CoUninitialize leaks encoder session threads
     // and memory (or crashes in an unloaded in-proc server).

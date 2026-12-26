@@ -17,6 +17,7 @@ pub(crate) fn capture_main(
     shot: Arc<ShotControl>,
     force_render: bool,
     mem: Arc<crate::mem::MemCounters>,
+    flow: Arc<crate::encoder::VideoFlow>,
 ) -> Result<()> {
     let mut capturer = Capturer::new(config.capture_cursor, config.monitor, mem.clone())?;
     capturer.aspect = config.aspect_ratio_pair();
@@ -151,6 +152,7 @@ pub(crate) fn capture_main(
             black: is_black,
         }) {
             Ok(()) => {
+                flow.count_sent();
                 last_pts = Some(pts);
                 sent += 1;
                 if is_fresh {

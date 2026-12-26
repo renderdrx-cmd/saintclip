@@ -164,9 +164,37 @@ pub fn write_clip(save_dir: &Path, bytes: &[u8], now: SystemTime) -> Result<Path
     write_with_path(save_dir, bytes, now, unique_clip_path)
 }
 
-/// Writes a long recording with the `saintclip_long_` prefix.
-pub fn write_long_clip(save_dir: &Path, bytes: &[u8], now: SystemTime) -> Result<PathBuf> {
-    write_with_path(save_dir, bytes, now, unique_long_path)
+/// Writes a long recording from spooled samples: the MP4 is streamed from the
+/// spool file straight to disk, so the encoded bytes are never held in RAM.
+/// Writes `.mp4.part` first and renames on success; a failure leaves no file.
+pub fn write_long_streaming(
+    save_dir: &Path,
+    now: SystemTime,
+    spool: &mut fs::File,
+    video: &crate::mp4::StreamVideoTrack<'_>,
+    audios: &[crate::mp4::StreamAudioTrack<'_>],
+) -> Result<PathBuf> {
+    fs::create_dir_all(save_dir)
+        .with_context(|| format!("cannot create folder {}", save_dir.display()))?;
+    let final_path = unique_long_path(save_dir, now);
+    let part_path = final_path.with_extension("mp4.part");
+    let write_result = (|| -> Result<()> {
+        let file = fs::File::create(&part_path)
+            .with_context(|| format!("cannot create file {}", part_path.display()))?;
+        let mut f = std::io::BufWriter::with_capacity(1024 * 1024, file);
+        crate::mp4::write_mp4_tracks_streaming(&mut f, spool, video, audios)?;
+        f.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(&part_path);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&part_path, &final_path) {
+        let _ = fs::remove_file(&part_path);
+        return Err(e).with_context(|| format!("renaming to {} failed", final_path.display()));
+    }
+    Ok(final_path)
 }
 
 fn write_with_path(

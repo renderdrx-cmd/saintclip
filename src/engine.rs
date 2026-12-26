@@ -14,8 +14,9 @@
 use crate::audio::{start_audio, AudioPipeline, AudioSourceState, AudioStats, VolumeControl};
 use crate::buffer::{should_release_fallback, BridgeRings, EncodedSample, SampleRing};
 use crate::capture::{monitor_size, spawn_capture_worker, CaptureTarget, ShotControl};
-use crate::clip::{assemble_clip, write_clip, write_long_clip, ClipInput};
+use crate::clip::{assemble_clip, write_clip, write_long_streaming, ClipInput};
 use crate::config::Config;
+use crate::mp4::{SamplePayload, StreamAudioTrack, StreamVideoTrack};
 use crate::encoder::{
     spawn_audio_worker, spawn_video_worker, AvcConfig, RawAudioBlock, RawVideoFrame, VideoParams,
 };
@@ -25,6 +26,7 @@ use crate::storage;
 use crate::thumbs;
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::VecDeque;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
@@ -315,6 +317,8 @@ struct VideoPipeline {
     fps: u32,
     source_width: u32,
     source_height: u32,
+    /// Frame flow counters of this pipeline (capture -> encoder -> packets).
+    flow: Arc<crate::encoder::VideoFlow>,
 }
 
 impl VideoPipeline {
@@ -423,6 +427,7 @@ impl VideoPipeline {
             .lock()
             .map(|s| s.mem.clone())
             .unwrap_or_else(|_| Arc::new(crate::mem::MemCounters::new()));
+        let flow = Arc::new(crate::encoder::VideoFlow::default());
         let worker = spawn_video_worker(
             params,
             raw_rx,
@@ -431,6 +436,7 @@ impl VideoPipeline {
             composite,
             input_overlay,
             mem.clone(),
+            flow.clone(),
         );
         let capture_stop = Arc::new(AtomicBool::new(false));
         let capture_worker = spawn_capture_worker(
@@ -447,6 +453,7 @@ impl VideoPipeline {
             shot.clone(),
             overlays_active,
             mem,
+            flow.clone(),
         );
         Ok(Self {
             worker,
@@ -460,6 +467,7 @@ impl VideoPipeline {
             fps: chosen.fps,
             source_width: src_w,
             source_height: src_h,
+            flow,
         })
     }
 
@@ -836,6 +844,8 @@ fn run_engine(
             .context("Media Foundation could not be started")?;
     }
     config.sanitize();
+    // Spool files of a crashed or killed earlier run must not stay in %TEMP%.
+    cleanup_stale_spools();
 
     let volumes = VolumeControl::new(
         config.effective_system_volume(),
@@ -879,6 +889,10 @@ fn run_engine(
     let mut fallback: Option<ClipFallback> = None;
     let mut pending_saves: VecDeque<(Option<u32>, Instant)> = VecDeque::new();
     let mut last_video_byte_pruned: u64 = 0;
+    // One growing episode of the video ring limit: start, steps, top MB,
+    // encoder Mbit/s, retention s. One WARN at the start, one INFO when it
+    // settles instead of a WARN for every step.
+    let mut ring_grow_episode: Option<(Instant, u64, f64, f64, f64)> = None;
     let mut shutting_down = false;
     // State of the per-game override scene: "off" | "session" | "clips".
     let mut scene: String;
@@ -1136,33 +1150,42 @@ fn run_engine(
                                             id
                                         }
                                     };
-                                    long = Some(LongRec {
-                                        video: v,
-                                        audio: audio_state,
-                                        video_samples: Vec::new(),
-                                        audio_samples: Vec::new(),
-                                        audio_mic_samples: Vec::new(),
-                                        avc: None,
-                                        start_pts: None,
-                                        end_pts: 0,
-                                        width,
-                                        height,
-                                        fps,
-                                        marks: Vec::new(),
-                                        video_gen: l_vg,
-                                        audio_gen_id: l_ag,
-                                        game: game_name.clone(),
-                                        session_id,
-                                    });
-                                    long_control.activate();
-                                    if let Some(l) = long.as_mut() {
-                                        if pending_bookmark {
-                                            pending_bookmark = false;
-                                            add_bookmark(l, status);
+                                    match LongSpool::create() {
+                                        Ok(spool) => {
+                                            long = Some(LongRec::new(
+                                                v,
+                                                audio_state,
+                                                spool,
+                                                l_vg,
+                                                l_ag,
+                                                game_name.clone(),
+                                                session_id,
+                                            ));
+                                            long_control.activate();
+                                            if let Some(l) = long.as_mut() {
+                                                if pending_bookmark {
+                                                    pending_bookmark = false;
+                                                    add_bookmark(l, status);
+                                                }
+                                            }
+                                            rule_session = true;
+                                            paused = false;
+                                        }
+                                        Err(e) => {
+                                            log::error(&format!(
+                                                "Long recording spool could not be created: {e:#}"
+                                            ));
+                                            audio_state.stop();
+                                            v.stop();
+                                            long_control.reset();
+                                            let msg = "Long recording could not start: the temp folder is not writable. Nothing was saved.".to_string();
+                                            set_status(status, |s| {
+                                                s.long_recording = false;
+                                                s.message = msg.clone();
+                                                s.error = Some(msg);
+                                            });
                                         }
                                     }
-                                    rule_session = true;
-                                    paused = false;
                                 }
                                 Err(e) => {
                                     long_control.reset();
@@ -1288,6 +1311,7 @@ fn run_engine(
                                 status,
                                 secs,
                                 &shot,
+                                video.as_ref().map(|v| v.flow.as_ref()),
                             );
                         }
                     }
@@ -1310,6 +1334,7 @@ fn run_engine(
                             status,
                             secs,
                             &shot,
+                            video.as_ref().map(|v| v.flow.as_ref()),
                         );
                     }
                 } else if video.is_none() && paused {
@@ -1333,6 +1358,7 @@ fn run_engine(
                             status,
                             secs,
                             &shot,
+                            video.as_ref().map(|v| v.flow.as_ref()),
                         );
                     } else {
                         set_status(status, |s| {
@@ -1442,7 +1468,16 @@ fn run_engine(
                                 l.start_pts = Some(sample.pts);
                             }
                             l.end_pts = sample.pts.saturating_add(sample.duration);
-                            l.video_samples.push(sample);
+                            l.store_video(&sample);
+                        }
+                    }
+                    // Spool write failed (for example disk full): stop the long
+                    // recording now and discard it with an honest message.
+                    if long.as_ref().is_some_and(|l| l.spool_error.is_some()) {
+                        if let Some(l) = long.take() {
+                            log::info("Stopping long recording ...");
+                            long_control.reset();
+                            finalize_long(l, &config, status);
                         }
                     }
                     continue;
@@ -1469,14 +1504,38 @@ fn run_engine(
                             let need = (bytes_per_s * retention_s).ceil() as usize;
                             let target = need.max(limit.saturating_add(1));
                             let new_limit = target.min(MAX_VIDEO_RING_BYTES);
+                            let mbps = bytes_per_s * 8.0 / 1_000_000.0;
                             if new_limit > limit {
                                 video_ring.set_max_bytes(Some(new_limit));
-                                log::warn(&format!(
-                                    "Ring buffer memory limit increased to {:.0} MB: encoder writes {:.1} Mbit/s, needed for {:.0} s at this resolution/FPS. This keeps the full clip length.",
-                                    new_limit as f64 / (1024.0 * 1024.0),
-                                    bytes_per_s * 8.0 / 1_000_000.0,
-                                    retention_s
+                                let first = ring_grow_episode.is_none();
+                                let steps = ring_grow_episode.map_or(1, |e| e.1 + 1);
+                                ring_grow_episode = Some((
+                                    ring_grow_episode.map_or(Instant::now(), |e| e.0),
+                                    steps,
+                                    (new_limit / (1024 * 1024)) as f64,
+                                    mbps,
+                                    retention_s,
                                 ));
+                                if first {
+                                    log::warn(&format!(
+                                        "Ring buffer memory limit increased to {:.0} MB: encoder writes {:.1} Mbit/s, needed for {:.0} s at this resolution/FPS. This keeps the full clip length.",
+                                        new_limit as f64 / (1024.0 * 1024.0),
+                                        mbps,
+                                        retention_s
+                                    ));
+                                }
+                            } else if let Some((started, steps, top_mb, wsp_mbps, wsp_ret)) =
+                                ring_grow_episode
+                            {
+                                // No growth in this step: when the episode has been
+                                // quiet for a moment, close it with one summary line.
+                                if started.elapsed() >= Duration::from_millis(700) {
+                                    ring_grow_episode = None;
+                                    log::info(&format!(
+                                        "Ring buffer memory limit settled at {:.0} MB after {} growth step(s): encoder writes {:.1} Mbit/s, needed for {:.0} s at this resolution/FPS. The full clip length stays covered.",
+                                        top_mb, steps, wsp_mbps, wsp_ret
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1499,11 +1558,14 @@ fn run_engine(
                 if generation != audio_gen {
                     if let Some(l) = long.as_mut() {
                         if generation == l.audio_gen_id {
-                            if track == crate::encoder::AUDIO_TRACK_MIC {
-                                l.audio_mic_samples.push(sample);
-                            } else {
-                                l.audio_samples.push(sample);
-                            }
+                            l.store_audio(track, &sample);
+                        }
+                    }
+                    if long.as_ref().is_some_and(|l| l.spool_error.is_some()) {
+                        if let Some(l) = long.take() {
+                            log::info("Stopping long recording ...");
+                            long_control.reset();
+                            finalize_long(l, &config, status);
                         }
                     }
                     continue;
@@ -1628,6 +1690,7 @@ fn run_engine(
                                 status,
                                 secs,
                                 &shot,
+                                video.as_ref().map(|v| v.flow.as_ref()),
                             );
                         }
                     } else if fallback_ready {
@@ -1647,6 +1710,7 @@ fn run_engine(
                                     status,
                                     secs,
                                     &shot,
+                                    video.as_ref().map(|v| v.flow.as_ref()),
                                 );
                             }
                         }
@@ -1670,6 +1734,7 @@ fn run_engine(
                                 status,
                                 secs,
                                 &shot,
+                                video.as_ref().map(|v| v.flow.as_ref()),
                             );
                         } else {
                             if pending_saves.is_empty() {
@@ -1769,36 +1834,45 @@ fn run_engine(
                                 "Long recording started (normal file, no ring buffer): {}x{} @ max. {} fps",
                                 width, height, fps
                             ));
-                            long = Some(LongRec {
-                                video: v,
-                                audio: audio_state,
-                                video_samples: Vec::new(),
-                                audio_samples: Vec::new(),
-                                audio_mic_samples: Vec::new(),
-                                avc: None,
-                                start_pts: None,
-                                end_pts: 0,
-                                width,
-                                height,
-                                fps,
-                                marks: Vec::new(),
-                                video_gen: l_vg,
-                                audio_gen_id: l_ag,
-                                game: detect_auto_tag(),
-                                session_id: new_long_session_id(),
-                            });
-                            long_control.activate();
-                            if let Some(l) = long.as_mut() {
-                                if pending_bookmark {
-                                    pending_bookmark = false;
-                                    add_bookmark(l, status);
+                            match LongSpool::create() {
+                                Ok(spool) => {
+                                    long = Some(LongRec::new(
+                                        v,
+                                        audio_state,
+                                        spool,
+                                        l_vg,
+                                        l_ag,
+                                        detect_auto_tag(),
+                                        new_long_session_id(),
+                                    ));
+                                    long_control.activate();
+                                    if let Some(l) = long.as_mut() {
+                                        if pending_bookmark {
+                                            pending_bookmark = false;
+                                            add_bookmark(l, status);
+                                        }
+                                    }
+                                    set_status(status, |s| {
+                                        s.long_recording = true;
+                                        s.message = "Long recording running ...".to_string();
+                                        s.error = None;
+                                    });
+                                }
+                                Err(e) => {
+                                    log::error(&format!(
+                                        "Long recording spool could not be created: {e:#}"
+                                    ));
+                                    audio_state.stop();
+                                    v.stop();
+                                    long_control.reset();
+                                    let msg = "Long recording could not start: the temp folder is not writable. Nothing was saved.".to_string();
+                                    set_status(status, |s| {
+                                        s.long_recording = false;
+                                        s.message = msg.clone();
+                                        s.error = Some(msg);
+                                    });
                                 }
                             }
-                            set_status(status, |s| {
-                                s.long_recording = true;
-                                s.message = "Long recording running ...".to_string();
-                                s.error = None;
-                            });
                         }
                         Err(e) => {
                             long_control.reset();
@@ -2343,13 +2417,149 @@ fn run_engine(
     Ok(())
 }
 
-/// Laufende lange Aufnahme (normale Datei, kein Ringpuffer).
+/// Spool file of the long recording: encoded packets go straight to disk while
+/// recording; RAM keeps only small per-sample metadata.
+struct LongSpool {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    written: u64,
+    /// First write error (for example a full disk). The recording stops on it.
+    error: Option<String>,
+}
+
+impl LongSpool {
+    fn create() -> Result<Self> {
+        static SPOOL_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir();
+        let stamp = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let counter = SPOOL_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = dir.join(format!(
+            "saintclip_long_spool_{}_{}_{}.tmp",
+            std::process::id(),
+            stamp,
+            counter
+        ));
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("cannot create spool file {}", path.display()))?;
+        log::info(&format!("Long recording spool file: {}", path.display()));
+        Ok(Self {
+            path,
+            file: Some(file),
+            written: 0,
+            error: None,
+        })
+    }
+
+    /// Appends one packet and returns its offset in the spool file.
+    fn append(&mut self, data: &[u8]) -> std::result::Result<u64, String> {
+        let offset = self.written;
+        let Some(f) = self.file.as_mut() else {
+            let msg = "the spool file is already closed".to_string();
+            self.error = Some(msg.clone());
+            return Err(msg);
+        };
+        if let Err(e) = f.write_all(data) {
+            let msg = spool_write_error(&e);
+            self.error = Some(msg.clone());
+            return Err(msg);
+        }
+        self.written += data.len() as u64;
+        Ok(offset)
+    }
+
+    fn take_file(&mut self) -> Option<std::fs::File> {
+        self.file.take()
+    }
+
+    /// Closes and deletes the spool file. Safe to call more than once.
+    fn cleanup(&mut self) {
+        self.file.take();
+        if self.path.as_os_str().is_empty() {
+            return;
+        }
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => log::warn(&format!(
+                "Long recording spool file could not be removed: {} ({e})",
+                self.path.display()
+            )),
+        }
+        self.path = PathBuf::new();
+    }
+}
+
+/// Human readable reason for a failed spool write.
+fn spool_write_error(e: &std::io::Error) -> String {
+    // 112 = ERROR_DISK_FULL, 39 = ERROR_HANDLE_DISK_FULL
+    if matches!(e.raw_os_error(), Some(112) | Some(39)) {
+        "the disk is full".to_string()
+    } else {
+        format!("writing to the disk failed ({e})")
+    }
+}
+
+/// Removes spool files left behind by a crashed or killed run (temp folder).
+fn cleanup_stale_spools() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let mut removed = 0usize;
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if let Some(rest) = name.strip_prefix("saintclip_long_spool_") {
+            if !name.ends_with(".tmp") {
+                continue;
+            }
+            // Never touch a spool of this very process (it could be live).
+            let pid: u32 = rest.split('_').next().unwrap_or("").parse().unwrap_or(0);
+            if pid == std::process::id() {
+                continue;
+            }
+            if std::fs::remove_file(e.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    if removed > 0 {
+        log::info(&format!(
+            "Removed {removed} stale long recording spool file(s) from the temp folder"
+        ));
+    }
+}
+
+/// Per-sample metadata kept in RAM for the spooled long recording.
+struct VideoMeta {
+    pts: i64,
+    offset: u64,
+    size: u32,
+    keyframe: bool,
+}
+
+struct AudioMeta {
+    offset: u64,
+    size: u32,
+    system_peak: f32,
+    mic_peak: f32,
+}
+
+/// Laufende lange Aufnahme (Spool-Datei auf der Platte, kein Ringpuffer).
 struct LongRec {
     video: VideoPipeline,
     audio: AudioState,
-    video_samples: Vec<EncodedSample>,
-    audio_samples: Vec<EncodedSample>,
-    audio_mic_samples: Vec<EncodedSample>,
+    spool: LongSpool,
+    video_meta: Vec<VideoMeta>,
+    audio_meta: Vec<AudioMeta>,
+    audio_mic_meta: Vec<AudioMeta>,
+    black_frames: usize,
     avc: Option<AvcConfig>,
     start_pts: Option<i64>,
     end_pts: i64,
@@ -2363,7 +2573,10 @@ struct LongRec {
     game: Option<String>,
     /// Shared id of all segments that belong to this long recording session.
     session_id: String,
+    /// Set when a spool write failed: the recording stops and is discarded.
+    spool_error: Option<String>,
 }
+
 
 fn new_long_session_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2396,6 +2609,85 @@ fn detect_auto_tag() -> Option<String> {
 }
 
 impl LongRec {
+    fn new(
+        video: VideoPipeline,
+        audio: AudioState,
+        spool: LongSpool,
+        video_gen: u32,
+        audio_gen_id: u32,
+        game: Option<String>,
+        session_id: String,
+    ) -> Self {
+        let width = video.width;
+        let height = video.height;
+        let fps = video.fps;
+        Self {
+            video,
+            audio,
+            spool,
+            video_meta: Vec::new(),
+            audio_meta: Vec::new(),
+            audio_mic_meta: Vec::new(),
+            black_frames: 0,
+            avc: None,
+            start_pts: None,
+            end_pts: 0,
+            width,
+            height,
+            fps,
+            marks: Vec::new(),
+            video_gen,
+            audio_gen_id,
+            game,
+            session_id,
+            spool_error: None,
+        }
+    }
+
+    /// Writes one video packet into the spool and keeps only its metadata.
+    fn store_video(&mut self, sample: &EncodedSample) {
+        if self.spool_error.is_some() {
+            return;
+        }
+        match self.spool.append(&sample.data) {
+            Ok(offset) => {
+                if sample.black {
+                    self.black_frames += 1;
+                }
+                self.video_meta.push(VideoMeta {
+                    pts: sample.pts,
+                    offset,
+                    size: sample.data.len() as u32,
+                    keyframe: sample.keyframe,
+                });
+            }
+            Err(e) => self.spool_error = Some(e),
+        }
+    }
+
+    /// Writes one audio packet into the spool and keeps only its metadata.
+    fn store_audio(&mut self, track: u8, sample: &EncodedSample) {
+        if self.spool_error.is_some() {
+            return;
+        }
+        match self.spool.append(&sample.data) {
+            Ok(offset) => {
+                let meta = AudioMeta {
+                    offset,
+                    size: sample.data.len() as u32,
+                    system_peak: sample.audio_system_peak,
+                    mic_peak: sample.audio_mic_peak,
+                };
+                if track == crate::encoder::AUDIO_TRACK_MIC {
+                    self.audio_mic_meta.push(meta);
+                } else {
+                    self.audio_meta.push(meta);
+                }
+            }
+            Err(e) => self.spool_error = Some(e),
+        }
+    }
+
     fn elapsed_secs(&self) -> f64 {
         match self.start_pts {
             Some(sp) => ((self.end_pts - sp).max(0)) as f64 / 10_000_000.0,
@@ -2403,6 +2695,7 @@ impl LongRec {
         }
     }
 }
+
 
 fn fmt_mark(secs: f64) -> String {
     let t = secs.max(0.0);
@@ -2425,14 +2718,70 @@ fn add_bookmark(l: &mut LongRec, status: &SharedStatus) {
     });
 }
 
-/// Beendet die lange Aufnahme, schreibt die MP4 und die Marken-Datei daneben.
+/// Packs the spooled audio samples for the streaming writer: real payloads
+/// plus silent AAC frames up to the video length (same rules as
+/// `build_audio_track` in clip.rs).
+fn spooled_audio_payloads<'a>(
+    meta: &[AudioMeta],
+    force: bool,
+    video_duration_100ns: i64,
+    silent_aac: Option<&'a [u8]>,
+) -> Option<Vec<SamplePayload<'a>>> {
+    if meta.is_empty() && (!force || silent_aac.is_none()) {
+        return None;
+    }
+    let target = (((video_duration_100ns.max(1) as f64 / 10_000_000.0) * 48_000.0 / 1024.0)
+        .round()
+        .max(1.0)) as usize;
+    let mut out: Vec<SamplePayload> = meta
+        .iter()
+        .map(|m| SamplePayload::Spool {
+            offset: m.offset,
+            len: m.size,
+        })
+        .collect();
+    if let Some(silent) = silent_aac {
+        while out.len() < target {
+            out.push(SamplePayload::Bytes(silent));
+        }
+    }
+    Some(out)
+}
+
+/// Audio measurement from spooled audio metadata (same thresholds as
+/// `ClipAudioMeasure::from_samples`).
+fn audio_measure_from_meta(meta: &[AudioMeta]) -> ClipAudioMeasure {
+    let mut m = ClipAudioMeasure::default();
+    for s in meta {
+        m.blocks += 1;
+        if s.system_peak > SYSTEM_SIGNAL_PEAK {
+            m.system_hits += 1;
+        }
+        if s.mic_peak > MIC_SIGNAL_PEAK {
+            m.microphone_hits += 1;
+        }
+        if s.system_peak > m.system_peak {
+            m.system_peak = s.system_peak;
+        }
+        if s.mic_peak > m.microphone_peak {
+            m.microphone_peak = s.mic_peak;
+        }
+    }
+    m
+}
+
+/// Beendet die lange Aufnahme, streamt die MP4 aus der Spool-Datei direkt auf
+/// die Platte und schreibt die Marken-Datei daneben. Die Spool-Datei wird
+/// danach immer gelöscht; bei einem Fehler bleibt keine halbe Datei liegen.
 fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
     let LongRec {
         video,
         audio,
-        video_samples,
-        audio_samples,
-        audio_mic_samples,
+        mut spool,
+        video_meta,
+        audio_meta,
+        audio_mic_meta,
+        black_frames,
         avc,
         start_pts,
         end_pts,
@@ -2442,15 +2791,19 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
         marks,
         game,
         session_id,
+        spool_error,
         ..
     } = long;
     let game_at_save = detect_auto_tag().or(game);
     let shot = video.shot.clone();
+    let flow = video.flow.clone();
     video.stop();
     audio.stop();
+    flow.log_since_last("long recording");
+    let spool_error = spool_error.or_else(|| spool.error.clone());
     let separate = config.separate_audio_tracks;
-    let game_measure = ClipAudioMeasure::from_samples(&audio_samples);
-    let mic_measure = ClipAudioMeasure::from_samples(&audio_mic_samples);
+    let game_measure = audio_measure_from_meta(&audio_meta);
+    let mic_measure = audio_measure_from_meta(&audio_mic_meta);
     let audio_measure = if separate {
         ClipAudioMeasure {
             blocks: game_measure.blocks.max(mic_measure.blocks),
@@ -2463,73 +2816,112 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
         game_measure
     };
     let mic_silent = separate && mic_measure.microphone_peak <= MIC_SIGNAL_PEAK;
-    let no_audio = (audio_samples.is_empty() && audio_mic_samples.is_empty())
+    let no_audio = (audio_meta.is_empty() && audio_mic_meta.is_empty())
         || !audio_measure.has_signal();
-    let result = (|| -> Result<Option<(PathBuf, f64, Option<String>)>> {
-        let avc = avc.ok_or_else(|| anyhow!("no video data yet (SPS/PPS missing)"))?;
-        if video_samples.is_empty() {
-            bail!("no video data recorded");
-        }
-        // No silent black long recording either.
-        let black_frames = video_samples.iter().filter(|s| s.black).count();
-        if black_frames * 2 > video_samples.len() {
-            return Ok(None);
-        }
-        let audio_opt = if audio_samples.is_empty() {
-            None
-        } else {
-            Some(audio_samples.as_slice())
-        };
-        let mic_opt = if separate {
-            Some(audio_mic_samples.as_slice())
-        } else {
-            None
-        };
-        let silent_aac =
-            crate::encoder::silence_aac_frame(config.audio_bitrate_bps(), config.audio_channels());
-        let bytes = assemble_clip(&ClipInput {
-            width,
-            height,
-            fps,
-            sps: &avc.sps,
-            pps: &avc.pps,
-            video_samples: &video_samples,
-            audio_samples: audio_opt,
-            audio_samples_mic: mic_opt,
-            audio_bitrate_bps: config.audio_bitrate_bps(),
-            audio_channels: config.audio_channels(),
-            silent_aac: silent_aac.as_deref(),
-            force_audio_track: false,
-        })?;
-        let (save_dir, dir_note) = config.resolve_target_dir_for(game_at_save.as_deref());
-        if let Some(note) = &dir_note {
-            log::warn(&format!("Long recording folder fallback: {note}"));
-        }
-        let path = write_long_clip(&save_dir, &bytes, SystemTime::now())?;
-        shot.request_thumb(thumbs::thumb_path_for(&path));
-        storage::enforce_limit(config);
-        if !marks.is_empty() {
-            let sidecar = path.with_extension("bookmarks.txt");
-            let mut text = String::new();
-            for (i, m) in marks.iter().enumerate() {
-                text.push_str(&format!("{}  Bookmark {}\r\n", fmt_mark(*m), i + 1));
+    let result = if let Some(err) = spool_error {
+        Err(anyhow!("{err}"))
+    } else {
+        (|| -> Result<Option<(PathBuf, f64, Option<String>)>> {
+            let avc = avc.ok_or_else(|| anyhow!("no video data yet (SPS/PPS missing)"))?;
+            if video_meta.is_empty() {
+                bail!("no video data recorded");
             }
-            if let Err(e) = std::fs::write(&sidecar, text) {
-                log::warn(&format!("Bookmark file could not be written: {e}"));
+            // No silent black long recording either.
+            if black_frames * 2 > video_meta.len() {
+                return Ok(None);
+            }
+            let pts: Vec<i64> = video_meta.iter().map(|m| m.pts).collect();
+            let keyframes: Vec<bool> = video_meta.iter().map(|m| m.keyframe).collect();
+            let v_payloads: Vec<SamplePayload> = video_meta
+                .iter()
+                .map(|m| SamplePayload::Spool {
+                    offset: m.offset,
+                    len: m.size,
+                })
+                .collect();
+            let frame_dur = (10_000_000 / fps.max(1) as i64).max(1);
+            let video_duration = match (pts.first(), pts.last()) {
+                (Some(first), Some(last)) => (last - first).max(0).saturating_add(frame_dur),
+                _ => 0,
+            };
+            let video = StreamVideoTrack {
+                width,
+                height,
+                fps,
+                sps: &avc.sps,
+                pps: &avc.pps,
+                pts: &pts,
+                keyframes: &keyframes,
+                payloads: &v_payloads,
+            };
+            let silent_aac = crate::encoder::silence_aac_frame(
+                config.audio_bitrate_bps(),
+                config.audio_channels(),
+            );
+            let main_p = spooled_audio_payloads(
+                &audio_meta,
+                separate,
+                video_duration,
+                silent_aac.as_deref(),
+            );
+            let mic_p = if separate {
+                spooled_audio_payloads(&audio_mic_meta, true, video_duration, silent_aac.as_deref())
             } else {
-                log::info(&format!(
-                    "Bookmarks saved: {} ({} bookmarks)",
-                    sidecar.display(),
-                    marks.len()
-                ));
+                None
+            };
+            let mut storage: Vec<Vec<SamplePayload>> = Vec::new();
+            if let Some(p) = main_p {
+                storage.push(p);
             }
-        }
-        let secs = match start_pts {
-            Some(sp) => ((end_pts - sp).max(0)) as f64 / 10_000_000.0,
-            None => 0.0,
-        };
-        Ok(Some((path, secs, dir_note)))
-    })();
+            if let Some(p) = mic_p {
+                storage.push(p);
+            }
+            let audios: Vec<StreamAudioTrack> = storage
+                .iter()
+                .map(|p| StreamAudioTrack {
+                    sample_rate: 48_000,
+                    channels: config.audio_channels(),
+                    bitrate_bps: config.audio_bitrate_bps(),
+                    payloads: p.as_slice(),
+                })
+                .collect();
+            let (save_dir, dir_note) = config.resolve_target_dir_for(game_at_save.as_deref());
+            if let Some(note) = &dir_note {
+                log::warn(&format!("Long recording folder fallback: {note}"));
+            }
+            let mut file = spool
+                .take_file()
+                .ok_or_else(|| anyhow!("the spool file is already closed"))?;
+            let path =
+                write_long_streaming(&save_dir, SystemTime::now(), &mut file, &video, &audios)?;
+            drop(file);
+            shot.request_thumb(thumbs::thumb_path_for(&path));
+            storage::enforce_limit(config);
+            if !marks.is_empty() {
+                let sidecar = path.with_extension("bookmarks.txt");
+                let mut text = String::new();
+                for (i, m) in marks.iter().enumerate() {
+                    text.push_str(&format!("{}  Bookmark {}\r\n", fmt_mark(*m), i + 1));
+                }
+                if let Err(e) = std::fs::write(&sidecar, text) {
+                    log::warn(&format!("Bookmark file could not be written: {e}"));
+                } else {
+                    log::info(&format!(
+                        "Bookmarks saved: {} ({} bookmarks)",
+                        sidecar.display(),
+                        marks.len()
+                    ));
+                }
+            }
+            let secs = match start_pts {
+                Some(sp) => ((end_pts - sp).max(0)) as f64 / 10_000_000.0,
+                None => 0.0,
+            };
+            Ok(Some((path, secs, dir_note)))
+        })()
+    };
+    // The spool file never stays behind: saved, empty, failed or aborted.
+    spool.cleanup();
     match result {
         Ok(None) => {
             log::warn(NO_PICTURE_LOG);
@@ -2587,8 +2979,11 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
             });
         }
         Err(e) => {
-            log::error(&format!("Long recording failed: {e:#}"));
-            let msg = "Could not save the long recording. Check free disk space and try again.".to_string();
+            let text = format!("{e:#}");
+            let msg = format!("Long recording stopped: {text}. Nothing was saved.");
+            log::error(&format!(
+                "Long recording failed: {text}. Spool file removed, no file was saved."
+            ));
             set_status(status, |s| {
                 s.long_recording = false;
                 s.message = msg.clone();
@@ -2597,6 +2992,7 @@ fn finalize_long(long: LongRec, config: &Config, status: &SharedStatus) {
         }
     }
 }
+
 
 fn update_buffer_status(
     status: &SharedStatus,
@@ -2712,7 +3108,11 @@ fn handle_save(
     status: &SharedStatus,
     seconds: u32,
     shot: &Arc<ShotControl>,
+    flow: Option<&crate::encoder::VideoFlow>,
 ) {
+    if let Some(f) = flow {
+        f.log_since_last("clip save");
+    }
     set_status(status, |s| s.message = "Saving clip ...".to_string());
     let game_at_save = detect_auto_tag();
     let requested_secs = seconds;
@@ -3200,5 +3600,116 @@ mod tests {
         assert_eq!(hotkey_action(false, true), Resume);
         // Game-scene pause in toggle mode resumes on mode change, not kept.
         assert_eq!(mode_action("toggle", true, "off", false), ModeAction::Resume);
+    }
+
+    #[test]
+    fn long_spool_writes_reads_back_and_cleans_up() {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut spool = LongSpool::create().unwrap();
+        let path = spool.path.clone();
+        assert!(path.exists());
+        let a = spool.append(b"hello ").unwrap();
+        let b = spool.append(b"world").unwrap();
+        assert_eq!(a, 0);
+        assert_eq!(b, 6);
+        assert_eq!(spool.written, 11);
+        let mut f = spool.take_file().unwrap();
+        f.seek(SeekFrom::Start(b)).unwrap();
+        let mut buf = [0u8; 5];
+        f.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"world");
+        drop(f);
+        spool.cleanup();
+        assert!(!path.exists(), "spool file must be gone after cleanup");
+        // Second cleanup is harmless.
+        spool.cleanup();
+    }
+
+    #[test]
+    fn long_spool_append_failure_sets_an_honest_error_and_cleanup_removes_the_file() {
+        let mut spool = LongSpool::create().unwrap();
+        let path = spool.path.clone();
+        assert!(spool.append(b"ok").is_ok());
+        // Simulate a closed/broken spool file (as after a write failure).
+        spool.file = None;
+        let err = spool.append(b"more").unwrap_err();
+        assert!(err.contains("spool file"), "unexpected text: {err}");
+        assert!(spool.error.is_some());
+        spool.cleanup();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn spool_write_error_names_a_full_disk() {
+        let full = std::io::Error::from_raw_os_error(112);
+        assert_eq!(spool_write_error(&full), "the disk is full");
+        let other = std::io::Error::from_raw_os_error(5);
+        assert!(spool_write_error(&other).contains("writing to the disk failed"));
+    }
+
+    #[test]
+    fn cleanup_stale_spools_removes_old_files_only() {
+        let dir = std::env::temp_dir();
+        let stale = dir.join(format!(
+            "saintclip_long_spool_4294967290_{}.tmp",
+            std::process::id()
+        ));
+        let keep = dir.join(format!("other_test_{}.tmp", std::process::id()));
+        std::fs::write(&stale, b"x").unwrap();
+        std::fs::write(&keep, b"x").unwrap();
+        cleanup_stale_spools();
+        assert!(!stale.exists(), "stale spool must be removed");
+        assert!(keep.exists(), "unrelated temp file must stay");
+        let _ = std::fs::remove_file(&keep);
+    }
+
+    #[test]
+    fn spooled_audio_payloads_follow_the_clip_audio_rules() {
+        let meta = vec![
+            AudioMeta { offset: 0, size: 3, system_peak: 0.0, mic_peak: 0.0 },
+            AudioMeta { offset: 3, size: 4, system_peak: 0.0, mic_peak: 0.0 },
+        ];
+        let silent = [0x21u8, 0x10, 0x04];
+        // 1.0 s video = 47 AAC frames at 48 kHz / 1024.
+        let p = spooled_audio_payloads(&meta, false, 10_000_000, Some(&silent)).unwrap();
+        assert_eq!(p.len(), 47);
+        assert!(matches!(p[0], SamplePayload::Spool { offset: 0, len: 3 }));
+        assert!(matches!(p[1], SamplePayload::Spool { offset: 3, len: 4 }));
+        assert!(matches!(p[2], SamplePayload::Bytes(b) if b == &silent));
+        // Empty track without force stays absent; with force it becomes silence.
+        assert!(spooled_audio_payloads(&[], false, 10_000_000, Some(&silent)).is_none());
+        let forced = spooled_audio_payloads(&[], true, 10_000_000, Some(&silent)).unwrap();
+        assert_eq!(forced.len(), 47);
+        assert!(forced.iter().all(|p| matches!(p, SamplePayload::Bytes(_))));
+        // Empty track with force but no silent frame cannot be built.
+        assert!(spooled_audio_payloads(&[], true, 10_000_000, None).is_none());
+    }
+
+    #[test]
+    fn audio_measure_from_meta_matches_the_sample_based_measure() {
+        let meta = vec![
+            AudioMeta { offset: 0, size: 3, system_peak: 0.0, mic_peak: 0.0 },
+            AudioMeta { offset: 3, size: 3, system_peak: 0.5, mic_peak: 0.0 },
+            AudioMeta { offset: 6, size: 3, system_peak: 0.2, mic_peak: 0.01 },
+        ];
+        let samples: Vec<EncodedSample> = meta
+            .iter()
+            .map(|m| EncodedSample {
+                pts: 0,
+                duration: 1,
+                data: Vec::new(),
+                keyframe: true,
+                audio_system_peak: m.system_peak,
+                audio_mic_peak: m.mic_peak,
+                black: false,
+            })
+            .collect();
+        let a = audio_measure_from_meta(&meta);
+        let b = ClipAudioMeasure::from_samples(&samples);
+        assert_eq!(a.blocks, b.blocks);
+        assert_eq!(a.system_hits, b.system_hits);
+        assert_eq!(a.microphone_hits, b.microphone_hits);
+        assert_eq!(a.system_peak, b.system_peak);
+        assert_eq!(a.microphone_peak, b.microphone_peak);
     }
 }
