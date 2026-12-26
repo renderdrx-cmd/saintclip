@@ -21,6 +21,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::core::{imp as wimp, Interface, GUID, HRESULT, IUnknown, IUnknown_Vtbl, PROPVARIANT};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemAlloc, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -759,32 +760,126 @@ fn reopen_microphone_started(request: &str) -> Result<CaptureClient> {
 }
 
 /// Reads all currently available frames (raw + count).
+///
+/// The whole ready buffer is drained in one call. A full buffer (e.g. after
+/// the capture thread was delayed by system load for more than the buffer
+/// length) must be read completely: skipping it when `padding == buffer_size`
+/// left the stream silent forever while the device still reported "available".
 fn get_available(client: &CaptureClient) -> Result<(Vec<u8>, u32)> {
-    let padding = unsafe { client.client.GetCurrentPadding()? };
-    let buffer_size = unsafe { client.client.GetBufferSize()? };
-    if padding >= buffer_size {
-        return Ok((Vec::new(), 0));
+    let buffer_size = unsafe { client.client.GetBufferSize() }.unwrap_or(0);
+    let block_align = client.format.block_align as usize;
+    let mut out: Vec<u8> = Vec::new();
+    let mut total: u32 = 0;
+    // At most one full buffer (500 ms) per call.
+    for _ in 0..128 {
+        let padding = unsafe { client.client.GetCurrentPadding() }.unwrap_or(0);
+        if padding == 0 || (buffer_size > 0 && total >= buffer_size) {
+            break;
+        }
+        let mut data: *mut u8 = std::ptr::null_mut();
+        let mut frames: u32 = 0;
+        let mut flags: u32 = 0;
+        unsafe {
+            client
+                .capture
+                .GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+        }
+        if frames == 0 {
+            break;
+        }
+        let byte_len = frames as usize * block_align;
+        let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+        if silent || data.is_null() {
+            out.extend(std::iter::repeat(0u8).take(byte_len));
+        } else {
+            let slice = unsafe { std::slice::from_raw_parts(data, byte_len) };
+            out.extend_from_slice(slice);
+        }
+        unsafe { client.capture.ReleaseBuffer(frames)? }
+        total = total.saturating_add(frames);
     }
-    let mut data: *mut u8 = std::ptr::null_mut();
-    let mut frames: u32 = 0;
-    let mut flags: u32 = 0;
+    Ok((out, total))
+}
+
+/// Windows master peak (0.0..1.0) of the default playback device. Used only
+/// by the loopback watchdog while no loopback data arrives, so it costs no
+/// CPU during normal capture.
+fn default_render_peak() -> Option<f32> {
     unsafe {
-        client
-            .capture
-            .GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        let meter: IAudioMeterInformation = device.Activate(CLSCTX_ALL, None).ok()?;
+        meter.GetPeakValue().ok()
     }
-    if frames == 0 {
-        return Ok((Vec::new(), 0));
+}
+
+/// Detects a capture stream that reports "available" but delivers no data.
+/// Kept free of WASAPI calls so the rules can be unit-tested.
+struct StallWatch {
+    last_data: Instant,
+    meter_polls: u8,
+    last_meter: Instant,
+}
+
+/// Loopback: wait this long without packets before the device meter is polled.
+const STALL_LOOPBACK_WAIT_MS: u128 = 2_000;
+/// Meter poll interval while waiting.
+const STALL_METER_POLL_MS: u128 = 500;
+/// Meter polls at or above the threshold in a row before restarting capture.
+const STALL_METER_POLLS: u8 = 4;
+/// Meter peak above which sound is treated as audible.
+const STALL_METER_PEAK: f32 = 0.002;
+/// Microphone: a live capture stream delivers packets at least every few ms.
+const STALL_MIC_WAIT_MS: u128 = 3_000;
+
+impl StallWatch {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_data: now,
+            meter_polls: 0,
+            last_meter: now,
+        }
     }
-    let byte_len = frames as usize * client.format.block_align as usize;
-    let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
-    let raw = if silent || data.is_null() {
-        vec![0u8; byte_len]
-    } else {
-        unsafe { std::slice::from_raw_parts(data, byte_len).to_vec() }
-    };
-    unsafe { client.capture.ReleaseBuffer(frames)? };
-    Ok((raw, frames))
+
+    fn on_data(&mut self, now: Instant) {
+        self.last_data = now;
+        self.meter_polls = 0;
+    }
+
+    fn quiet_ms(&self, now: Instant) -> u128 {
+        now.saturating_duration_since(self.last_data).as_millis()
+    }
+
+    /// Microphone: true after 3 s without any packet.
+    fn mic_stalled(&self, now: Instant) -> bool {
+        self.quiet_ms(now) >= STALL_MIC_WAIT_MS
+    }
+
+    /// Loopback: after 2 s without packets, poll the device meter every 500 ms.
+    /// True when the device plays sound for 4 polls (2 s) but no loopback data
+    /// arrives. `meter_peak` is called only when a poll is due.
+    fn loopback_stalled(&mut self, now: Instant, meter_peak: impl FnOnce() -> Option<f32>) -> bool {
+        if self.quiet_ms(now) < STALL_LOOPBACK_WAIT_MS {
+            return false;
+        }
+        if now.saturating_duration_since(self.last_meter).as_millis() < STALL_METER_POLL_MS {
+            return false;
+        }
+        self.last_meter = now;
+        match meter_peak() {
+            Some(p) if p > STALL_METER_PEAK => {
+                self.meter_polls = self.meter_polls.saturating_add(1);
+            }
+            _ => self.meter_polls = 0,
+        }
+        if self.meter_polls >= STALL_METER_POLLS {
+            self.meter_polls = 0;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// WASAPI interfaces are COM objects without the `Send` marker. Each client is
@@ -850,6 +945,7 @@ fn loopback_thread(
     }
     let mut fresh = false;
     let mut fresh_reads: u8 = 0;
+    let mut watch = StallWatch::new(Instant::now());
     let silence = vec![0f32; SILENCE_FRAMES * 2];
     // No sound = silence. So that the time axis (and the mixer buffer) keeps
     // running exactly, a 480-frame silence block is created every 10 ms
@@ -871,6 +967,7 @@ fn loopback_thread(
                             });
                         }
                         got_data = true;
+                        watch.on_data(Instant::now());
                     }
                     if fresh {
                         fresh_reads = fresh_reads.saturating_add(1);
@@ -889,6 +986,14 @@ fn loopback_thread(
                             "Audio device reinitialized: system sound ({})",
                             c.name
                         ));
+                    }
+                    // Watchdog: device is available, sound is audible on the
+                    // playback device, but the loopback stream delivers no
+                    // packets. Restart capture instead of recording silence.
+                    if lost.is_none()
+                        && watch.loopback_stalled(Instant::now(), default_render_peak)
+                    {
+                        lost = Some("stalled: no signal while sound is playing".to_string());
                     }
                 }
                 Err(e) => lost = Some(audio_error_text(&e)),
@@ -931,6 +1036,7 @@ fn loopback_thread(
                     stream = Some(c);
                     fresh = true;
                     fresh_reads = 0;
+                    watch.on_data(Instant::now());
                 }
                 Err(e) => {
                     let desc = audio_error_text(&e);
@@ -1023,12 +1129,14 @@ fn microphone_thread(
     }
     let mut fresh = false;
     let mut fresh_reads: u8 = 0;
+    let mut watch = StallWatch::new(Instant::now());
     while !stop.load(Ordering::Relaxed) {
         let mut lost: Option<String> = None;
         if let Some(c) = stream.as_ref() {
             match get_available(c) {
                 Ok((raw, frames)) => {
                     if frames > 0 {
+                        watch.on_data(Instant::now());
                         let stereo = decode_to_stereo(&raw, &c.format);
                         let resampled = resample_to_48k(&stereo, c.format.rate);
                         if !resampled.is_empty() {
@@ -1052,6 +1160,11 @@ fn microphone_thread(
                             "Audio device reinitialized: microphone ({})",
                             c.name
                         ));
+                    }
+                    // Watchdog: an open microphone always delivers packets.
+                    // Three seconds without any packet = stream is stalled.
+                    if lost.is_none() && watch.mic_stalled(Instant::now()) {
+                        lost = Some("stalled: no data".to_string());
                     }
                 }
                 Err(e) => lost = Some(audio_error_text(&e)),
@@ -1090,6 +1203,7 @@ fn microphone_thread(
                     stream = Some(c);
                     fresh = true;
                     fresh_reads = 0;
+                    watch.on_data(Instant::now());
                 }
                 Err(e) => {
                     let desc = audio_error_text(&e);
@@ -1853,6 +1967,41 @@ mod tests {
         // A new loss after recovery warns again right away.
         assert!(r.on_lost(100_001));
         assert!(!r.on_lost(101_000));
+    }
+
+    #[test]
+    fn stall_watch_mic_and_loopback() {
+        let t0 = Instant::now();
+        let mut w = StallWatch::new(t0);
+        // Microphone: no packet for 3 s = stalled.
+        assert!(!w.mic_stalled(t0 + Duration::from_millis(2_999)));
+        assert!(w.mic_stalled(t0 + Duration::from_millis(3_000)));
+        w.on_data(t0 + Duration::from_millis(3_000));
+        assert!(!w.mic_stalled(t0 + Duration::from_millis(5_999)));
+        // Loopback, silent device (meter 0): never restarts.
+        let mut polls = 0;
+        for i in 0..40u64 {
+            let now = t0 + Duration::from_millis(100 * i);
+            assert!(!w.loopback_stalled(now, || {
+                polls += 1;
+                Some(0.0)
+            }));
+        }
+        assert!(polls <= 8, "meter polled too often: {polls}");
+        // Loopback, audible device (meter 0.2): no restart before 2 s, then
+        // exactly one restart after 4 polls (2 s of sound without data).
+        let mut fired_at: Vec<u64> = Vec::new();
+        let mut w = StallWatch::new(t0);
+        for i in 0..40u64 {
+            let now = t0 + Duration::from_millis(100 * i);
+            if w.loopback_stalled(now, || Some(0.2)) {
+                fired_at.push(100 * i);
+            }
+        }
+        assert_eq!(fired_at, vec![3_500]);
+        // Data arriving resets the watch.
+        w.on_data(t0 + Duration::from_millis(3_600));
+        assert!(!w.loopback_stalled(t0 + Duration::from_millis(4_000), || Some(0.2)));
     }
 
     #[test]
