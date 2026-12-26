@@ -5,6 +5,7 @@ use super::frame::read_video_frame;
 use super::mf_reader::{create_video_reader, video_dimensions, ReaderKeep};
 use super::prelude::*;
 use super::types::{Cmd, Shared};
+use super::volume::VolumeState;
 use super::wave::WaveOut;
 use super::worker::Worker;
 use super::PlayerFrame;
@@ -181,7 +182,7 @@ pub fn worker_main(
         wave: if has_audio { wave } else { None },
         duration: total_duration,
         playing: false,
-        muted,
+        volume: VolumeState::from_muted(muted),
         finished: false,
         pos_at_clock: 0.0,
         clock_start: None,

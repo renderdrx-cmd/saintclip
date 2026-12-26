@@ -96,7 +96,6 @@ impl Worker {
             return Ok(false);
         }
         let was_playing = self.playing;
-        let muted = self.muted;
         unsafe {
             self.switch_to_part(next, was_playing)?;
         }
@@ -104,16 +103,15 @@ impl Worker {
         if was_playing {
             self.playing = true;
             self.clock_start = Some(Instant::now());
-            if !muted {
-                let track = self.active_track();
-                let bytes = self
-                    .pcms
-                    .get(track)
-                    .filter(|p| p.has_signal)
-                    .map(|p| p.bytes.as_slice());
-                if let (Some(w), Some(bytes)) = (self.wave.as_mut(), bytes) {
-                    unsafe { w.play_from(bytes, 0.0) };
-                }
+            let track = self.active_track();
+            let gain = self.volume.gain();
+            let bytes = self
+                .pcms
+                .get(track)
+                .filter(|p| p.has_signal)
+                .map(|p| p.bytes.as_slice());
+            if let (Some(w), Some(bytes)) = (self.wave.as_mut(), bytes) {
+                unsafe { w.play_from(bytes, 0.0, gain) };
             }
         }
         self.sync_shared();
@@ -202,6 +200,7 @@ impl Worker {
         }
 
         let track = self.active_track();
+        let gain = self.volume.gain();
         let bytes = self
             .pcms
             .get(track)
@@ -209,9 +208,9 @@ impl Worker {
             .map(|p| p.bytes.as_slice());
         if let Some(w) = self.wave.as_mut() {
             unsafe {
-                if want_play && !self.muted {
+                if want_play {
                     if let Some(pcm) = bytes {
-                        w.play_from(pcm, local);
+                        w.play_from(pcm, local, gain);
                     }
                 } else {
                     w.stop();
@@ -234,7 +233,7 @@ impl Worker {
         self.pos_at_clock = pos;
         self.clock_start = None;
         self.playing = false;
-        if let Some(w) = self.wave.as_ref() {
+        if let Some(w) = self.wave.as_mut() {
             unsafe { w.pause() };
         }
         self.sync_shared();
@@ -245,7 +244,7 @@ impl Worker {
         self.finished = true;
         self.clock_start = None;
         self.pos_at_clock = self.duration;
-        if let Some(w) = self.wave.as_ref() {
+        if let Some(w) = self.wave.as_mut() {
             unsafe { w.stop() };
         }
         self.sync_shared();
@@ -279,11 +278,12 @@ impl Worker {
             None
         };
         self.wave = wave;
-        if was_playing && !self.muted {
+        if was_playing {
             let local = (pos_now - self.session_offset).max(0.0);
+            let gain = self.volume.gain();
             let bytes = self.pcms.get(track).filter(|p| p.has_signal).map(|p| p.bytes.as_slice());
             if let (Some(w), Some(bytes)) = (self.wave.as_mut(), bytes) {
-                unsafe { w.play_from(bytes, local) };
+                unsafe { w.play_from(bytes, local, gain) };
             }
         }
         self.sync_shared();

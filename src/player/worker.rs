@@ -4,6 +4,7 @@ use super::audio::PcmInfo;
 use super::mf_reader::ReaderKeep;
 use super::prelude::*;
 use super::types::Shared;
+use super::volume::VolumeState;
 use super::WM_PLAYER_FRAME;
 use super::wave::WaveOut;
 use super::PlayerFrame;
@@ -40,7 +41,8 @@ pub(crate) struct Worker {
     /// Total duration of all parts in seconds.
     pub(crate) duration: f64,
     pub(crate) playing: bool,
-    pub(crate) muted: bool,
+    /// Playback level and mute state (applies live to the running output).
+    pub(crate) volume: VolumeState,
     pub(crate) finished: bool,
     pub(crate) pos_at_clock: f64,
     pub(crate) clock_start: Option<Instant>,
@@ -87,13 +89,32 @@ impl Worker {
             s.pos_at_clock = self.pos_at_clock;
             s.clock_start = self.clock_start;
             s.playing = self.playing;
-            s.muted = self.muted;
+            s.volume = self.volume;
             s.finished = self.finished;
             s.hw_decode = self.hw_decode;
             s.has_audio = has_audio;
             s.audio_tracks = tracks;
             s.audio_track = track;
             s.error = None;
+        }
+    }
+
+    /// Queues the next audio chunks with the current gain while playing.
+    /// Cheap when nothing is due (only checks the time and header flags).
+    pub(crate) fn pump_audio(&mut self) {
+        if !self.playing || self.finished {
+            return;
+        }
+        let track = self.active_track();
+        let gain = self.volume.gain();
+        let Some(w) = self.wave.as_mut() else {
+            return;
+        };
+        let Some(pcm) = self.pcms.get(track).filter(|p| p.has_signal) else {
+            return;
+        };
+        unsafe {
+            w.pump(&pcm.bytes, gain);
         }
     }
 

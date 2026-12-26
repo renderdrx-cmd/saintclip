@@ -46,29 +46,18 @@ impl Worker {
                 }
                 return Flow::Continue;
             }
-            Cmd::SetMuted(muted) => {
-                if self.muted == muted {
+            Cmd::SetVolume(level) => {
+                let before = self.volume.gain();
+                if !self.volume.set_level(level) {
                     return Flow::Continue;
                 }
-                self.muted = muted;
-                let pos_now = self.current_pos();
-                let was_playing = self.playing && !self.finished;
-                let bytes = self
-                    .pcms
-                    .get(self.active_track())
-                    .filter(|p| p.has_signal)
-                    .map(|p| p.bytes.clone());
-                if let Some(w) = self.wave.as_mut() {
-                    unsafe {
-                        if muted {
-                            w.stop();
-                        } else if was_playing {
-                            if let Some(pcm) = &bytes {
-                                w.play_from(pcm, (pos_now - self.session_offset).max(0.0));
-                            }
-                        }
-                    }
-                }
+                self.on_gain_changed(before);
+                self.sync_shared();
+            }
+            Cmd::ToggleMute => {
+                let before = self.volume.gain();
+                self.volume.toggle_mute();
+                self.on_gain_changed(before);
                 self.sync_shared();
             }
             Cmd::SetAudioTrack(track) => {
@@ -76,6 +65,38 @@ impl Worker {
             }
         }
         Flow::Continue
+    }
+
+    /// Applies a gain change to the running output. Mute/0 stops the output
+    /// right away; going audible again (or moving from 0) restarts the audio
+    /// at the current playback position with the new gain. Other changes are
+    /// picked up by `pump_audio` with the next queued chunks.
+    pub(crate) fn on_gain_changed(&mut self, before_gain: f32) {
+        let gain = self.volume.gain();
+        if (gain - before_gain).abs() < 1e-6 {
+            return;
+        }
+        if gain <= 0.0 {
+            if let Some(w) = self.wave.as_mut() {
+                unsafe { w.stop() };
+            }
+        } else if before_gain <= 0.0 {
+            if self.playing && !self.finished {
+                let pos_now = self.current_pos();
+                let local = (pos_now - self.session_offset).max(0.0);
+                let track = self.active_track();
+                let bytes = self
+                    .pcms
+                    .get(track)
+                    .filter(|p| p.has_signal)
+                    .map(|p| p.bytes.as_slice());
+                if let (Some(w), Some(bytes)) = (self.wave.as_mut(), bytes) {
+                    unsafe { w.play_from(bytes, local, gain) };
+                }
+            }
+        } else {
+            self.pump_audio();
+        }
     }
 
     pub(crate) fn run(&mut self, rx: Receiver<Cmd>) {
@@ -112,6 +133,8 @@ impl Worker {
             if !self.playing || self.finished {
                 continue;
             }
+            // Keep the audio queue filled (also applies a changed gain).
+            self.pump_audio();
 
             // Naechstes Videobild dekodieren.
             let next = match unsafe { read_video_frame(&self.reader, self.vw, self.vh) } {
@@ -161,9 +184,12 @@ impl Worker {
                                 skip_frame = true;
                                 break;
                             }
+                            self.pump_audio();
                         }
                     },
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        self.pump_audio();
+                    }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
                 }
             }

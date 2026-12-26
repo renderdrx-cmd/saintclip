@@ -1,6 +1,7 @@
 //! Oeffentliche Datentypen und gemeinsamer Zustand des Players.
 
 use super::prelude::*;
+use super::volume::VolumeState;
 
 /// Next audio track when the user clicks the track switch. With one track
 /// the index stays 0; with two or more tracks it cycles.
@@ -34,7 +35,10 @@ pub struct PlayerSnapshot {
     pub duration_secs: f64,
     pub position_secs: f64,
     pub playing: bool,
+    /// True when the output is silent (muted or dragged to 0).
     pub muted: bool,
+    /// Shown slider level 0..1 (0 while muted).
+    pub volume: f32,
     pub has_audio: bool,
     /// Number of audio tracks in the open file (1 = normal, 2 = game + mic).
     pub audio_tracks: u8,
@@ -51,7 +55,10 @@ pub(crate) enum Cmd {
     Pause,
     Toggle,
     Seek(f32),
-    SetMuted(bool),
+    /// Sets the slider level (0..=1); > 0 unmutes.
+    SetVolume(f32),
+    /// Mute click: silent with the old level remembered, or restore it.
+    ToggleMute,
     SetAudioTrack(usize),
     Shutdown,
 }
@@ -61,7 +68,7 @@ pub(crate) struct Shared {
     pub(crate) pos_at_clock: f64,
     pub(crate) clock_start: Option<Instant>,
     pub(crate) playing: bool,
-    pub(crate) muted: bool,
+    pub(crate) volume: VolumeState,
     pub(crate) has_audio: bool,
     pub(crate) audio_tracks: u8,
     pub(crate) audio_track: u8,
