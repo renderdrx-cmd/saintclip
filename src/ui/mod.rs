@@ -1509,6 +1509,11 @@ impl App {
         let drive_dir = if target_dir.is_dir() { target_dir } else { dirs.first().cloned().unwrap_or_default() };
         self.drive = storage::drive_space(&drive_dir);
         self.watch_snapshot = gallery::watch_fingerprint(&dirs, gallery::MAX_FOLDER_ENTRIES);
+        if let Some(a) = &self.active_album {
+            if !self.library.album_exists(a) {
+                self.active_album = None;
+            }
+        }
         self.refresh_shown();
         self.ctx_menu = None;
         self.share_menu = None;
@@ -3556,7 +3561,9 @@ impl App {
             self.close_player();
         }
         self.selected_clips.clear();
-        if matches!(self.kb_focus, Some(KbFocus::Bulk(_))) {
+        if matches!(self.kb_focus, Some(KbFocus::Bulk(_)))
+            || matches!(&self.kb_focus, Some(KbFocus::Card(p)) if all_paths.iter().any(|d| d == p))
+        {
             self.kb_focus = None;
         }
         self.reload_gallery();
@@ -4427,11 +4434,19 @@ impl App {
                 }
             }
             "encoder" => {
-                let enc = if value == "cpu" { "software" } else { "hardware" };
-                self.apply_full(|c| {
-                    c.encoder = enc.to_string();
-                    c.active_profile = "custom".to_string();
-                });
+                // "auto" is shown as GPU; clicking the already highlighted GPU
+                // segment must not silently turn auto into explicit hardware.
+                if value == "cpu" {
+                    self.apply_full(|c| {
+                        c.encoder = "software".to_string();
+                        c.active_profile = "custom".to_string();
+                    });
+                } else if self.config.encoder != "auto" {
+                    self.apply_full(|c| {
+                        c.encoder = "hardware".to_string();
+                        c.active_profile = "custom".to_string();
+                    });
+                }
             }
             "audio_mode" => self.apply_full(|c| c.audio_mode = value.to_string()),
             "toast_pos" => self.apply_full(|c| {
