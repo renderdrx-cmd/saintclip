@@ -3693,8 +3693,21 @@ fn handle_save(
                     audio_count
                 ));
             }
+            // A clip without signal while the PC audio source is online: say
+            // how long the loopback has been silent and what that means.
+            let silence_note = if has_audio {
+                String::new()
+            } else {
+                match audio {
+                    Some(a) if a.system.is_online() => format!(
+                        "; loopback silent for {:.0} s (if sound played elsewhere: that app bypasses the Windows mix, e.g. ASIO or exclusive mode)",
+                        a.system.silent_ms() as f64 / 1000.0
+                    ),
+                    _ => String::new(),
+                }
+            };
             let details = format!(
-                "{partial_text}{audio_fix_text}audio track: {track_text}; PC audio: {sys_state} (signal in {}/{} blocks, peak {:.3}); microphone: {mic_state} (signal in {}/{} blocks, peak {:.3}); result: {}",
+                "{partial_text}{audio_fix_text}audio track: {track_text}; PC audio: {sys_state} (signal in {}/{} blocks, peak {:.3}); microphone: {mic_state} (signal in {}/{} blocks, peak {:.3}){silence_note}; result: {}",
                 audio_measure.system_hits,
                 audio_measure.blocks,
                 audio_measure.system_peak,

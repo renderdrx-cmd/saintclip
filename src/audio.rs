@@ -14,7 +14,7 @@ use crate::log;
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -308,6 +308,8 @@ struct CaptureClient {
     capture: IAudioCaptureClient,
     format: SampleFormat,
     name: String,
+    /// Endpoint ID of the playback device this client captures (loopback).
+    id: String,
 }
 
 impl CaptureClient {
@@ -332,6 +334,7 @@ impl CaptureClient {
             capture,
             format,
             name: String::new(),
+            id: String::new(),
         })
     }
 
@@ -372,6 +375,7 @@ impl CaptureClient {
                 is_float: false,
             },
             name: String::new(),
+            id: String::new(),
         })
     }
 
@@ -381,18 +385,39 @@ impl CaptureClient {
     }
 }
 
-fn open_loopback() -> Result<CaptureClient> {
+/// Opens a loopback client on one playback device: the endpoint with the
+/// given ID when it still exists, otherwise the current default device.
+fn open_loopback_on(device_id: Option<&str>) -> Result<CaptureClient> {
     let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
-    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
-        .context("no default playback device found")?;
+    let device = match device_id {
+        Some(id) if !id.is_empty() => {
+            let key = windows::core::HSTRING::from(id);
+            match unsafe { enumerator.GetDevice(&key) } {
+                Ok(d) => d,
+                Err(_) => unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+                    .context("no default playback device found")?,
+            }
+        }
+        _ => unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+            .context("no default playback device found")?,
+    };
     let mut c = CaptureClient::open(&device, true).context("System sound (loopback)")?;
     c.name = device_name(&device);
+    c.id = unsafe { device.GetId() }
+        .ok()
+        .and_then(|p| unsafe { p.to_string() }.ok())
+        .unwrap_or_default();
     Ok(c)
 }
 
-/// Opens and starts the current default playback device again.
-fn reopen_loopback_started() -> Result<CaptureClient> {
-    let c = open_loopback()?;
+fn open_loopback() -> Result<CaptureClient> {
+    open_loopback_on(None)
+}
+
+/// Opens and starts a playback device again: `device_id` when given (the
+/// endpoint where sound is playing), otherwise the current default device.
+fn reopen_loopback_started(device_id: Option<&str>) -> Result<CaptureClient> {
+    let c = open_loopback_on(device_id)?;
     c.start()?;
     Ok(c)
 }
@@ -479,7 +504,10 @@ fn audio_error_code(e: &anyhow::Error) -> Option<i32> {
 fn audio_error_text(e: &anyhow::Error) -> String {
     match audio_error_code(e).map(|c| c as u32) {
         Some(0x8889000A) => "device is in use by another program (0x8889000A)".to_string(),
-        Some(0x88890004) => "0x88890004".to_string(),
+        Some(0x88890004) => "device was removed or changed (0x88890004)".to_string(),
+        Some(0x80070005) => "access denied, device is in exclusive use (0x80070005)".to_string(),
+        Some(0x88890008) => "unsupported audio format (0x88890008)".to_string(),
+        Some(0x88890007) => "loopback client not initialized for the device format (0x88890007)".to_string(),
         Some(code) => format!("0x{code:08X}"),
         None => format!("{e:#}"),
     }
@@ -855,16 +883,94 @@ fn get_available(client: &CaptureClient) -> Result<(Vec<u8>, u32)> {
     Ok((out, total))
 }
 
-/// Windows master peak (0.0..1.0) of the default playback device. Used only
-/// by the loopback watchdog while no loopback data arrives, so it costs no
-/// CPU during normal capture.
-fn default_render_peak() -> Option<f32> {
+/// One active playback endpoint with its current master peak (0.0..1.0).
+struct RenderEndpointPeak {
+    id: String,
+    name: String,
+    peak: f32,
+}
+
+/// Master peaks of all active playback endpoints. Polled at most twice a
+/// second by the loopback watchdog, so it costs no CPU during normal capture.
+fn render_endpoint_peaks() -> Vec<RenderEndpointPeak> {
+    let mut out = Vec::new();
     unsafe {
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
-        let meter: IAudioMeterInformation = device.Activate(CLSCTX_ALL, None).ok()?;
-        meter.GetPeakValue().ok()
+        let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+            return out;
+        };
+        let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+            return out;
+        };
+        let count = collection.GetCount().unwrap_or(0).min(16);
+        for i in 0..count {
+            let Ok(device) = collection.Item(i) else {
+                continue;
+            };
+            let id = device
+                .GetId()
+                .ok()
+                .and_then(|p| p.to_string().ok())
+                .unwrap_or_default();
+            let peak = device
+                .Activate::<IAudioMeterInformation>(CLSCTX_ALL, None)
+                .ok()
+                .and_then(|m| m.GetPeakValue().ok())
+                .unwrap_or(0.0);
+            out.push(RenderEndpointPeak {
+                id,
+                name: device_name(&device),
+                peak,
+            });
+        }
+    }
+    out
+}
+
+/// Loopback watchdog: a stream that delivered only silence for this long is
+/// checked against the playback endpoint meters.
+const LOOPBACK_SILENT_WAIT_MS: u128 = 2_000;
+/// Interval of the endpoint meter check while the loopback is silent.
+const LOOPBACK_PROBE_MS: u64 = 500;
+/// Meter peak above which an endpoint is treated as playing sound.
+const LOOPBACK_LOUD_PEAK: f32 = 0.004;
+/// Sample level above which a loopback packet counts as real signal.
+const LOOPBACK_SIGNAL_PEAK: f32 = 0.0005;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LoopbackAction {
+    /// Nothing to do: no sound on any endpoint (genuine silence, or the app
+    /// bypasses the Windows mix such as ASIO / exclusive mode).
+    None,
+    /// The captured endpoint plays sound but the loopback delivers only
+    /// silence: the stream is stuck, open it again.
+    Reopen,
+    /// Sound plays on another endpoint (default device switched, or an app
+    /// keeps playing on the old device): capture that endpoint instead.
+    Switch(String),
+}
+
+/// Decides what the loopback watchdog does after `silent_ms` without real
+/// signal. `endpoints` holds (endpoint ID, meter peak) of all active playback
+/// devices. Kept free of WASAPI calls so the rules can be unit-tested.
+fn loopback_action(captured_id: &str, silent_ms: u128, endpoints: &[(String, f32)]) -> LoopbackAction {
+    if silent_ms < LOOPBACK_SILENT_WAIT_MS {
+        return LoopbackAction::None;
+    }
+    let captured_peak = endpoints
+        .iter()
+        .find(|(id, _)| id == captured_id)
+        .map(|(_, p)| *p)
+        .unwrap_or(0.0);
+    if captured_peak > LOOPBACK_LOUD_PEAK {
+        return LoopbackAction::Reopen;
+    }
+    let loudest = endpoints
+        .iter()
+        .filter(|(id, p)| id != captured_id && *p > LOOPBACK_LOUD_PEAK)
+        .max_by(|a, b| a.1.total_cmp(&b.1));
+    match loudest {
+        Some((id, _)) => LoopbackAction::Switch(id.clone()),
+        None => LoopbackAction::None,
     }
 }
 
@@ -872,33 +978,18 @@ fn default_render_peak() -> Option<f32> {
 /// Kept free of WASAPI calls so the rules can be unit-tested.
 struct StallWatch {
     last_data: Instant,
-    meter_polls: u8,
-    last_meter: Instant,
 }
 
-/// Loopback: wait this long without packets before the device meter is polled.
-const STALL_LOOPBACK_WAIT_MS: u128 = 2_000;
-/// Meter poll interval while waiting.
-const STALL_METER_POLL_MS: u128 = 500;
-/// Meter polls at or above the threshold in a row before restarting capture.
-const STALL_METER_POLLS: u8 = 4;
-/// Meter peak above which sound is treated as audible.
-const STALL_METER_PEAK: f32 = 0.002;
 /// Microphone: a live capture stream delivers packets at least every few ms.
 const STALL_MIC_WAIT_MS: u128 = 3_000;
 
 impl StallWatch {
     fn new(now: Instant) -> Self {
-        Self {
-            last_data: now,
-            meter_polls: 0,
-            last_meter: now,
-        }
+        Self { last_data: now }
     }
 
     fn on_data(&mut self, now: Instant) {
         self.last_data = now;
-        self.meter_polls = 0;
     }
 
     fn quiet_ms(&self, now: Instant) -> u128 {
@@ -908,31 +999,6 @@ impl StallWatch {
     /// Microphone: true after 3 s without any packet.
     fn mic_stalled(&self, now: Instant) -> bool {
         self.quiet_ms(now) >= STALL_MIC_WAIT_MS
-    }
-
-    /// Loopback: after 2 s without packets, poll the device meter every 500 ms.
-    /// True when the device plays sound for 4 polls (2 s) but no loopback data
-    /// arrives. `meter_peak` is called only when a poll is due.
-    fn loopback_stalled(&mut self, now: Instant, meter_peak: impl FnOnce() -> Option<f32>) -> bool {
-        if self.quiet_ms(now) < STALL_LOOPBACK_WAIT_MS {
-            return false;
-        }
-        if now.saturating_duration_since(self.last_meter).as_millis() < STALL_METER_POLL_MS {
-            return false;
-        }
-        self.last_meter = now;
-        match meter_peak() {
-            Some(p) if p > STALL_METER_PEAK => {
-                self.meter_polls = self.meter_polls.saturating_add(1);
-            }
-            _ => self.meter_polls = 0,
-        }
-        if self.meter_polls >= STALL_METER_POLLS {
-            self.meter_polls = 0;
-            true
-        } else {
-            false
-        }
     }
 }
 
@@ -1000,6 +1066,11 @@ fn loopback_thread(
     let mut fresh = false;
     let mut fresh_reads: u8 = 0;
     let mut watch = StallWatch::new(Instant::now());
+    // Endpoint the loopback should capture (None = current default device).
+    let mut target_id: Option<String> = None;
+    // Time of the last loopback packet that carried real signal.
+    let mut last_signal = Instant::now();
+    let mut probe_at = Instant::now() + Duration::from_millis(LOOPBACK_PROBE_MS);
     let silence = vec![0f32; SILENCE_FRAMES * 2];
     // No sound = silence. So that the time axis (and the mixer buffer) keeps
     // running exactly, a 480-frame silence block is created every 10 ms
@@ -1016,12 +1087,17 @@ fn loopback_thread(
     while !stop.load(Ordering::Relaxed) {
         let mut got_data = false;
         let mut lost: Option<String> = None;
+        let mut switch_to: Option<String> = None;
         if let Some(c) = stream.as_ref() {
             match get_available(c) {
                 Ok((raw, frames)) => {
                     if frames > 0 {
                         let stereo = decode_to_stereo(&raw, &c.format);
                         let mut resampled = resample_to_48k(&stereo, c.format.rate);
+                        if resampled.iter().fold(0f32, |m, v| m.max(v.abs())) > LOOPBACK_SIGNAL_PEAK {
+                            last_signal = Instant::now();
+                            state.set_silent_ms(0);
+                        }
                         // Real sound after a short silence fill: the silence
                         // already queued for this gap replaces the samples that
                         // arrived late. Drop the same count from the front of
@@ -1069,17 +1145,65 @@ fn loopback_thread(
                             c.name
                         ));
                     }
-                    // Watchdog: device is available, sound is audible on the
-                    // playback device, but the loopback stream delivers no
-                    // packets. Restart capture instead of recording silence.
-                    if lost.is_none()
-                        && watch.loopback_stalled(Instant::now(), default_render_peak)
-                    {
-                        lost = Some("stalled: no signal while sound is playing".to_string());
+                    // Watchdog: the loopback delivers only silence. If a
+                    // playback endpoint plays sound, the stream sits on the
+                    // wrong or a stuck endpoint (default device switched, an
+                    // app keeps playing on the old device, stream stalled).
+                    // Follow the sound instead of recording silence.
+                    let now = Instant::now();
+                    if lost.is_none() && now >= probe_at {
+                        probe_at = now + Duration::from_millis(LOOPBACK_PROBE_MS);
+                        let silent_ms = last_signal.elapsed().as_millis();
+                        state.set_silent_ms(silent_ms as u64);
+                        let eps = render_endpoint_peaks();
+                        let pairs: Vec<(String, f32)> =
+                            eps.iter().map(|e| (e.id.clone(), e.peak)).collect();
+                        match loopback_action(&c.id, silent_ms, &pairs) {
+                            LoopbackAction::None => {}
+                            LoopbackAction::Reopen => {
+                                let name = eps
+                                    .iter()
+                                    .find(|e| e.id == c.id)
+                                    .map(|e| e.name.clone())
+                                    .unwrap_or_else(|| c.name.clone());
+                                log::warn(&format!(
+                                    "System sound: '{}' is playing but the loopback delivered only silence for {:.0} s; restarting the capture stream.",
+                                    name,
+                                    silent_ms as f64 / 1000.0
+                                ));
+                                lost = Some("silent loopback while the device is playing".to_string());
+                            }
+                            LoopbackAction::Switch(id) => {
+                                let to = eps
+                                    .iter()
+                                    .find(|e| e.id == id)
+                                    .map(|e| e.name.clone())
+                                    .unwrap_or_else(|| id.clone());
+                                log::info(&format!(
+                                    "System sound: sound is playing on '{}' while the loopback captured '{}' (no signal for {:.0} s); switching the loopback.",
+                                    to,
+                                    c.name,
+                                    silent_ms as f64 / 1000.0
+                                ));
+                                switch_to = Some(id);
+                            }
+                        }
                     }
                 }
                 Err(e) => lost = Some(audio_error_text(&e)),
             }
+        }
+        if let Some(id) = switch_to.take() {
+            // Wrong or idle endpoint: reopen on the endpoint that is playing.
+            if let Some(c) = stream.take() {
+                unsafe {
+                    let _ = c.client.Stop();
+                }
+            }
+            target_id = Some(id);
+            fresh = false;
+            fresh_reads = 0;
+            next_retry = Instant::now();
         }
         if let Some(desc) = lost {
             // Device invalidated (removed/switched/asleep) or the stream broke:
@@ -1089,6 +1213,7 @@ fn loopback_thread(
                     let _ = c.client.Stop();
                 }
             }
+            target_id = None;
             state.set(false, None);
             let now_ms = started.elapsed().as_millis() as u64;
             if fresh {
@@ -1112,12 +1237,39 @@ fn loopback_thread(
             }
         }
         if stream.is_none() && Instant::now() >= next_retry {
-            match reopen_loopback_started() {
+            let follow_sound = target_id.is_some();
+            let reopen = match reopen_loopback_started(target_id.as_deref()) {
+                Ok(c) => Ok(c),
+                Err(e) => {
+                    // The chosen endpoint is gone or blocked: back to default.
+                    if follow_sound {
+                        target_id = None;
+                        reopen_loopback_started(None)
+                    } else {
+                        Err(e)
+                    }
+                }
+            };
+            match reopen {
                 Ok(c) => {
                     state.set(true, Some(&c.name));
+                    state.set_silent_ms(0);
+                    if c.id.is_empty() {
+                        target_id = None;
+                    } else {
+                        target_id = Some(c.id.clone());
+                    }
+                    if follow_sound {
+                        log::info(&format!(
+                            "System sound: loopback now capturing '{}'.",
+                            c.name
+                        ));
+                    }
                     stream = Some(c);
                     fresh = true;
                     fresh_reads = 0;
+                    last_signal = Instant::now();
+                    probe_at = last_signal + Duration::from_millis(LOOPBACK_PROBE_MS);
                     watch.on_data(Instant::now());
                 }
                 Err(e) => {
@@ -1125,7 +1277,9 @@ fn loopback_thread(
                     let delay = retry.on_retry_failed();
                     next_retry = Instant::now() + Duration::from_millis(delay);
                     let now_ms = started.elapsed().as_millis() as u64;
-                    if retry.warn_due(now_ms) {
+                    if follow_sound && !retry.lost {
+                        log::warn(&format!("System sound unavailable: {desc}. Retrying."));
+                    } else if retry.warn_due(now_ms) {
                         log::warn(&format!("System sound still unavailable: {desc}"));
                     }
                 }
@@ -1714,6 +1868,8 @@ fn mixer_thread(
 pub struct AudioSourceState {
     online: AtomicBool,
     label: Mutex<String>,
+    /// Milliseconds since the last packet with real signal (system sound).
+    silent_ms: AtomicU64,
 }
 
 impl AudioSourceState {
@@ -1721,7 +1877,17 @@ impl AudioSourceState {
         Arc::new(Self {
             online: AtomicBool::new(false),
             label: Mutex::new(label.to_string()),
+            silent_ms: AtomicU64::new(0),
         })
+    }
+
+    /// How long the system sound loopback has delivered only silence.
+    pub fn silent_ms(&self) -> u64 {
+        self.silent_ms.load(Ordering::Relaxed)
+    }
+
+    fn set_silent_ms(&self, ms: u64) {
+        self.silent_ms.store(ms, Ordering::Relaxed);
     }
 
     pub fn is_online(&self) -> bool {
@@ -2258,30 +2424,24 @@ mod tests {
         assert!(w.mic_stalled(t0 + Duration::from_millis(3_000)));
         w.on_data(t0 + Duration::from_millis(3_000));
         assert!(!w.mic_stalled(t0 + Duration::from_millis(5_999)));
-        // Loopback, silent device (meter 0): never restarts.
-        let mut polls = 0;
-        for i in 0..40u64 {
-            let now = t0 + Duration::from_millis(100 * i);
-            assert!(!w.loopback_stalled(now, || {
-                polls += 1;
-                Some(0.0)
-            }));
-        }
-        assert!(polls <= 8, "meter polled too often: {polls}");
-        // Loopback, audible device (meter 0.2): no restart before 2 s, then
-        // exactly one restart after 4 polls (2 s of sound without data).
-        let mut fired_at: Vec<u64> = Vec::new();
-        let mut w = StallWatch::new(t0);
-        for i in 0..40u64 {
-            let now = t0 + Duration::from_millis(100 * i);
-            if w.loopback_stalled(now, || Some(0.2)) {
-                fired_at.push(100 * i);
-            }
-        }
-        assert_eq!(fired_at, vec![3_500]);
-        // Data arriving resets the watch.
-        w.on_data(t0 + Duration::from_millis(3_600));
-        assert!(!w.loopback_stalled(t0 + Duration::from_millis(4_000), || Some(0.2)));
+        // Loopback watchdog: follow the sound to the endpoint that plays it.
+        let a = "endpoint-a".to_string();
+        let b = "endpoint-b".to_string();
+        // Sound on B while the loopback captured A (default switched): switch.
+        let eps = vec![(a.clone(), 0.0), (b.clone(), 0.2)];
+        assert_eq!(loopback_action(&a, 2_500, &eps), LoopbackAction::Switch(b.clone()));
+        // Just-opened stream: wait 2 s before judging.
+        assert_eq!(loopback_action(&a, 1_999, &eps), LoopbackAction::None);
+        // Captured endpoint plays but the stream delivers only silence: reopen.
+        let eps = vec![(a.clone(), 0.2), (b.clone(), 0.0)];
+        assert_eq!(loopback_action(&a, 2_000, &eps), LoopbackAction::Reopen);
+        // No endpoint audible (quiet, or an app bypasses the Windows mix,
+        // e.g. ASIO / exclusive mode): leave the stream alone.
+        let eps = vec![(a.clone(), 0.0), (b.clone(), 0.0)];
+        assert_eq!(loopback_action(&a, 60_000, &eps), LoopbackAction::None);
+        // Both endpoints playing: keep capturing the one we have.
+        let eps = vec![(a.clone(), 0.1), (b.clone(), 0.3)];
+        assert_eq!(loopback_action(&a, 5_000, &eps), LoopbackAction::Reopen);
     }
 
     #[test]
