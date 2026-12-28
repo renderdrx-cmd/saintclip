@@ -627,10 +627,18 @@ impl Library {
     pub fn rename_clip(&mut self, old: &Path, new: &Path) {
         let old_key = path_key(old);
         let new_key = path_key(new);
+        let new_raw = new.to_string_lossy().into_owned();
+        // A rename that only changes the letter case keeps the same key (Windows
+        // paths are case-insensitive). Still store the new spelling so the
+        // gallery shows it after a restart.
         if old_key == new_key {
+            for c in &mut self.clips {
+                if path_key_str(&c.path) == old_key {
+                    c.path = new_raw;
+                }
+            }
             return;
         }
-        let new_raw = new.to_string_lossy().into_owned();
         let new_meta = self
             .clips
             .iter()
@@ -1060,6 +1068,19 @@ mod tests {
         assert!(lib.clip(old).is_none());
         assert_eq!(lib.tags_for(new), &["tag".to_string()]);
         assert_eq!(lib.albums_for(new), &["A".to_string()]);
+    }
+
+    #[test]
+    fn rename_clip_updates_case_only_rename() {
+        let mut lib = Library::default();
+        let old = Path::new(r"C:\Videos\clip.mp4");
+        let new = Path::new(r"C:\Videos\Clip.mp4");
+        lib.add_clip(old, false, &["A".to_string()], &["tag".to_string()], 0);
+        lib.rename_clip(old, new);
+        let stored = &lib.clips[0].path;
+        assert_eq!(stored, r"C:\Videos\Clip.mp4");
+        assert!(!stored.contains("\\clip.mp4"));
+        assert_eq!(lib.tags_for(new), &["tag".to_string()]);
     }
 
     #[test]
