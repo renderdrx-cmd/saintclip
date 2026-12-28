@@ -832,6 +832,10 @@ fn install_bridge_from_rings(
     apply_buffer_limits(video_ring, audio_ring, audio_mic_ring, config);
 }
 
+/// Two clip-save hotkey presses inside this window are treated as one
+/// (a double tap would otherwise save the same ring content twice).
+const SAVE_DEBOUNCE_MS: u64 = 1000;
+
 fn run_engine(
     mut config: Config,
     status: &SharedStatus,
@@ -891,6 +895,9 @@ fn run_engine(
     let mut kept_avc: Option<AvcConfig> = None;
     let mut fallback: Option<ClipFallback> = None;
     let mut pending_saves: VecDeque<(Option<u32>, Instant)> = VecDeque::new();
+    // Time of the last accepted Save event: a second press inside the debounce
+    // window is a double tap, not a wish for a second copy of the same clip.
+    let mut last_save_event: Option<Instant> = None;
     let mut last_video_byte_pruned: u64 = 0;
     // One growing episode of the video ring limit: last growth time, steps,
     // top MB, encoder Mbit/s, retention s. One WARN at the first step, one
@@ -1668,11 +1675,21 @@ fn run_engine(
                 });
             }
             EngineEvent::Save { seconds } => {
-                if !config.clips_enabled {
+                if seconds.is_none()
+                    && last_save_event.is_some_and(|t| {
+                        t.elapsed() < Duration::from_millis(SAVE_DEBOUNCE_MS)
+                    })
+                {
+                    log::info(&format!(
+                        "Clip save ignored: previous save was less than {} ms ago (hotkey double tap)",
+                        SAVE_DEBOUNCE_MS
+                    ));
+                } else if !config.clips_enabled {
                     set_status(status, |s| {
                         s.message = "Clip capture is turned off.".to_string();
                     });
                 } else {
+                    last_save_event = Some(Instant::now());
                     let secs = seconds.unwrap_or(config.clip_seconds);
                     let want = secs as i64 * 10_000_000;
                     let fallback_ready = fallback.as_ref().is_some_and(|f| f.covers(secs));
