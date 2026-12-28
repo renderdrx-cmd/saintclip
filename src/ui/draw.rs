@@ -754,6 +754,29 @@ impl Renderer {
         if let Some(popup) = &app.popup {
             self.draw_popup(popup, t, s, app)?;
         }
+        // Share menu: same quiet surface and rows as the context menu, shown
+        // in the gallery and in the player.
+        if let Some(sh) = &l.share {
+            self.surface(sh.panel, RADIUS_MD, t, s)?;
+            for (label, _, rect) in sh.items.iter() {
+                let hover = rect.contains(app.mouse.0, app.mouse.1);
+                if hover {
+                    self.fill_round(*rect, RADIUS_SM * s, t.text, 0.08)?;
+                }
+                self.text(
+                    label,
+                    Rect::new(rect.x + 10.0 * s, rect.y, rect.w - 20.0 * s, rect.h),
+                    FONT_ROW,
+                    DWRITE_FONT_WEIGHT_MEDIUM,
+                    if hover { t.text } else { t.secondary },
+                    1.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                    false,
+                    s,
+                )?;
+            }
+        }
         // Dialogs are window-level overlays: draw them after the active view
         // and after popups, so they are visible in every layout.
         self.draw_modals(app, l, t, s)?;
@@ -1951,9 +1974,31 @@ impl Renderer {
             s,
         )?;
 
+        // Share button next to the three-dot button.
+        {
+            let share_open = app
+                .share_menu
+                .as_ref()
+                .is_some_and(|m| m.path == clip.path);
+            let share_hover = card.share.contains(mouse.0, mouse.1)
+                && app.ctx_menu.is_none()
+                && (app.share_menu.is_none() || share_open);
+            if share_hover || share_open {
+                self.fill_round(card.share, RADIUS_SM * s, t.text, 0.08)?;
+            }
+            self.draw_icon(
+                Icon::Share,
+                card.share,
+                if share_hover || share_open { t.text } else { t.secondary },
+                1.0,
+                s,
+            )?;
+        }
         // Three-dot button at the bottom right (same menu as right click).
         {
-            let more_hover = card.more.contains(mouse.0, mouse.1) && app.ctx_menu.is_none();
+            let more_hover = card.more.contains(mouse.0, mouse.1)
+                && app.ctx_menu.is_none()
+                && app.share_menu.is_none();
             if more_hover {
                 self.fill_round(card.more, RADIUS_SM * s, t.text, 0.08)?;
             }
@@ -2744,6 +2789,26 @@ impl Renderer {
                 self.line(cx + h * 0.6, cy, cx - h * 0.55, cy, hex, alpha, sw)?;
                 self.line(cx - h * 0.55, cy, cx - h * 0.02, cy - h * 0.55, hex, alpha, sw)?;
                 self.line(cx - h * 0.55, cy, cx - h * 0.02, cy + h * 0.55, hex, alpha, sw)
+            }
+            Icon::Share => {
+                // Three nodes and two connecting lines: the usual share glyph.
+                let pts = [
+                    (cx + h * 0.52, cy - h * 0.56),
+                    (cx - h * 0.52, cy),
+                    (cx + h * 0.52, cy + h * 0.56),
+                ];
+                self.line(pts[0].0, pts[0].1, pts[1].0, pts[1].1, hex, alpha, sw)?;
+                self.line(pts[1].0, pts[1].1, pts[2].0, pts[2].1, hex, alpha, sw)?;
+                let r = h * 0.22;
+                for (x, y) in pts {
+                    self.fill_round(
+                        Rect::new(x - r, y - r, r * 2.0, r * 2.0),
+                        r,
+                        hex,
+                        alpha,
+                    )?;
+                }
+                Ok(())
             }
             Icon::Folder => self.polyline(
                 &[
@@ -3551,6 +3616,17 @@ impl Renderer {
             false,
             s,
         )?;
+        let share_open = app.share_menu.is_some();
+        if share_open {
+            self.fill_round(p.share, RADIUS_SM * s, t.text, 0.08)?;
+        }
+        self.draw_icon(
+            Icon::Share,
+            p.share,
+            if share_open || p.share.contains(mouse.0, mouse.1) { t.text } else { t.secondary },
+            1.0,
+            s,
+        )?;
         self.draw_icon_button(p.folder, Icon::Folder, false, t, s, mouse)?;
         self.draw_icon_button(p.fullscreen, Icon::Fullscreen, false, t, s, mouse)?;
         self.draw_icon_button(p.delete, Icon::Delete, false, t, s, mouse)?;
@@ -3906,6 +3982,7 @@ enum Icon {
     Edit,
     Delete,
     Gear,
+    Share,
 }
 
 fn arc_points(cx: f32, cy: f32, r: f32, a0_deg: f32, a1_deg: f32, n: usize) -> Vec<(f32, f32)> {
