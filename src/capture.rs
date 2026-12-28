@@ -26,6 +26,7 @@ mod readback;
 mod source;
 
 use prelude::*;
+use std::collections::VecDeque;
 pub use helpers::{enumerate_monitors, monitor_refresh_hz, monitor_size};
 pub(crate) use loop_main::capture_main;
 use capturer::Capturer;
@@ -48,52 +49,67 @@ pub struct CaptureLayout {
 
 /// Einmalige Screenshot-Anforderung an den Capture-Thread. Kein Dauerpfad:
 /// solange nichts angefordert ist, kostet es nur einen Atomic-Load pro Frame.
+/// Anforderungen stehen in einer kleinen Warteschlange, damit schnelle
+/// Doppel-Drücke (F10/F9) sich nicht gegenseitig das Ziel ueberschreiben.
 pub struct ShotControl {
     pending: AtomicBool,
-    target: Mutex<Option<PathBuf>>,
+    targets: Mutex<VecDeque<PathBuf>>,
     thumb_pending: AtomicBool,
-    thumb_target: Mutex<Option<PathBuf>>,
+    thumb_targets: Mutex<VecDeque<PathBuf>>,
 }
+
+/// Mehr als so viele offene Anfragen werden verworfen (Speichergrenze).
+const MAX_SHOT_REQUESTS: usize = 16;
 
 impl ShotControl {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             pending: AtomicBool::new(false),
-            target: Mutex::new(None),
+            targets: Mutex::new(VecDeque::new()),
             thumb_pending: AtomicBool::new(false),
-            thumb_target: Mutex::new(None),
+            thumb_targets: Mutex::new(VecDeque::new()),
         })
     }
 
     /// Asks the capture thread to write one small JPEG thumbnail of the next
     /// frame (called once after a clip was saved).
     pub fn request_thumb(&self, path: PathBuf) {
-        if let Ok(mut t) = self.thumb_target.lock() {
-            *t = Some(path);
-            self.thumb_pending.store(true, Ordering::Release);
+        if let Ok(mut q) = self.thumb_targets.lock() {
+            if q.len() < MAX_SHOT_REQUESTS {
+                q.push_back(path);
+            }
+            self.thumb_pending.store(!q.is_empty(), Ordering::Release);
         }
     }
 
     fn take_thumb_request(&self) -> Option<PathBuf> {
-        if !self.thumb_pending.swap(false, Ordering::AcqRel) {
+        if !self.thumb_pending.load(Ordering::Acquire) {
             return None;
         }
-        self.thumb_target.lock().ok().and_then(|mut t| t.take())
+        let mut q = self.thumb_targets.lock().ok()?;
+        let path = q.pop_front();
+        self.thumb_pending.store(!q.is_empty(), Ordering::Release);
+        path
     }
 
     /// Zielpfad setzen und den Capture-Thread bitten, den naechsten Frame zu schreiben.
     pub fn request(&self, path: PathBuf) {
-        if let Ok(mut t) = self.target.lock() {
-            *t = Some(path);
-            self.pending.store(true, Ordering::Release);
+        if let Ok(mut q) = self.targets.lock() {
+            if q.len() < MAX_SHOT_REQUESTS {
+                q.push_back(path);
+            }
+            self.pending.store(!q.is_empty(), Ordering::Release);
         }
     }
 
     fn take_request(&self) -> Option<PathBuf> {
-        if !self.pending.swap(false, Ordering::AcqRel) {
+        if !self.pending.load(Ordering::Acquire) {
             return None;
         }
-        self.target.lock().ok().and_then(|mut t| t.take())
+        let mut q = self.targets.lock().ok()?;
+        let path = q.pop_front();
+        self.pending.store(!q.is_empty(), Ordering::Release);
+        path
     }
 }
 
@@ -231,5 +247,30 @@ fn single_index(monitor: i32, list: &[MonitorInfo]) -> usize {
         (monitor as usize).min(list.len().saturating_sub(1))
     } else {
         list.iter().position(|m| m.primary).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shot_requests_queue_instead_of_overwriting() {
+        let shot = ShotControl::new();
+        shot.request(PathBuf::from("C:/a/one.png"));
+        shot.request(PathBuf::from("C:/a/two.png"));
+        assert_eq!(shot.take_request(), Some(PathBuf::from("C:/a/one.png")));
+        assert_eq!(shot.take_request(), Some(PathBuf::from("C:/a/two.png")));
+        assert_eq!(shot.take_request(), None);
+    }
+
+    #[test]
+    fn thumb_requests_queue_instead_of_overwriting() {
+        let shot = ShotControl::new();
+        shot.request_thumb(PathBuf::from("C:/t/one.jpg"));
+        shot.request_thumb(PathBuf::from("C:/t/two.jpg"));
+        assert_eq!(shot.take_thumb_request(), Some(PathBuf::from("C:/t/one.jpg")));
+        assert_eq!(shot.take_thumb_request(), Some(PathBuf::from("C:/t/two.jpg")));
+        assert_eq!(shot.take_thumb_request(), None);
     }
 }
