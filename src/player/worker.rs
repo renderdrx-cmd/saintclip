@@ -143,8 +143,13 @@ impl Worker {
                     .unwrap_or(false);
             }
             if !ok {
-                log::warn("Player: audio stream could not seek; playing audio from the start.");
+                // Audio cannot follow the video position: turn audio off for
+                // this clip instead of leaving a silent track marked as audio.
+                log::warn("Player: audio stream could not seek; audio is off for this clip.");
                 self.pcm = None;
+                self.audio_eos = true;
+                self.has_signal = false;
+                self.sync_shared();
                 return;
             }
         }
