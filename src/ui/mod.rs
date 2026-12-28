@@ -3605,11 +3605,26 @@ impl App {
             self.invalidate();
             return;
         }
-        if target.exists() {
+        // Windows paths are case-insensitive: renaming clip.mp4 to Clip.mp4
+        // finds the same file with exists(), so only another file conflicts.
+        let same_file = library::path_key(&target) == library::path_key(&state.path);
+        if !same_file && target.exists() {
             self.set_notice("A file with this name already exists.");
             self.invalidate();
             return;
         }
+        let old_name = state
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        let new_name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        let was_fav = !old_name.is_empty() && self.favorites.contains_clip(&state.path, &old_name);
         match fs::rename(&state.path, &target) {
             Ok(()) => {
                 let old_thumb = thumbs::thumb_path_for(&state.path);
@@ -3624,7 +3639,18 @@ impl App {
                 ));
                 self.library.rename_clip(&state.path, &target);
                 self.save_library();
+                // Favorites are keyed by the full path: move the entry along.
+                if was_fav && !new_name.is_empty() {
+                    self.favorites.set_clip(&state.path, &old_name, false);
+                    self.favorites.set_clip(&target, &new_name, true);
+                    if let Err(e) = self.favorites.save() {
+                        log::warn(&format!("Could not save favorites: {e}"));
+                    }
+                }
                 self.selected_clips.remove(&state.path);
+                if matches!(&self.kb_focus, Some(KbFocus::Card(p)) if p == &state.path) {
+                    self.kb_focus = Some(KbFocus::Card(target.clone()));
+                }
                 if self.player_path.as_ref() == Some(&state.path) {
                     self.player_path = Some(target.clone());
                     self.close_player();
