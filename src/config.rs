@@ -273,6 +273,8 @@ pub struct Config {
     pub toast: bool,
     /// Position des Hinweises: "top_right" | "top_left" | "bottom_left" | "bottom_right".
     pub toast_position: String,
+    /// Sortierung der Library: "newest" | "oldest" | "largest" | "name".
+    pub sort_order: String,
     /// Weitere Clip-Hotkeys mit eigener Laenge (max. 3).
     pub extra_hotkeys: Vec<ExtraHotkey>,
     /// Hotkey fuer Screenshot (PNG).
@@ -368,6 +370,7 @@ impl Default for Config {
             monitor: -2,
             toast: true,
             toast_position: "bottom_right".to_string(),
+            sort_order: "newest".to_string(),
             extra_hotkeys: vec![ExtraHotkey {
                 key: "F10".to_string(),
                 seconds: 60,
@@ -619,6 +622,13 @@ impl Config {
             "top_right" | "top_left" | "bottom_left" | "bottom_right"
         ) {
             self.toast_position = "bottom_right".to_string();
+        }
+        self.sort_order = self.sort_order.trim().to_ascii_lowercase();
+        if !matches!(
+            self.sort_order.as_str(),
+            "newest" | "oldest" | "largest" | "name"
+        ) {
+            self.sort_order = "newest".to_string();
         }
         // Zusaetzliche Clip-Hotkeys: max. 3, gueltige Tasten, Laenge 5..120.
         let mut extras: Vec<ExtraHotkey> = Vec::new();
@@ -1390,6 +1400,27 @@ pub fn parse_hotkey_combo(name: &str) -> Option<Hotkey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sort_order_defaults_and_is_sanitized() {
+        let c = Config::default();
+        assert_eq!(c.sort_order, "newest");
+        // Old config files without the field load with the default.
+        let mut old: Config = serde_json::from_str("{}").unwrap();
+        old.sanitize();
+        assert_eq!(old.sort_order, "newest");
+        let mut name: Config = serde_json::from_str("{\"sort_order\":\" Name \"}").unwrap();
+        name.sanitize();
+        assert_eq!(name.sort_order, "name");
+        let mut bad: Config = serde_json::from_str("{\"sort_order\":\"bogus\"}").unwrap();
+        bad.sanitize();
+        assert_eq!(bad.sort_order, "newest");
+        let mut largest = Config::default();
+        largest.sort_order = "largest".to_string();
+        let text = serde_json::to_string(&largest).unwrap();
+        let back: Config = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.sort_order, "largest");
+    }
 
     #[test]
     fn broken_config_is_kept_and_save_is_atomic() {

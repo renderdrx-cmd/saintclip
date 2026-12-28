@@ -2181,6 +2181,8 @@ impl App {
                     };
                     self.selected_clips.clear();
                     self.kb_focus = None;
+                    let key = value.clone();
+                    self.apply_full(|c| c.sort_order = key);
                     self.reload_gallery();
                 }
                 PopupKind::Resolution => self.apply_full(|c| {
@@ -7463,6 +7465,12 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
     }
     let mut clips = gallery::group_sessions(raw_clips);
     gallery::sort_clips(&mut clips, SortOrder::Newest);
+    let saved_sort = match config.sort_order.as_str() {
+        "oldest" => SortOrder::Oldest,
+        "largest" => SortOrder::Largest,
+        "name" => SortOrder::Name,
+        _ => SortOrder::Newest,
+    };
     let folder_notice = if capped.is_empty() {
         None
     } else {
@@ -7548,7 +7556,7 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         saved_msg_until: 0,
         folder_notice,
         watch_snapshot,
-        sort_order: SortOrder::Newest,
+        sort_order: saved_sort,
         filter: Filter::All,
         tab: Tab::Library,
         search: String::new(),
