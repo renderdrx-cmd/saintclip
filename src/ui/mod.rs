@@ -6674,10 +6674,11 @@ impl App {
         if self.tick % 120 == 0 {
             self.log_memory(&self.last_status);
         }
-        // Watched folders are scanned every 5 s (not continuously) and only
-        // while the window is visible. Max 2000 entries per folder.
-        if shown && self.tick % 10 == 0 {
-            if self.view == View::Settings && self.settings_section == Section::Audio {
+        // Watched folders are scanned every 5 s (not continuously), also while
+        // the window is hidden to the tray, so externally deleted clips leave
+        // the library. Max 2000 entries per folder.
+        if self.tick % 10 == 0 {
+            if shown && self.view == View::Settings && self.settings_section == Section::Audio {
                 let apps = list_audio_apps();
                 if apps != self.audio_apps {
                     self.audio_apps = apps;
