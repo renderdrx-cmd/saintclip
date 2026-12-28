@@ -807,6 +807,14 @@ pub enum ImportCopy {
 /// file name and size already in the folder) is skipped. Name conflicts get
 /// `name (2).ext`.
 pub fn import_one(source: &Path, library_dir: &Path) -> Result<ImportCopy> {
+    import_one_with(source, library_dir, |s, d| fs::copy(s, d))
+}
+
+fn import_one_with<F: Fn(&Path, &Path) -> std::io::Result<u64>>(
+    source: &Path,
+    library_dir: &Path,
+    copy: F,
+) -> Result<ImportCopy> {
     let meta = fs::metadata(source).with_context(|| format!("reading {}", source.display()))?;
     let file_name = file_name_of(source);
     fs::create_dir_all(library_dir)
@@ -820,9 +828,13 @@ pub fn import_one(source: &Path, library_dir: &Path) -> Result<ImportCopy> {
     if path_key(source) == path_key(&dest) {
         return Ok(ImportCopy::Duplicate);
     }
-    fs::copy(source, &dest).with_context(|| {
-        format!("copying {} to {}", source.display(), dest.display())
-    })?;
+    if let Err(e) = copy(source, &dest) {
+        // Never leave a half-copied file (disk full, source removed) in the library.
+        let _ = fs::remove_file(&dest);
+        return Err(e).with_context(|| {
+            format!("copying {} to {}", source.display(), dest.display())
+        });
+    }
     Ok(ImportCopy::Imported(dest))
 }
 
@@ -1081,6 +1093,28 @@ mod tests {
         assert_eq!(stored, r"C:\Videos\Clip.mp4");
         assert!(!stored.contains("\\clip.mp4"));
         assert_eq!(lib.tags_for(new), &["tag".to_string()]);
+    }
+
+    #[test]
+    fn failed_import_removes_partial_copy() {
+        let src_dir = std::env::temp_dir().join(format!("sc_import_src_{}", std::process::id()));
+        let dst_dir = std::env::temp_dir().join(format!("sc_import_dst_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&src_dir);
+        let _ = fs::remove_dir_all(&dst_dir);
+        fs::create_dir_all(&src_dir).unwrap();
+        let source = src_dir.join("clip.mp4");
+        fs::write(&source, b"0123456789").unwrap();
+        // Simulate a copy that dies halfway (disk full): the destination file
+        // is created and then the copy reports an error.
+        let res = import_one_with(&source, &dst_dir, |_s, d| {
+            fs::write(d, b"0123")?;
+            Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "disk full"))
+        });
+        assert!(res.is_err());
+        let left: Vec<_> = fs::read_dir(&dst_dir).unwrap().collect();
+        assert!(left.is_empty(), "partial copy was left behind");
+        let _ = fs::remove_dir_all(&src_dir);
+        let _ = fs::remove_dir_all(&dst_dir);
     }
 
     #[test]
