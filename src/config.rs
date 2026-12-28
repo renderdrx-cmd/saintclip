@@ -458,19 +458,22 @@ impl Config {
     /// Laedt die Konfiguration. Fehlt die Datei, wird sie mit Standardwerten angelegt.
     /// Ist die Datei ungueltig, werden Standardwerte benutzt (Datei bleibt unangetastet).
     pub fn load_or_create() -> (Self, Option<String>) {
-        let path = Self::config_path();
+        Self::load_or_create_at(&Self::config_path())
+    }
+
+    fn load_or_create_at(path: &Path) -> (Self, Option<String>) {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
         if !path.exists() {
             let cfg = Self::default();
             let mut warning = None;
-            if let Err(e) = cfg.save_to(&path) {
+            if let Err(e) = cfg.save_to(path) {
                 warning = Some(format!("Could not create the configuration: {e}"));
             }
             return (cfg, warning);
         }
-        match fs::read_to_string(&path)
+        match fs::read_to_string(path)
             .with_context(|| format!("reading {}", path.display()))
             .and_then(|text| {
                 // Tolerate a UTF-8 BOM at the start of the file.
@@ -480,15 +483,30 @@ impl Config {
         {
             Ok(mut cfg) => {
                 cfg.sanitize();
-                cfg.save_to(&path).ok();
+                cfg.save_to(path).ok();
                 (cfg, None)
             }
-            Err(e) => (
-                Self::default(),
-                Some(format!(
-                    "Could not read config.json ({e}). Defaults are active."
-                )),
-            ),
+            Err(e) => {
+                // Keep the unreadable file before the next save can overwrite
+                // it with defaults, so the user's settings are not lost.
+                let broken = path.with_extension("json.broken");
+                let kept = fs::copy(path, &broken).is_ok();
+                log::warn(&format!(
+                    "config.json could not be read ({e}); kept as {}",
+                    broken.display()
+                ));
+                (
+                    Self::default(),
+                    Some(format!(
+                        "Could not read config.json ({e}). Defaults are active.{}",
+                        if kept {
+                            " The old file was kept as config.json.broken."
+                        } else {
+                            ""
+                        }
+                    )),
+                )
+            }
         }
     }
 
@@ -497,7 +515,17 @@ impl Config {
             fs::create_dir_all(parent)?;
         }
         let text = serde_json::to_string_pretty(self)? + "\n";
-        fs::write(path, text)?;
+        // Write next to the target and rename it into place, so a crash or
+        // power loss mid-write cannot leave a half-written config.json.
+        let tmp = path.with_extension("json.tmp");
+        if let Err(e) = fs::write(&tmp, &text) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -1362,6 +1390,27 @@ pub fn parse_hotkey_combo(name: &str) -> Option<Hotkey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broken_config_is_kept_and_save_is_atomic() {
+        let dir = std::env::temp_dir().join(format!("sc_cfg_broken_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        fs::write(&path, "{ \"fps\": -1, broken").unwrap();
+        let (cfg, warning) = Config::load_or_create_at(&path);
+        assert!(warning.is_some());
+        assert_eq!(cfg.fps, Config::default().fps);
+        let broken = dir.join("config.json.broken");
+        assert!(broken.is_file(), "broken config was not preserved");
+        assert_eq!(fs::read_to_string(&broken).unwrap(), "{ \"fps\": -1, broken");
+        // The next save must not leave a temp file behind and writes valid JSON.
+        cfg.save_to(&path).unwrap();
+        assert!(!dir.join("config.json.tmp").exists());
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(serde_json::from_str::<Config>(&text).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn defaults_are_sane() {
