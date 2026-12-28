@@ -3035,13 +3035,8 @@ impl App {
                 if GetMonitorInfoW(monitor, &mut mi).as_bool() {
                     // A maximized window keeps its work-area size even with
                     // WS_POPUP; un-maximize first (placement is already saved).
-                    if unsafe { windows::Win32::UI::WindowsAndMessaging::IsZoomed(self.hwnd) }.as_bool() {
-                        unsafe {
-                            let _ = ShowWindow(
-                                self.hwnd,
-                                windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
-                            );
-                        }
+                    if IsZoomed(self.hwnd).as_bool() {
+                        let _ = ShowWindow(self.hwnd, SW_RESTORE);
                     }
                     let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
                     let new_style = (style & !(WS_OVERLAPPEDWINDOW.0 as isize))

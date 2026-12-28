@@ -491,7 +491,7 @@ impl Config {
                 // it with defaults, so the user's settings are not lost.
                 let broken = path.with_extension("json.broken");
                 let kept = fs::copy(path, &broken).is_ok();
-                log::warn(&format!(
+                crate::log::warn(&format!(
                     "config.json could not be read ({e}); kept as {}",
                     broken.display()
                 ));

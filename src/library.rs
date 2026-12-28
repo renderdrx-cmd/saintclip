@@ -634,7 +634,7 @@ impl Library {
         if old_key == new_key {
             for c in &mut self.clips {
                 if path_key_str(&c.path) == old_key {
-                    c.path = new_raw;
+                    c.path = new_raw.clone();
                 }
             }
             return;
