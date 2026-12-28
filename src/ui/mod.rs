@@ -233,6 +233,7 @@ pub enum CtxAct {
     EditDisabled,
     Disabled,
     CopyPath,
+    CopyFile,
 }
 
 enum UpdateMsg {
@@ -286,20 +287,6 @@ pub struct CtxMenu {
     y: f32,
     /// Keyboard-focused item (None when opened by mouse).
     focus: Option<usize>,
-}
-
-/// Entries of the small share menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShareAct {
-    Discord,
-    WhatsApp,
-    Copy,
-}
-
-/// Open share menu for one clip file; `anchor` is the share button.
-pub struct ShareMenu {
-    path: PathBuf,
-    anchor: Rect,
 }
 
 /// Bulk action of the selection bar above the library.
@@ -434,7 +421,6 @@ pub struct App {
     drag: Option<SliderId>,
     popup: Option<Popup>,
     ctx_menu: Option<CtxMenu>,
-    share_menu: Option<ShareMenu>,
     rename: Option<RenameState>,
     auto_status: Option<String>,
     sys: autotune::SystemInfo,
@@ -1523,7 +1509,6 @@ impl App {
         }
         self.refresh_shown();
         self.ctx_menu = None;
-        self.share_menu = None;
         let max = compute(self).main.max_scroll;
         self.gallery_scroll = self.gallery_scroll.clamp(0.0, max);
         self.invalidate();
@@ -2560,11 +2545,6 @@ impl App {
                 self.invalidate();
                 return;
             }
-            if self.share_menu.is_some() {
-                self.share_menu = None;
-                self.invalidate();
-                return;
-            }
             if self.fullscreen {
                 self.toggle_fullscreen();
                 return;
@@ -2723,7 +2703,6 @@ impl App {
             && !self.search_focus
             && self.popup.is_none()
             && self.ctx_menu.is_none()
-            && self.share_menu.is_none()
         {
             let ctrl = key_down(VK_CONTROL.0);
             let shift = key_down(VK_SHIFT.0);
@@ -2824,7 +2803,7 @@ impl App {
             }
             return;
         }
-        if self.view == View::Player && self.share_menu.is_none() {
+        if self.view == View::Player {
             if self.photo.is_some() {
                 match vk {
                     0x25 => self.photo_step(-1),
@@ -3183,119 +3162,6 @@ impl App {
         self.open_player_parts(&paths, &clip.path);
     }
 
-    /// Opens the small share menu at the share button of a clip.
-    fn open_share_menu(&mut self, path: PathBuf, anchor: Rect) {
-        self.ctx_menu = None;
-        self.search_focus = false;
-        self.share_menu = Some(ShareMenu { path, anchor });
-        self.invalidate();
-    }
-
-    fn handle_share_click(&mut self, x: f32, y: f32) {
-        let l = compute(self);
-        let mut action = None;
-        if let Some(sh) = &l.share {
-            for (_, act, rect) in &sh.items {
-                if rect.contains(x, y) {
-                    action = Some(*act);
-                    break;
-                }
-            }
-        }
-        let Some(menu) = self.share_menu.take() else { return };
-        if let Some(act) = action {
-            self.run_share_action(&menu.path, act);
-        }
-        self.invalidate();
-    }
-
-    /// Copies the clip file (CF_HDROP, a file, not a path text) to the
-    /// clipboard and then opens the chosen target or confirms the copy.
-    fn run_share_action(&mut self, path: &Path, act: ShareAct) {
-        if let Err(e) = copy_file_to_clipboard(self.hwnd, path) {
-            log::warn(&format!(
-                "Share: could not copy {} to the clipboard: {e:#}",
-                path.display()
-            ));
-            self.set_notice("Could not copy the clip file to the clipboard.");
-            return;
-        }
-        log::info(&format!(
-            "Share: clip file copied to the clipboard: {}",
-            path.display()
-        ));
-        let msg = match act {
-            ShareAct::Copy => "Clip file copied to the clipboard.".to_string(),
-            ShareAct::Discord => {
-                if self.open_discord() {
-                    "Clip file copied. Paste it in Discord (Ctrl+V).".to_string()
-                } else {
-                    "Clip file copied. Discord was not found.".to_string()
-                }
-            }
-            ShareAct::WhatsApp => match whatsapp_target() {
-                ShareTarget::App(exe) => {
-                    if self.shell_execute(&exe, "") {
-                        "Clip file copied. WhatsApp opened: paste it in a chat (Ctrl+V).".to_string()
-                    } else {
-                        "Clip file copied. WhatsApp could not be opened.".to_string()
-                    }
-                }
-                ShareTarget::Web => {
-                    self.shell_open_url("https://web.whatsapp.com/");
-                    "Clip file copied. WhatsApp Web opened: send the file with the attach button."
-                        .to_string()
-                }
-            },
-        };
-        log::info(&format!("Share: {msg}"));
-        self.notice = Some(msg.clone());
-        if self.config.toast {
-            if let Some(t) = self.toast.as_mut() {
-                t.show(&msg, &self.config.toast_position);
-            }
-        }
-    }
-
-    fn shell_execute(&mut self, exe: &Path, params: &str) -> bool {
-        let exe_w = to_wide(&exe.to_string_lossy());
-        let params_w = to_wide(params);
-        let res = unsafe {
-            ShellExecuteW(
-                self.hwnd,
-                w!("open"),
-                PCWSTR(exe_w.as_ptr()),
-                PCWSTR(params_w.as_ptr()),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        res.0 as isize > 32
-    }
-
-    /// Starts the Discord desktop app when it is installed. Update.exe starts
-    /// Discord even when it already runs. Returns false when not installed.
-    fn open_discord(&mut self) -> bool {
-        let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
-            return false;
-        };
-        for (dir, exe) in [
-            ("Discord", "Discord.exe"),
-            ("DiscordPTB", "DiscordPTB.exe"),
-            ("DiscordCanary", "DiscordCanary.exe"),
-        ] {
-            let update = local.join(dir).join("Update.exe");
-            if update.exists() {
-                let params = format!("--processStart {exe}");
-                if self.shell_execute(&update, &params) {
-                    log::info(&format!("Share: Discord started via {}", update.display()));
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
     fn handle_ctx_click(&mut self, x: f32, y: f32) {
         let l = compute(self);
         let Some(ctx) = &l.main.ctx else {
@@ -3345,6 +3211,35 @@ impl App {
                     Err(e) => {
                         log::warn(&format!("Could not copy the path: {e}"));
                         self.set_notice("Could not copy the path.");
+                    }
+                }
+            }
+            Some(CtxAct::CopyFile) => {
+                let paths = action_paths(self);
+                let is_photo = clip.kind == MediaKind::Photo;
+                match copy_file_to_clipboard(self.hwnd, &paths) {
+                    Ok(()) => {
+                        let names = paths
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        log::info(&format!("Copied to the clipboard: {names}"));
+                        let msg = if is_photo {
+                            "Screenshot copied to the clipboard.".to_string()
+                        } else {
+                            "Clip copied to the clipboard.".to_string()
+                        };
+                        self.notice = Some(msg.clone());
+                        if self.config.toast {
+                            if let Some(t) = self.toast.as_mut() {
+                                t.show(&msg, &self.config.toast_position);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        log::warn(&format!("Could not copy the file to the clipboard: {e:#}"));
+                        self.set_notice("Could not copy the file to the clipboard.");
                     }
                 }
             }
@@ -3711,7 +3606,6 @@ impl App {
     }
 
     fn on_right_click(&mut self, x: f32, y: f32) {
-        self.share_menu = None;
         if self.popup.is_some()
             || self.rename.is_some()
             || self.tag_edit.is_some()
@@ -3821,10 +3715,6 @@ impl App {
         }
         if self.ctx_menu.is_some() {
             self.handle_ctx_click(x, y);
-            return;
-        }
-        if self.share_menu.is_some() {
-            self.handle_share_click(x, y);
             return;
         }
         match self.view {
@@ -4062,12 +3952,6 @@ impl App {
                     });
                     self.search_focus = false;
                     self.invalidate();
-                    return;
-                }
-                if card.share.contains(x, y) {
-                    if let Some(clip) = self.clips.get(index).cloned() {
-                        self.open_share_menu(clip.path, card.share);
-                    }
                     return;
                 }
                 if card.star.contains(x, y) {
@@ -4570,10 +4454,6 @@ impl App {
             {
                 self.toggle_card_favorite(index);
             }
-        } else if p.share.contains(x, y) {
-            if let Some(path) = self.current_clip().map(|c| c.path.clone()) {
-                self.open_share_menu(path, p.share);
-            }
         } else if p.folder.contains(x, y) {
             if let Some(path) = self.current_clip().map(|c| c.path.clone()) {
                 self.reveal_in_explorer(&path);
@@ -4593,7 +4473,6 @@ impl App {
         if self.view == View::Main
             && self.popup.is_none()
             && self.ctx_menu.is_none()
-            && self.share_menu.is_none()
             && self.rename.is_none()
             && self.tag_edit.is_none()
             && self.album_modal.is_none()
@@ -4605,7 +4484,6 @@ impl App {
                 if !card.star.contains(x, y)
                     && !card.select.contains(x, y)
                     && !card.more.contains(x, y)
-                    && !card.share.contains(x, y)
                 {
                     self.open_clip(card.index);
                 }
@@ -4685,7 +4563,6 @@ impl App {
             View::Main => {
                 if self.popup.is_some()
                     || self.ctx_menu.is_some()
-                    || self.share_menu.is_some()
                     || self.rename.is_some()
                     || self.tag_edit.is_some()
                     || self.album_modal.is_some()
@@ -4761,7 +4638,6 @@ impl App {
     fn open_player_parts(&mut self, paths: &[PathBuf], primary: &Path) {
         self.popup = None;
         self.ctx_menu = None;
-        self.share_menu = None;
         self.selected_clips.clear();
         self.kb_focus = None;
         // Only one decoder at a time: release an open view first.
@@ -4792,7 +4668,6 @@ impl App {
         self.timeline_drag = None;
         self.popup = None;
         self.ctx_menu = None;
-        self.share_menu = None;
         self.selected_clips.clear();
         self.kb_focus = None;
         self.player = None;
@@ -4859,7 +4734,6 @@ impl App {
         }
         self.player_frame = None;
         self.player_path = None;
-        self.share_menu = None;
         if self.view == View::Player {
             self.view = View::Main;
         }
@@ -7094,35 +6968,9 @@ fn play_alert(config: &Config) {
     });
 }
 
-/// Where the WhatsApp entry sends the file: the desktop app when installed,
-/// otherwise WhatsApp Web in the default browser.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ShareTarget {
-    App(PathBuf),
-    Web,
-}
-
-/// Pure choice of the WhatsApp target so it can be unit-tested.
-fn whatsapp_target_in(local: Option<&Path>, exists: &dyn Fn(&Path) -> bool) -> ShareTarget {
-    if let Some(local) = local {
-        for rel in ["Programs\\WhatsApp\\WhatsApp.exe", "WhatsApp\\WhatsApp.exe"] {
-            let p = local.join(rel);
-            if exists(&p) {
-                return ShareTarget::App(p);
-            }
-        }
-    }
-    ShareTarget::Web
-}
-
-fn whatsapp_target() -> ShareTarget {
-    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    whatsapp_target_in(local.as_deref(), &|p| p.exists())
-}
-
-/// Puts the file into the Windows clipboard as CF_HDROP (a file list), like
-/// Explorer's Copy: it can be pasted into Discord, chats and Explorer.
-fn copy_file_to_clipboard(hwnd: HWND, path: &Path) -> Result<()> {
+/// Puts the files into the Windows clipboard as CF_HDROP (a file list), like
+/// Explorer's Copy: they can be pasted into Discord, chats and Explorer.
+fn copy_file_to_clipboard(hwnd: HWND, paths: &[PathBuf]) -> Result<()> {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -7130,10 +6978,17 @@ fn copy_file_to_clipboard(hwnd: HWND, path: &Path) -> Result<()> {
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows::Win32::UI::Shell::DROPFILES;
     const CF_HDROP_FORMAT: u32 = 15;
-    let wide: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
-    // DROPFILES header, path, double NUL terminator.
+    if paths.is_empty() {
+        return Err(anyhow!("no files to copy"));
+    }
+    let wides: Vec<Vec<u16>> = paths
+        .iter()
+        .map(|p| p.to_string_lossy().encode_utf16().collect())
+        .collect();
+    // DROPFILES header, then each path NUL-terminated, then one more NUL.
     let header = size_of::<DROPFILES>();
-    let bytes = header + (wide.len() + 2) * 2;
+    let list_bytes: usize = wides.iter().map(|w| (w.len() + 1) * 2).sum::<usize>() + 2;
+    let bytes = header + list_bytes;
     unsafe {
         OpenClipboard(hwnd).context("OpenClipboard")?;
         let _ = EmptyClipboard();
@@ -7151,11 +7006,15 @@ fn copy_file_to_clipboard(hwnd: HWND, path: &Path) -> Result<()> {
                 fWide: true.into(),
             };
             std::ptr::write_unaligned(p as *mut DROPFILES, df);
-            std::ptr::copy_nonoverlapping(
-                wide.as_ptr() as *const u8,
-                p.add(header),
-                wide.len() * 2,
-            );
+            let mut off = header;
+            for wide in &wides {
+                std::ptr::copy_nonoverlapping(
+                    wide.as_ptr() as *const u8,
+                    p.add(off),
+                    wide.len() * 2,
+                );
+                off += (wide.len() + 1) * 2;
+            }
             let _ = GlobalUnlock(h);
             SetClipboardData(CF_HDROP_FORMAT, HANDLE(h.0)).context("SetClipboardData(CF_HDROP)")?;
             // Explorer and chats should copy the file, not move it.
@@ -7482,7 +7341,6 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             }
             app.popup = None;
             app.ctx_menu = None;
-            app.share_menu = None;
             app.rename = None;
             app.tag_edit = None;
             app.album_modal = None;
@@ -7641,7 +7499,6 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         drag: None,
         popup: None,
         ctx_menu: None,
-        share_menu: None,
         rename: None,
         auto_status: None,
         sys,
@@ -7968,23 +7825,4 @@ mod tests {
         assert!(!text.contains("buffer"));
     }
 
-    #[test]
-    fn whatsapp_target_prefers_the_desktop_app() {
-        let local = Path::new(r"C:\Users\x\AppData\Local");
-        let app = local.join("Programs\\WhatsApp\\WhatsApp.exe");
-        assert_eq!(
-            whatsapp_target_in(Some(local), &|p| p == app),
-            ShareTarget::App(app.clone())
-        );
-        let legacy = local.join("WhatsApp\\WhatsApp.exe");
-        assert_eq!(
-            whatsapp_target_in(Some(local), &|p| p == legacy),
-            ShareTarget::App(legacy.clone())
-        );
-        assert_eq!(
-            whatsapp_target_in(Some(local), &|_| false),
-            ShareTarget::Web
-        );
-        assert_eq!(whatsapp_target_in(None, &|_| true), ShareTarget::Web);
-    }
 }

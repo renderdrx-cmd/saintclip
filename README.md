@@ -180,8 +180,11 @@ Segoe UI.
   the checkbox, Enter opens, Ctrl+A selects all visible clips, Delete deletes
   the selection, the menu key opens the card menu.
 - Card menu (three-dot button or right click): **Open**, **Edit** (videos, one
-  part), **Open folder**, **Copy path**, **Rename**, **Add to album**, **Remove
-  from album** (inside an album view), **Edit tags…**, **Delete**. **Delete**
+  part), **Open folder**, **Copy path**, **Copy clip** (videos) or **Copy
+  screenshot** (screenshots), **Rename**, **Add to album**, **Remove
+  from album** (inside an album view), **Edit tags…**, **Delete**. **Copy clip**
+  and **Copy screenshot** put the file into the Windows clipboard like Explorer's
+  Copy, so it can be pasted with Ctrl+V in Discord, chats or Explorer. **Delete**
   opens a confirmation dialog with **Cancel** and **Delete**; Esc cancels.
   Sessions show **Edit** disabled with the note that trim is not available for
   sessions.
@@ -804,7 +807,7 @@ Not executed (Windows runtime): Direct2D drawing, theme switch, mouse/keyboard h
 - [ ] Game folders and tags: save in a game (e.g. Valorant) -> `<Save folder>/Valorant/...`, tag `Valorant`; unknown game -> `Other Games` with cleaned title-case name; browser title with chess.com -> tag `chess.com`; game name cleaning for `VALORANT-Win64-Shipping`, `cs2`, `FortniteClient-Win64-Shipping`, `GTA5`; folder fallback message in the message line and log.
 - [ ] Long recording: F12 start/stop, file `saintclip_long_...mp4`, bookmarks in `<Name>.bookmarks.txt`; per-game Session mode groups parts into one `Session · N parts` card.
 - [ ] Custom game settings: add from .exe file, modes Clips / Session / Off, quality, remove entry; verify status and recording when the game starts and ends.
-- [ ] Library: Favorites, albums (create, rename, delete; clips stay), tags (edit, suggestions, filters, AND), search, filters, sort, three-dot and right-click menu, multi-select (checkbox, Ctrl+click, Ctrl+A, selection bar, keyboard), copy path, rename keeps extension and moves metadata, delete uses recycle bin.
+- [ ] Library: Favorites, albums (create, rename, delete; clips stay), tags (edit, suggestions, filters, AND), search, filters, sort, three-dot and right-click menu, multi-select (checkbox, Ctrl+click, Ctrl+A, selection bar, keyboard), copy path, copy clip/screenshot to the clipboard, rename keeps extension and moves metadata, delete uses recycle bin.
 - [ ] Delete confirmation: Delete in the card menu or selection bar opens the dialog with Cancel and Delete; Esc cancels; the file is only deleted after Delete.
 - [ ] Import: Import clips (multiple files), drag & drop files/folders (recursive), skipped files reported, conflict names `name (2).mp4`, duplicates skipped, progress with Cancel, thumbnails appear one after another; inside an album view imports land in that album.
 - [ ] Medal import: `Import from Medal` reads `%USERPROFILE%\Videos\Medal` recursively, folder/file game names become lowercase tags, missing Medal folder shows a clear message.
