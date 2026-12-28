@@ -9,6 +9,27 @@ use super::wave::{WaveOut, AUDIO_CHUNK_BYTES};
 use super::WM_PLAYER_FRAME;
 use super::PlayerFrame;
 
+/// Peak level below this counts as silence when probing an audio track.
+const AUDIO_SIGNAL_FLOOR: f32 = 0.0005;
+/// Number of 0.25 s chunks probed at the start of a track before calling it silent.
+const AUDIO_PROBE_CHUNKS: usize = 16;
+
+/// Reads up to `AUDIO_PROBE_CHUNKS` chunks and stops at the first chunk with
+/// signal. Silence at the very start of a clip does not make it "no audio".
+fn probe_peak<F: FnMut() -> f32>(mut next_chunk: F) -> f32 {
+    let mut peak = 0.0f32;
+    for _ in 0..AUDIO_PROBE_CHUNKS {
+        let p = next_chunk();
+        if p > peak {
+            peak = p;
+        }
+        if peak > AUDIO_SIGNAL_FLOOR {
+            break;
+        }
+    }
+    peak
+}
+
 pub(crate) enum Flow {
     Continue,
     Quit,
@@ -100,8 +121,8 @@ impl Worker {
         self.has_signal && self.wave.is_some()
     }
 
-    /// Opens the streaming PCM reader for `track` and checks a short prefix
-    /// (one audio chunk, 0.25 s) for signal. Bounded work, no full decode.
+    /// Opens the streaming PCM reader for `track` and checks a bounded prefix
+    /// (up to `AUDIO_PROBE_CHUNKS` audio chunks) for signal. No full decode.
     pub(crate) unsafe fn load_track(&mut self, track: usize) {
         self.pcm = None;
         self.has_signal = false;
@@ -113,9 +134,13 @@ impl Worker {
             return;
         };
         let mut scratch = std::mem::take(&mut self.scratch);
-        let peak = pcm.peak_prefix(scratch.len(), &mut scratch);
+        // A clip often starts with a moment of silence (late microphone packets,
+        // padded AAC frames), so check up to about 4 s in 0.25 s chunks instead
+        // of only the first chunk before declaring the track silent.
+        let chunk = scratch.len().max(4096);
+        let peak = probe_peak(|| pcm.peak_prefix(chunk, &mut scratch));
         self.scratch = scratch;
-        self.has_signal = peak > 0.0005;
+        self.has_signal = peak > AUDIO_SIGNAL_FLOOR;
         self.pcm = Some(pcm);
     }
 
@@ -235,5 +260,32 @@ impl Worker {
         unsafe {
             let _ = PostMessageW(self.notify, WM_PLAYER_FRAME, WPARAM(0), LPARAM(0));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_keeps_looking_past_a_silent_start() {
+        let mut calls = 0;
+        let peak = probe_peak(|| {
+            calls += 1;
+            if calls < 4 { 0.0 } else { 0.2 }
+        });
+        assert!(peak > AUDIO_SIGNAL_FLOOR);
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn probe_is_bounded_for_silent_tracks() {
+        let mut calls = 0;
+        let peak = probe_peak(|| {
+            calls += 1;
+            0.0
+        });
+        assert_eq!(peak, 0.0);
+        assert_eq!(calls, AUDIO_PROBE_CHUNKS);
     }
 }

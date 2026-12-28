@@ -114,7 +114,7 @@ impl Player {
                     h,
                     duration,
                     if hw_decode { "yes" } else { "no" },
-                    if audio_tracks > 0 { "yes" } else { "no" },
+                    if has_audio { "yes" } else { "no" },
                     audio_tracks
                 ));
                 Ok(Player {
