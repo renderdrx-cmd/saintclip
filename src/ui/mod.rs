@@ -1511,6 +1511,7 @@ impl App {
         self.watch_snapshot = gallery::watch_fingerprint(&dirs, gallery::MAX_FOLDER_ENTRIES);
         self.refresh_shown();
         self.ctx_menu = None;
+        self.share_menu = None;
         let max = compute(self).main.max_scroll;
         self.gallery_scroll = self.gallery_scroll.clamp(0.0, max);
         self.invalidate();
@@ -1928,6 +1929,10 @@ impl App {
         let Some(path) = self.choose_settings_open_path() else {
             return;
         };
+        // A hotkey field still in capture mode belongs to the old settings.
+        if self.hotkey_target.is_some() {
+            self.cancel_hotkey_capture();
+        }
         let loaded = match Config::load_from(&path) {
             Ok(cfg) => cfg,
             Err(e) => {
@@ -2697,6 +2702,7 @@ impl App {
             && !self.search_focus
             && self.popup.is_none()
             && self.ctx_menu.is_none()
+            && self.share_menu.is_none()
         {
             let ctrl = key_down(VK_CONTROL.0);
             let shift = key_down(VK_SHIFT.0);
@@ -2797,7 +2803,7 @@ impl App {
             }
             return;
         }
-        if self.view == View::Player {
+        if self.view == View::Player && self.share_menu.is_none() {
             if self.photo.is_some() {
                 match vk {
                     0x25 => self.photo_step(-1),
@@ -3027,6 +3033,16 @@ impl App {
                     ..Default::default()
                 };
                 if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+                    // A maximized window keeps its work-area size even with
+                    // WS_POPUP; un-maximize first (placement is already saved).
+                    if unsafe { windows::Win32::UI::WindowsAndMessaging::IsZoomed(self.hwnd) }.as_bool() {
+                        unsafe {
+                            let _ = ShowWindow(
+                                self.hwnd,
+                                windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+                            );
+                        }
+                    }
                     let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
                     let new_style = (style & !(WS_OVERLAPPEDWINDOW.0 as isize))
                         | WS_POPUP.0 as isize
@@ -4359,6 +4375,7 @@ impl App {
                 if on && self.cameras.is_empty() {
                     self.cameras = webcam::list_cameras();
                     if self.cameras.is_empty() {
+                        self.set_notice("No webcam found.");
                         return;
                     }
                 }
@@ -4535,6 +4552,7 @@ impl App {
         if self.view == View::Main
             && self.popup.is_none()
             && self.ctx_menu.is_none()
+            && self.share_menu.is_none()
             && self.rename.is_none()
             && self.tag_edit.is_none()
             && self.album_modal.is_none()
@@ -4611,6 +4629,7 @@ impl App {
             View::Main => {
                 if self.popup.is_some()
                     || self.ctx_menu.is_some()
+                    || self.share_menu.is_some()
                     || self.rename.is_some()
                     || self.tag_edit.is_some()
                     || self.album_modal.is_some()
@@ -4716,6 +4735,7 @@ impl App {
     fn open_photo(&mut self, path: &Path) {
         self.popup = None;
         self.ctx_menu = None;
+        self.share_menu = None;
         self.selected_clips.clear();
         self.kb_focus = None;
         self.player = None;
@@ -7341,6 +7361,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             }
             app.popup = None;
             app.ctx_menu = None;
+            app.share_menu = None;
             app.rename = None;
             app.tag_edit = None;
             app.album_modal = None;
@@ -7350,6 +7371,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             }
             app.detach_editor();
             if app.player.take().is_some() {
+                app.reset_volume_ui();
                 app.player_frame = None;
                 app.player_path = None;
                 app.view = View::Main;
