@@ -484,6 +484,13 @@ pub struct App {
     editor_rx: Option<std::sync::mpsc::Receiver<Result<editor::SaveDone, String>>>,
     /// Join handle of the running editor export thread, so exit can wait for it.
     editor_join: Option<std::thread::JoinHandle<()>>,
+    /// Cancel flag of the running editor export, set by the cancel icon.
+    editor_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Fraction of the player timeline while the user drags the handle.
+    timeline_drag: Option<f32>,
+    /// Last fraction actually sent to the player while dragging, and when.
+    timeline_drag_sent: Option<f32>,
+    timeline_seek_at: Option<Instant>,
     used_bytes: u64,
     drive: Option<(u64, u64)>,
     fullscreen: bool,
@@ -4537,6 +4544,11 @@ impl App {
         } else if !photo_mode && p.plus5.contains(x, y) {
             self.player_step(5.0);
         } else if !photo_mode && p.timeline.contains(x, y) {
+            // Click seeks and starts a drag along the bar; mouse up ends it.
+            self.timeline_drag = Some(0.0);
+            unsafe {
+                SetCapture(self.hwnd);
+            }
             self.player_seek_to(x);
         } else if !photo_mode && p.audio_track.w > 0.0 && p.audio_track.contains(x, y) {
             self.player_toggle_audio_track();
@@ -4617,6 +4629,9 @@ impl App {
             if self.volume_drag {
                 self.drag_volume_to(y);
             }
+            if self.timeline_drag.is_some() {
+                self.player_drag_seek(x);
+            }
             self.update_volume_hover(x, y);
         }
         self.invalidate();
@@ -4635,6 +4650,18 @@ impl App {
             }
             let (mx, my) = self.mouse;
             self.update_volume_hover(mx, my);
+        }
+        if self.timeline_drag.take().is_some() {
+            // Final seek to the mouse position, then the playback speed stays
+            // at 1.00x as before the drag.
+            let (mx, _) = self.mouse;
+            self.timeline_drag = Some(0.0);
+            self.player_seek_to(mx);
+            self.timeline_drag_sent = None;
+            self.timeline_seek_at = None;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
         }
         if self.drag.is_some() || self.audio_drag.is_some() {
             self.finish_drag();
@@ -4762,6 +4789,7 @@ impl App {
     /// Opens a screenshot (PNG) in the big in-app view. The file is read once
     /// and decoded into memory; no file handle stays open.
     fn open_photo(&mut self, path: &Path) {
+        self.timeline_drag = None;
         self.popup = None;
         self.ctx_menu = None;
         self.share_menu = None;
@@ -4821,6 +4849,7 @@ impl App {
 
     fn close_player(&mut self) {
         self.reset_volume_ui();
+        self.timeline_drag = None;
         self.detach_editor();
         if self.player.take().is_some() {
             log::info("Player closed; decoder and audio released.");
@@ -4842,6 +4871,35 @@ impl App {
         let frac = slider_fraction(l.player.timeline, self.scale, x);
         if let Some(p) = &self.player {
             p.seek(frac);
+        }
+        if self.timeline_drag.is_some() {
+            self.timeline_drag = Some(frac);
+            self.timeline_drag_sent = Some(frac);
+            self.timeline_seek_at = Some(Instant::now());
+        }
+        self.invalidate();
+    }
+
+    /// Drag on the player timeline: the preview follows every mouse move, but
+    /// a seek is sent only when the target moved enough and about 350 ms have
+    /// passed since the last one. One seek takes the player a moment, so this
+    /// keeps it from working through a long queue after the mouse is released.
+    fn player_drag_seek(&mut self, x: f32) {
+        let l = compute(self);
+        let frac = slider_fraction(l.player.timeline, self.scale, x);
+        self.timeline_drag = Some(frac);
+        let moved = self
+            .timeline_drag_sent
+            .map_or(true, |s| (frac - s).abs() >= 0.004);
+        let due = self
+            .timeline_seek_at
+            .map_or(true, |t| t.elapsed() >= std::time::Duration::from_millis(350));
+        if moved && due {
+            self.timeline_drag_sent = Some(frac);
+            self.timeline_seek_at = Some(Instant::now());
+            if let Some(p) = &self.player {
+                p.seek(frac);
+            }
         }
         self.invalidate();
     }
@@ -5220,6 +5278,8 @@ impl App {
         ed.saving = true;
         ed.text_active = false;
         ed.notice = Some("Saving…".into());
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.editor_cancel = Some(cancel.clone());
         // Exports stay next to the source clip (its own game folder), not in
         // the top-level save folder.
         let source_dir = ed
@@ -5237,6 +5297,7 @@ impl App {
             bitrate_bps: self.config.bitrate_bps(0, 0),
             audio_bitrate_bps: self.config.audio_bitrate_bps(),
             encoder: self.config.encoder.clone(),
+            cancel,
         };
         let (tx, rx) = std::sync::mpsc::channel::<Result<editor::SaveDone, String>>();
         let spawned = std::thread::Builder::new()
@@ -5270,6 +5331,19 @@ impl App {
         self.invalidate();
     }
 
+    /// Asks the running export to stop. The worker checks the flag between
+    /// frames and before writing a file, so no partial file is left.
+    fn editor_cancel_save(&mut self) {
+        if let Some(c) = &self.editor_cancel {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+            log::info("Editor: export cancel requested.");
+            if let Some(ed) = self.editor.as_mut() {
+                ed.notice = Some("Cancelling the export…".into());
+            }
+            self.invalidate();
+        }
+    }
+
     fn editor_tick(&mut self) {
         if self.editor.is_none() {
             // Finish an export that is still running after the view closed.
@@ -5288,14 +5362,20 @@ impl App {
                             ));
                             self.reload_gallery();
                         } else if let Err(e) = &res {
-                            log::warn(&format!("Editor save failed: {e}"));
+                            if e.contains(editor::EXPORT_CANCELLED) {
+                                log::info("Editor: export cancelled in the background.");
+                            } else {
+                                log::warn(&format!("Editor save failed: {e}"));
+                            }
                         }
+                        self.editor_cancel = None;
                         self.invalidate();
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         self.editor_rx = None;
                         self.finish_editor_join();
+                        self.editor_cancel = None;
                     }
                 }
             } else if self.editor_join.as_ref().is_some_and(|j| j.is_finished()) {
@@ -5330,10 +5410,16 @@ impl App {
                             format!("Saved: {name}")
                         }
                         Err(e) => {
-                            log::warn(&format!("Editor save failed: {e}"));
-                            "Could not save the clip. Close any app that uses it, check free disk space and try again.".to_string()
+                            if e.contains(editor::EXPORT_CANCELLED) {
+                                log::info("Editor: export cancelled; no file written.");
+                                "Export cancelled. No file was saved.".to_string()
+                            } else {
+                                log::warn(&format!("Editor save failed: {e}"));
+                                "Could not save the clip. Close any app that uses it, check free disk space and try again.".to_string()
+                            }
                         }
                     };
+                    self.editor_cancel = None;
                     if let Some(ed) = self.editor.as_mut() {
                         ed.saving = false;
                         ed.notice = Some(notice);
@@ -5347,6 +5433,7 @@ impl App {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.editor_rx = None;
                     self.finish_editor_join();
+                    self.editor_cancel = None;
                     if let Some(ed) = self.editor.as_mut() {
                         if ed.saving {
                             ed.saving = false;
@@ -5389,7 +5476,11 @@ impl App {
             return;
         }
         if e.save.contains(x, y) {
-            self.editor_start_save();
+            if self.editor.as_ref().is_some_and(|ed| ed.saving) {
+                self.editor_cancel_save();
+            } else {
+                self.editor_start_save();
+            }
             return;
         }
         if e.play.contains(x, y) {
@@ -7595,6 +7686,10 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
         volume_hover_since: None,
         volume_close_at: None,
         volume_drag: false,
+        timeline_drag: None,
+        timeline_drag_sent: None,
+        timeline_seek_at: None,
+        editor_cancel: None,
         editor: None,
         editor_rx: None,
         editor_join: None,

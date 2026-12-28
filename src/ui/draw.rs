@@ -776,6 +776,22 @@ impl Renderer {
                     s,
                 )?;
             }
+            if let Some((hint, rect)) = sh.warn {
+                // Quiet two-line note: Discord rejects files above 20 MB
+                // unless the account has Nitro.
+                self.text(
+                    hint,
+                    rect,
+                    FONT_CAPTION,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    t.secondary,
+                    1.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    true,
+                    false,
+                    s,
+                )?;
+            }
         }
         // Dialogs are window-level overlays: draw them after the active view
         // and after popups, so they are visible in every layout.
@@ -2857,6 +2873,11 @@ impl Renderer {
                 }
                 Ok(())
             }
+            Icon::Cancel => {
+                // X: two strokes in the same weight as the other icons.
+                self.line(cx - h * 0.52, cy - h * 0.52, cx + h * 0.52, cy + h * 0.52, hex, alpha, sw)?;
+                self.line(cx + h * 0.52, cy - h * 0.52, cx - h * 0.52, cy + h * 0.52, hex, alpha, sw)
+            }
             Icon::Delete => {
                 self.line(cx - h * 0.25, cy - h * 0.72, cx + h * 0.25, cy - h * 0.72, hex, alpha, sw)?;
                 self.line(cx - h * 0.70, cy - h * 0.48, cx + h * 0.70, cy - h * 0.48, hex, alpha, sw)?;
@@ -3054,10 +3075,11 @@ impl Renderer {
             true,
             s,
         )?;
-        let save_hover = e.save.contains(mouse.0, mouse.1) && !ed.saving;
         if ed.saving {
-            self.fill_round(e.save, RADIUS_SM * s, mix(t.bg, t.text, 0.10), 1.0)?;
+            // While exporting, the same slot is the cancel icon (no text).
+            self.draw_icon_button(e.save, Icon::Cancel, false, t, s, mouse)?;
         } else {
+            let save_hover = e.save.contains(mouse.0, mouse.1);
             self.fill_round(
                 e.save,
                 RADIUS_SM * s,
@@ -3070,19 +3092,19 @@ impl Renderer {
                 },
                 1.0,
             )?;
+            self.text(
+                "Save clip",
+                e.save,
+                FONT_ROW,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                t.bg,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+                true,
+                s,
+            )?;
         }
-        self.text(
-            if ed.saving { "Saving…" } else { "Save clip" },
-            e.save,
-            FONT_ROW,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            if ed.saving { t.secondary } else { t.bg },
-            1.0,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            false,
-            true,
-            s,
-        )?;
         self.text(
             "Space plays. Arrows move In and Out (Shift: 1 s).",
             e.hint,
@@ -3778,10 +3800,19 @@ impl Renderer {
             )?;
         }
 
-        let frac = if snap.duration_secs > 0.0 {
+        // While the user drags the timeline, the handle and the time follow
+        // the mouse as a preview; the snapshot position is ignored.
+        let frac = if let Some(f) = app.timeline_drag {
+            f.clamp(0.0, 1.0)
+        } else if snap.duration_secs > 0.0 {
             (snap.position_secs / snap.duration_secs).clamp(0.0, 1.0) as f32
         } else {
             0.0
+        };
+        let shown_secs = if let Some(f) = app.timeline_drag {
+            (f as f64 * snap.duration_secs).clamp(0.0, snap.duration_secs)
+        } else {
+            snap.position_secs
         };
         let tl = p.timeline;
         let cy = tl.y + tl.h * 0.5;
@@ -3798,9 +3829,30 @@ impl Renderer {
         self.fill_round(Rect::new(x0, cy - th * 0.5, (kx - x0).max(0.0), th), th * 0.5, t.text, 1.0)?;
         self.fill_circle(kx, cy, 5.5 * s, t.text, 1.0)?;
 
+        if app.timeline_drag.is_some() && snap.duration_secs > 0.0 {
+            // Small time bubble above the handle while dragging.
+            let label = format_duration(shown_secs);
+            let lw = 18.0 * s + label.chars().count() as f32 * 6.0 * s;
+            let lx = (kx - lw * 0.5).clamp(tl.x, (tl.right() - lw).max(tl.x));
+            let lr = Rect::new(lx, cy - 27.0 * s, lw, 18.0 * s);
+            self.fill_round(lr, 6.0 * s, t.text, 1.0)?;
+            self.text(
+                &label,
+                lr,
+                FONT_CAPTION,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                t.bg,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+                true,
+                s,
+            )?;
+        }
+
         let time_text = format!(
             "{} / {}",
-            format_duration(snap.position_secs),
+            format_duration(shown_secs),
             format_duration(snap.duration_secs)
         );
         self.text(
@@ -3964,8 +4016,9 @@ impl Renderer {
 // Small helpers
 // ----------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
+    #[derive(Clone, Copy)]
 enum Icon {
+    Cancel,
     Play,
     Pause,
     Replay,

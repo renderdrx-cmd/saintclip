@@ -15,9 +15,19 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 pub const TRIM_SUFFIX: &str = "_trim";
+
+/// Error text of an export the user cancelled. The UI matches on this.
+pub const EXPORT_CANCELLED: &str = "export cancelled";
+
+/// True when the user pressed cancel for the running export.
+pub fn export_cancelled(cancel: &AtomicBool) -> bool {
+    cancel.load(AtomicOrdering::Relaxed)
+}
 /// A start position within this distance to a keyframe counts as aligned.
 pub const KEYFRAME_TOLERANCE_US: i64 = 50_000;
 
@@ -1108,6 +1118,9 @@ pub struct SaveRequest {
     pub bitrate_bps: u32,
     pub audio_bitrate_bps: u32,
     pub encoder: String,
+    /// Set by the UI to stop the export. Checked between frames and before
+    /// any file is written; a cancelled export leaves no file behind.
+    pub cancel: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
@@ -1138,6 +1151,7 @@ fn write_atomic(save_dir: &Path, bytes: &[u8], now: SystemTime) -> Result<PathBu
 /// Saves the edited clip as a new file. Called on a background worker thread;
 /// the original file is never changed.
 pub fn save_edit(req: &SaveRequest) -> Result<SaveDone> {
+    ensure!(!export_cancelled(&req.cancel), EXPORT_CANCELLED);
     let now = SystemTime::now();
     let meta = read_clip_meta(&req.source).ok_or_else(|| anyhow!("clip metadata not readable"))?;
     let plan = plan_trim(
@@ -1155,6 +1169,7 @@ pub fn save_edit(req: &SaveRequest) -> Result<SaveDone> {
                 .with_context(|| format!("cannot read {}", req.source.display()))?;
             match remux_trim(&bytes, start_us, end_us) {
                 Ok(out) => {
+                    ensure!(!export_cancelled(&req.cancel), EXPORT_CANCELLED);
                     let path = write_atomic(&req.save_dir, &out, now)?;
                     let method = "remux".to_string();
                     crate::log::info(&format!(
@@ -1177,6 +1192,7 @@ pub fn save_edit(req: &SaveRequest) -> Result<SaveDone> {
         }
     }
     let (out, label) = reencode(req)?;
+    ensure!(!export_cancelled(&req.cancel), EXPORT_CANCELLED);
     let path = write_atomic(&req.save_dir, &out, now)?;
     let method = format!("reencode:{label}");
     crate::log::info(&format!(
@@ -1504,7 +1520,8 @@ mod encode_worker {
         let mut stop_decode = false;
 
         crate::player::stream_video_frames(&req.source, |ts, fw, fh, bgra| -> Result<bool> {
-            if stop_decode {
+            if stop_decode || export_cancelled(&req.cancel) {
+                stop_decode = true;
                 return Ok(false);
             }
             let t0 = *origin.get_or_insert(ts);
@@ -1602,6 +1619,7 @@ mod encode_worker {
             }
             Ok(true)
         })?;
+        ensure!(!export_cancelled(&req.cancel), EXPORT_CANCELLED);
         ensure!(had_prev, "trim range contains no video frames");
         let first = first_rel.unwrap_or(0);
         let target_frames = match target_limit {
@@ -1680,8 +1698,10 @@ mod encode_worker {
         ensure!(src_w >= 2 && src_h >= 2, "video has invalid dimensions");
         let w = src_w & !1;
         let h = src_h & !1;
+        ensure!(!export_cancelled(&req.cancel), EXPORT_CANCELLED);
         let speed = req.options.speed.multiplier();
         let audios = prepare_audio(req, speed)?;
+        ensure!(!export_cancelled(&req.cancel), EXPORT_CANCELLED);
         let audio_duration = audios.first().map(|a| a.duration_secs);
         let params = VideoParams {
             width: w as u32,
@@ -1698,6 +1718,7 @@ mod encode_worker {
         let mut next_idx = 0usize;
         let mut last_err: Option<String> = None;
         while let Some(mut enc) = open_next_encoder(&params, &mut next_idx)? {
+            ensure!(!export_cancelled(&req.cancel), EXPORT_CANCELLED);
             let kind = if enc.is_hardware() { "hardware" } else { "software" };
             let label = format!("{} ({})", enc.label(), kind);
             let attempt = (|| -> Result<(Vec<u8>, usize)> {
@@ -1723,6 +1744,9 @@ mod encode_worker {
                     return Ok((out, label));
                 }
                 Err(e) => {
+                    if export_cancelled(&req.cancel) {
+                        return Err(anyhow!(EXPORT_CANCELLED));
+                    }
                     let reason = format!("{label} did not deliver a complete video track: {e:#}");
                     crate::log::warn(&format!(
                         "Editor: {reason}; falling back to software H.264 / next encoder."
@@ -1753,6 +1777,37 @@ mod tests {
     use super::*;
     use crate::buffer::EncodedSample;
     use crate::mp4::build_mp4;
+
+    #[test]
+    fn cancelled_export_stops_before_any_file_is_written() {
+        let cancel = Arc::new(AtomicBool::new(true));
+        assert!(export_cancelled(&cancel));
+        let dir = std::env::temp_dir().join(format!(
+            "saintclip_cancel_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let req = SaveRequest {
+            source: dir.join("does_not_exist.mp4"),
+            save_dir: dir.clone(),
+            in_secs: 0.0,
+            out_secs: 1.0,
+            duration_secs: 2.0,
+            options: EditOptions::default(),
+            bitrate_bps: 1_000_000,
+            audio_bitrate_bps: 128_000,
+            encoder: "auto".to_string(),
+            cancel: cancel.clone(),
+        };
+        let err = save_edit(&req).unwrap_err();
+        assert!(format!("{err:#}").contains(EXPORT_CANCELLED));
+        // Nothing written: no export file, no .part rest.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        cancel.store(false, AtomicOrdering::Relaxed);
+        assert!(!export_cancelled(&cancel));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn trim_plan_remux_when_on_keyframe() {

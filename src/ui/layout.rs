@@ -77,6 +77,21 @@ pub struct CtxLayout {
 pub struct ShareLayout {
     pub panel: Rect,
     pub items: Vec<(&'static str, ShareAct, Rect)>,
+    /// Short warning under the rows when the file is too large for Discord.
+    pub warn: Option<(&'static str, Rect)>,
+}
+
+/// Discord rejects uploads above 20 MB without Nitro.
+pub const DISCORD_LIMIT_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Short, honest hint for the share menu when the file is over the Discord
+/// limit; `None` when the file fits or its size is unknown.
+pub fn discord_size_hint(size: u64) -> Option<&'static str> {
+    if size > DISCORD_LIMIT_BYTES {
+        Some("Over 20 MB: Discord rejects this file without Nitro.")
+    } else {
+        None
+    }
 }
 
 pub struct ModalLayout {
@@ -399,13 +414,18 @@ pub fn compute(app: &super::App) -> Layout {
     let settings = compute_settings(app, s, w, h);
     let share = app.share_menu.as_ref().map(|m| {
         let item_h = px(32.0, s);
-        let panel_w = px(136.0, s);
+        let hint = std::fs::metadata(&m.path)
+            .ok()
+            .map(|meta| meta.len())
+            .and_then(discord_size_hint);
+        let panel_w = px(if hint.is_some() { 196.0 } else { 136.0 }, s);
         let entries: [(&'static str, ShareAct); 3] = [
             ("Discord", ShareAct::Discord),
             ("WhatsApp", ShareAct::WhatsApp),
             ("Copy", ShareAct::Copy),
         ];
-        let panel_h = entries.len() as f32 * item_h + px(SPACE_2, s);
+        let hint_h = if hint.is_some() { px(32.0, s) } else { 0.0 };
+        let panel_h = entries.len() as f32 * item_h + px(SPACE_2, s) + hint_h;
         let x = m
             .anchor
             .right()
@@ -432,7 +452,22 @@ pub fn compute(app: &super::App) -> Layout {
                 )
             })
             .collect();
-        ShareLayout { panel, items }
+        let warn = hint.map(|text| {
+            (
+                text,
+                Rect::new(
+                    panel.x + px(SPACE_2, s),
+                    panel.y + px(SPACE_1, s) + entries.len() as f32 * item_h,
+                    panel.w - px(SPACE_2, s) * 2.0,
+                    hint_h,
+                ),
+            )
+        });
+        ShareLayout {
+            panel,
+            items,
+            warn,
+        }
     });
     Layout {
         scale: s,
@@ -2203,4 +2238,19 @@ pub fn volume_level_from_y(rect: Rect, scale: f32, my: f32) -> f32 {
 pub fn volume_knob_y(rect: Rect, scale: f32, level: f32) -> f32 {
     let (top, bottom) = volume_track_bounds(rect, scale);
     crate::player::y_from_level(level, top, bottom)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discord_hint_starts_above_20_mb() {
+        assert_eq!(discord_size_hint(0), None);
+        assert_eq!(discord_size_hint(DISCORD_LIMIT_BYTES), None);
+        let hint = discord_size_hint(DISCORD_LIMIT_BYTES + 1).unwrap();
+        assert!(hint.contains("20 MB"));
+        assert!(hint.contains("Discord"));
+        assert!(discord_size_hint(23_000_000).is_some());
+    }
 }
