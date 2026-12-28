@@ -78,6 +78,12 @@ impl Worker {
         } else {
             None
         };
+        if let Some(p) = self.pcm.as_ref() {
+            log::info(&format!(
+                "Player: audio stream: {} Hz, {} ch, 16 bit",
+                p.sample_rate, p.channels
+            ));
+        }
         self.audio_track = track;
         self.wave = wave;
         self.origin_pts = 0;
@@ -175,7 +181,19 @@ impl Worker {
                     if ts + slot < pts {
                         continue; // liegt noch vor der Zielstelle
                     }
-                    self.origin_pts = pts.min(ts);
+                    // The timeline origin of this part: the seek target maps to
+                    // `pts`, so a frame with timestamp `ts` sits at `pts` on the
+                    // playback clock. (Using `pts` itself as origin made
+                    // `global_secs` restart at 0 after every resume/seek, so
+                    // the remaining part played too fast: playback rate
+                    // = remaining / (remaining - position), 2x from the middle.)
+                    self.origin_pts = ts - pts;
+                    log::info(&format!(
+                        "Player: timeline origin at {:.2} s (seek {:.2} s, first frame ts {:.2} s)",
+                        self.origin_pts as f64 / 10_000_000.0,
+                        local,
+                        ts as f64 / 10_000_000.0
+                    ));
                     self.publish(PlayerFrame {
                         seq: 0,
                         width: self.vw,
@@ -199,8 +217,16 @@ impl Worker {
             }
             self.playing = true;
             self.clock_start = Some(Instant::now());
+            self.play_wall_start = Some(Instant::now());
+            self.play_wall_pos = global;
+            log::info(&format!(
+                "Player: playback started at {global:.2} s (clip {:.2} s, audio {})",
+                self.duration,
+                if self.has_audio() { "on" } else { "off" }
+            ));
         } else {
             self.audio_stop();
+            self.play_wall_start = None;
         }
         self.sync_shared();
         Ok(())
@@ -214,16 +240,28 @@ impl Worker {
         self.pos_at_clock = pos;
         self.clock_start = None;
         self.playing = false;
+        self.play_wall_start = None;
         if let Some(w) = self.wave.as_mut() {
-            unsafe { w.pause() };
+            unsafe { w.pause() }
         }
+        log::info(&format!("Player: paused at {pos:.2} s."));
         self.sync_shared();
     }
 
     pub(crate) fn finish(&mut self) {
+        if let Some(t0) = self.play_wall_start {
+            let wall = t0.elapsed().as_secs_f64();
+            let clip = (self.duration - self.play_wall_pos).max(0.0);
+            log::info(&format!(
+                "Player: playback ended at {:.2} s (played {clip:.2} s of clip in {wall:.2} s wall time, {:.2}x)",
+                self.duration,
+                if wall > 0.05 { clip / wall } else { 0.0 }
+            ));
+        }
         self.playing = false;
         self.finished = true;
         self.clock_start = None;
+        self.play_wall_start = None;
         self.pos_at_clock = self.duration;
         self.audio_stop();
         self.sync_shared();

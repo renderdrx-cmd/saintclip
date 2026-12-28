@@ -209,6 +209,8 @@ pub fn worker_main(
         clock_start: None,
         origin_pts: 0,
         hw_decode: hw,
+        play_wall_start: None,
+        play_wall_pos: 0.0,
     };
     // Audio: nur den Reader der ersten Spur oeffnen und 0,25 s pruefen, ob
     // ueberhaupt ein Signal da ist. Kein Vorab-Dekodieren der ganzen Spur.

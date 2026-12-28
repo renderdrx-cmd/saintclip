@@ -66,6 +66,11 @@ pub(crate) struct Worker {
     pub(crate) clock_start: Option<Instant>,
     pub(crate) origin_pts: i64,
     pub(crate) hw_decode: bool,
+    /// Wall-clock start of the running playback (for the end log line that
+    /// compares the real playback time with the clip duration).
+    pub(crate) play_wall_start: Option<Instant>,
+    /// Clip position at which the running playback started.
+    pub(crate) play_wall_pos: f64,
 }
 
 impl Worker {
