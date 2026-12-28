@@ -2572,6 +2572,13 @@ impl App {
                 self.invalidate();
                 return;
             }
+            if self.view == View::Settings {
+                // Same as the back arrow. Hotkey capture, popups and the
+                // settings search field were already handled above.
+                self.view = View::Main;
+                self.invalidate();
+                return;
+            }
             if self.view == View::Main && !self.selected_clips.is_empty() {
                 self.clear_selection();
                 return;
