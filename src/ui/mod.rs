@@ -3598,8 +3598,18 @@ impl App {
         };
         // The dialog shows and edits only the name without the extension.
         let raw = state.buffer.trim().to_string();
-        let invalid = |c: char| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
-        let mut name: String = raw.chars().filter(|c| !invalid(*c)).collect();
+        // Do not silently drop characters Windows forbids: say what is wrong
+        // and keep the dialog open with the typed text.
+        let bad = invalid_name_chars(&raw);
+        if !bad.is_empty() {
+            log::info(&format!(
+                "Rename rejected: not allowed characters in '{raw}'"
+            ));
+            self.rename = Some(state);
+            self.set_notice(&invalid_name_notice(&bad));
+            return;
+        }
+        let mut name: String = raw.chars().collect();
         name = name.trim_matches(['.', ' ']).to_string();
         let old_ext = state
             .path
@@ -7781,9 +7791,46 @@ pub fn run_ui(config: Config, startup_warning: Option<String>, tray_only: bool) 
     Ok(exit)
 }
 
+/// Characters Windows does not allow in a file name.
+const INVALID_NAME_CHARS: [char; 9] = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+
+/// Returns the not allowed characters that occur in `raw`, in check order.
+fn invalid_name_chars(raw: &str) -> Vec<char> {
+    INVALID_NAME_CHARS
+        .iter()
+        .copied()
+        .filter(|c| raw.contains(*c))
+        .collect()
+}
+
+/// Short notice for a rename that contains not allowed characters.
+fn invalid_name_notice(bad: &[char]) -> String {
+    let list: Vec<String> = bad.iter().map(|c| c.to_string()).collect();
+    format!(
+        "These characters are not allowed in a file name: {}",
+        list.join(" ")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_reports_not_allowed_characters() {
+        assert!(invalid_name_chars("saint clip 2").is_empty());
+        assert!(invalid_name_chars("saint übung clip").is_empty());
+        assert_eq!(invalid_name_chars("a:b?c"), vec![':', '?']);
+        assert_eq!(
+            invalid_name_chars("x/y\\z").len(),
+            2,
+            "slash and backslash are both reported"
+        );
+        let msg = invalid_name_notice(&[':', '?']);
+        assert!(msg.contains("not allowed"));
+        assert!(msg.contains(":"));
+        assert!(msg.contains("?"));
+    }
 
     #[test]
     fn desired_hotkeys_skip_empty_hotkeys() {
